@@ -741,7 +741,7 @@
     dirsBtn.addEventListener("click", () => { const d = $("easy-scan-dirs-drawer"); if (d) dirsBtn.setAttribute("aria-expanded", String(!d.classList.toggle("hidden"))); });
     const announceFiltered = () => {
       if (st.filterAnnounceTimer) clearTimeout(st.filterAnnounceTimer);
-      st.filterAnnounceTimer = setTimeout(() => { st.filterAnnounceTimer = null; const c = $("easy-games-count"); if (c && window.DSB && typeof window.DSB.announceLive === "function") window.DSB.announceLive(`Найдено игр: ${c.textContent}`); }, 300);
+      st.filterAnnounceTimer = setTimeout(() => { st.filterAnnounceTimer = null; const c = $("easy-games-count"); if (c && window.DSB && typeof window.DSB.announceLive === "function") { const num = String(c.textContent || "").replace(/^[^\d]+/, ""); window.DSB.announceLive(`Найдено игр: ${num || c.textContent}`); } }, 300);
     };
     searchInp.addEventListener("input", () => { st.filter = searchInp.value; renderGamesList(); announceFiltered(); });
     const facetDefs = [["all", "Все"], ["mods", "Есть моды"], ["installed", "Установлены"], ["native", "Родной USB"], ["user", "Свои"]];

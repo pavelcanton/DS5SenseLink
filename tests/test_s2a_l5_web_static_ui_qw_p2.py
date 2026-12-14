@@ -403,13 +403,17 @@ def test_s2a_qwui01_overlay_compact_bar_scale_opacity_contrast_ru_aria(
         )
         assert all(h <= 32 for h in heights), f"Wrapped 2-line pills: {heights}"
 
-    u_sc = f"{live_server.base_url}/overlay?layout=full&scale=150&lang=ru"
-    with open_page(ui_browser, u_sc, viewport=(600, 420)) as (_ctx, page):
-        page.wait_for_selector("#hud-root")
-        right = page.evaluate(
-            "() => document.getElementById('hud-root').getBoundingClientRect().right"
+    for layout, vp in (("full", (600, 420)), ("compact", (320, 360)), ("strip", (960, 220))):
+        u_sc = (
+            f"{live_server.base_url}/overlay?"
+            f"layout={layout}&show=triggers,haptics,pad&scale=150&lang=ru"
         )
-        assert right <= 602, f"scale=150 clipped right edge: {right}"
+        with open_page(ui_browser, u_sc, viewport=vp) as (_ctx, page):
+            page.wait_for_selector("#hud-root")
+            right = page.evaluate(
+                "() => document.getElementById('hud-root').getBoundingClientRect().right"
+            )
+            assert right <= vp[0] + 2, f"{layout}+pad+scale=150 clipped right edge: {right}"
 
     u_op0 = f"{live_server.base_url}/overlay?theme=dark&opacity=0"
     with open_page(ui_browser, u_op0, viewport=(600, 300)) as (_ctx, page):
@@ -523,6 +527,18 @@ def test_s2a_qwui02_wcag_contrast_light_svg_layers_and_facet_chips(
         assert light_info["l1Fill"] == "rgb(0, 168, 232)"
         assert light_info["xFill"] == "rgb(0, 168, 232)"
         assert contrast_ratio(parse_rgb(light_info["wtBd"])[:3], hex_to_rgb("#f6f9fd")) >= 3.0
+
+        page.click("#tab-btn-mods")
+        page.wait_for_selector('#mods-facet-bar button[aria-pressed="false"]')
+        mod_chip = page.evaluate(
+            """() => {
+                const c = document.querySelector('#mods-facet-bar button[aria-pressed="false"]');
+                const cs = getComputedStyle(c);
+                return { cls: c.className, bg: cs.backgroundColor, bd: cs.borderTopColor };
+            }"""
+        )
+        assert mod_chip["cls"] == "facet-chip", mod_chip
+        assert parse_rgb(mod_chip["bg"])[3] > 0.5 and parse_rgb(mod_chip["bd"])[3] > 0.5, mod_chip
 
     cat_src = (STATIC_DIR / "catalog_ui.js").read_text(encoding="utf-8")
     assert 'className: "muted"' not in cat_src
@@ -821,9 +837,18 @@ def test_s2a_qwui05_safe_btn_done_flash_preview_warn_sticky_alerts_guards(
         assert page.get_attribute("#btn-dp-reset", "data-state") != "done"
         assert not find_requests(live_server, "POST", "/api/desktop-prefs")
 
+        if page.is_visible("#btn-dismiss-alert"):
+            page.click("#btn-dismiss-alert")
         page.evaluate("() => window.DSB.showAlert('Критическая ошибка теста', 'error')")
+        assert page.locator("#dsb-toast-stack .dsb-toast-item").count() == 0
         page.click("#tab-btn-doctor")
         assert "hidden" not in (page.get_attribute("#banner-alert", "class") or "")
+        page.evaluate("() => window.DSB.showAlert('Предупреждение 2', 'warn')")
+        assert page.locator("#dsb-toast-stack .dsb-toast-item.alert").count() == 1
+        assert page.locator("#dsb-toast-stack .dsb-toast-close").count() == 1
+        page.click("#btn-dismiss-alert")
+        assert "hidden" in (page.get_attribute("#banner-alert", "class") or "")
+        assert page.locator("#dsb-toast-stack .dsb-toast-item").count() == 0
         page.evaluate("() => window.DSB.showAlert('Обычная подсказка', 'info')")
         page.click("#tab-btn-overview")
         assert "hidden" in (page.get_attribute("#banner-alert", "class") or "")
@@ -938,4 +963,5 @@ def test_s2a_qwui06_daily_controls_pause_panic_live_haptics_and_help(
         page.keyboard.press("?")
         page.wait_for_selector("#easy-help-drawer:not(.hidden)")
         help_txt = page.text_content("#easy-help-drawer") or ""
-        assert "Alt+1" in help_txt and "Ctrl+Alt+F9" in help_txt
+        assert "Alt+1" in help_txt and "Ctrl+Alt+F9 (пауза)" in help_txt
+        assert "Ctrl+Alt+F10 (пресет)" in help_txt and "Ctrl+Alt+F11 (хаптика)" in help_txt

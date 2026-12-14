@@ -353,9 +353,9 @@
     const box = $("fw3-wt-log"); if (!box) return;
     const valid = Array.isArray(events) ? events.filter((ev) => ev && typeof ev === "object") : [];
     if (!valid.length) {
-      const msg = wtEnabled ? WT_EMPTY_ON : WT_EMPTY_OFF;
-      if (box.childNodes.length === 1 && box.firstChild && box.firstChild.className === "fw3-wt-empty" && box.firstChild.textContent === msg) return;
-      box.replaceChildren(el("p", { className: "fw3-wt-empty", textContent: msg })); return;
+      const key = wtEnabled ? "on" : "off", msg = wtEnabled ? WT_EMPTY_ON : WT_EMPTY_OFF;
+      if (box.childNodes.length === 1 && box.firstChild && box.firstChild.className === "fw3-wt-empty" && box.firstChild.getAttribute("data-wt-empty") === key) return;
+      box.replaceChildren(el("p", { className: "fw3-wt-empty", "data-wt-empty": key, textContent: msg })); return;
     }
     box.replaceChildren(...valid.slice().reverse().map((ev) => {
       const ch = WT_VALID_CH.has(ev.channel) ? ev.channel : "arbitration";
@@ -491,7 +491,7 @@
         mBox("Вытеснено", el("strong", { id: "fw3-wt-drop", textContent: "0" })),
       ]),
       el("div", { id: "fw3-wt-log", className: "fw3-wt-log", role: "log", "aria-live": "off", tabindex: "0", "aria-label": "Журнал событий F8-Wiretap" }, [
-        el("p", { className: "fw3-wt-empty", textContent: WT_EMPTY_OFF }),
+        el("p", { className: "fw3-wt-empty", "data-wt-empty": "off", textContent: WT_EMPTY_OFF }),
       ]),
     ]);
   }

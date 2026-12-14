@@ -102,11 +102,11 @@
     window.DSB.setAttr($("easy-mode-pro"), "aria-pressed", String(nextMode === "pro"));
     const cPill = $("easy-conflict-pill");
     if (cPill) { cPill.classList.toggle("hidden", nextMode !== "simple"); if (nextMode !== "simple") closeEasyDrawer("easy-conflict-drawer", "easy-conflict-pill", false); }
-    const hBtn = $("easy-btn-help"), pBtn = $("pro-btn-help");
-    if (hBtn) hBtn.classList.toggle("hidden", nextMode !== "simple");
-    if (pBtn) pBtn.classList.toggle("hidden", nextMode === "simple");
-    if (nextMode !== "simple") { if (hBtn) hBtn.setAttribute("aria-expanded", "false"); clearGpFocus(); stopStatusPoll(); }
-    else { if (pBtn) pBtn.setAttribute("aria-expanded", "false"); startStatusPoll(); if (!state.loadedEasyOnce) refreshEasyAll(); else refreshEasyStatus(); }
+    const hBtn = $("easy-btn-help"), pBtn = $("pro-btn-help"), hd = $("easy-help-drawer"), helpOpen = Boolean(hd && !hd.classList.contains("hidden"));
+    if (hBtn) { hBtn.classList.toggle("hidden", nextMode !== "simple"); hBtn.setAttribute("aria-expanded", String(nextMode === "simple" && helpOpen)); }
+    if (pBtn) { pBtn.classList.toggle("hidden", nextMode === "simple"); pBtn.setAttribute("aria-expanded", String(nextMode !== "simple" && helpOpen)); }
+    if (nextMode !== "simple") { clearGpFocus(); stopStatusPoll(); }
+    else { startStatusPoll(); if (!state.loadedEasyOnce) refreshEasyAll(); else refreshEasyStatus(); }
     window.dispatchEvent(new CustomEvent("dsb:ui-mode-change", { detail: { mode: nextMode } }));
   }
   function setTheme(nextPref, persist = true) {
@@ -137,13 +137,13 @@
     const prevExplicitMock = cur && cur.is_mock && typeof cur.explicit_mock === "boolean" ? cur.explicit_mock : prevProDemo;
     const prevSnap = cur;
     state.demoActive = on && source === "simple"; state.proDemoActive = on;
-    let optSnap = cur;
+    let optSnap = cur, finalSnap = cur;
     if (cur && cur.is_mock) {
       let nextMp = cur.multi_pad;
       if (on && nextMp && nextMp.connected_count === 0 && Array.isArray(nextMp.slots) && nextMp.slots[0]) {
         nextMp = { ...nextMp, connected_count: 1, slots: nextMp.slots.map((s, i) => (i === 0 && s ? { ...s, connected: true } : s)) };
       }
-      optSnap = { ...cur, explicit_mock: on, multi_pad: nextMp };
+      optSnap = { ...cur, explicit_mock: on, multi_pad: nextMp }; finalSnap = optSnap;
       if (window.DSB) window.DSB.lastSnapshot = optSnap;
     }
     renderHeroFromSnapshot(optSnap || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} });
@@ -151,14 +151,14 @@
     let ok = true;
     if (a && typeof a.apiJson === "function") { state.mockModeInFlight += 1;
       try { const res = await a.apiJson("/api/mock/mode", "POST", { enabled: on });
-        if (res && res.snapshot && window.DSB && typeof window.DSB.renderSnapshot === "function") window.DSB.renderSnapshot(res.snapshot);
-        else { const s = getSnap(); if (s && s.is_mock && window.DSB) window.DSB.lastSnapshot = { ...s, explicit_mock: res && typeof res.explicit_mock === "boolean" ? res.explicit_mock : on }; }
+        if (res && res.snapshot) { finalSnap = res.snapshot; if (window.DSB && typeof window.DSB.renderSnapshot === "function") window.DSB.renderSnapshot(res.snapshot); }
+        else { const s = (window.DSB && window.DSB.lastSnapshot) || getSnap(); if (s && s.is_mock) { finalSnap = { ...s, explicit_mock: res && typeof res.explicit_mock === "boolean" ? res.explicit_mock : on }; if (window.DSB) window.DSB.lastSnapshot = finalSnap; } }
       } catch (err) { ok = false; state.demoActive = prevDemo; state.proDemoActive = prevProDemo;
         const s = getSnap();
-        if (prevSnap && prevSnap.is_mock && window.DSB) window.DSB.lastSnapshot = { ...prevSnap, explicit_mock: prevExplicitMock };
-        else if (s && s.is_mock && window.DSB) window.DSB.lastSnapshot = { ...s, explicit_mock: prevExplicitMock };
+        finalSnap = prevSnap && prevSnap.is_mock ? { ...prevSnap, explicit_mock: prevExplicitMock } : (s && s.is_mock ? { ...s, explicit_mock: prevExplicitMock } : s);
+        if (finalSnap && window.DSB) window.DSB.lastSnapshot = finalSnap;
         notify(errMsg(err), "error");
-      } finally { state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1); const s = getSnap(); if (s) renderHeroFromSnapshot(s); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); if (state.mode === "simple") refreshEasyStatus(); }
+      } finally { state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1); const s = finalSnap || (window.DSB && window.DSB.lastSnapshot) || getSnap(); if (s) renderHeroFromSnapshot(s); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); if (state.mode === "simple") refreshEasyStatus(); }
     } else if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
     return ok;
   }
@@ -166,13 +166,13 @@
     const banner = $("hw-disconnect-banner");
     if (banner && !$("pro-btn-enable-mock")) {
       const btn = el("button", { id: "pro-btn-enable-mock", type: "button", className: "btn btn-secondary btn-xs pro-standby-demo-btn hidden", textContent: "🧪 Включить Mock-симулятор" });
-      btn.addEventListener("click", safeBtn(btn, async () => { if (await setMockModeUnified(true, "pro")) { btn.classList.add("hidden"); notify("Включён Mock-симулятор для Pro-режима (без физического DualSense)."); } }));
+      btn.addEventListener("click", safeBtn(btn, async () => { if (!(await setMockModeUnified(true, "pro"))) return false; btn.classList.add("hidden"); notify("Включён Mock-симулятор для Pro-режима (без физического DualSense)."); }));
       banner.append(btn);
     }
     const overview = $("tab-overview");
     if (overview && !$("pro-mock-exit-bar")) {
       const btnExit = el("button", { id: "btn-pro-mock-exit", type: "button", className: "btn btn-secondary btn-xs", textContent: "Выйти из Mock-симулятора" });
-      btnExit.addEventListener("click", safeBtn(btnExit, async () => { if (await setMockModeUnified(false, "pro")) notify("Mock-симулятор выключен — ожидание физического DualSense."); }));
+      btnExit.addEventListener("click", safeBtn(btnExit, async () => { if (!(await setMockModeUnified(false, "pro"))) return false; notify("Mock-симулятор выключен — ожидание физического DualSense."); }));
       overview.prepend(el("div", { id: "pro-mock-exit-bar", className: "mb-1 hidden", role: "status" }, [el("strong", { textContent: "🧪 Активен Mock-симулятор (без физического DualSense)" }), btnExit]));
     }
   }
@@ -461,11 +461,9 @@
     state.lastButtons0 = b0; state.lastButtons1 = b1;
   }
   function buildHeroCard() {
-    const snapOrEmpty = () => (api().getLastSnapshot && api().getLastSnapshot()) || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} };
+    const snapOrEmpty = () => (window.DSB && window.DSB.lastSnapshot) || (api().getLastSnapshot && api().getLastSnapshot()) || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} };
     const demoBtn = el("button", { id: "easy-btn-demo-mock", type: "button", className: "btn btn-secondary btn-xs", textContent: "🧪 Попробовать без геймпада (Демо)" });
-    demoBtn.addEventListener("click", safeBtn(demoBtn, async () => { await setMockModeUnified(true, "simple");
-      renderHeroFromSnapshot(snapOrEmpty());
-    }));
+    demoBtn.addEventListener("click", safeBtn(demoBtn, async () => { if (!(await setMockModeUnified(true, "simple"))) return false; }));
     const dL2 = el("input", { id: "easy-demo-l2", type: "range", min: "0", max: "255", value: "0", "aria-label": "Демо курок L2" });
     const dR2 = el("input", { id: "easy-demo-r2", type: "range", min: "0", max: "255", value: "0", "aria-label": "Демо курок R2" });
     const flushDemoMockInput = () => {
@@ -493,16 +491,15 @@
     }));
     const dlUf2Btn = el("button", { id: "easy-btn-dl-uf2", type: "button", className: "btn btn-secondary btn-xs", textContent: "⬇ Скачать прошивку адаптера" });
     dlUf2Btn.addEventListener("click", safeBtn(dlUf2Btn, async () => {
-      const res = await api().apiJson("/api/mods/download", "POST", { mod_ids: ["awalol_ds5dongle"] });
-      const ok = (res && res.staged && res.staged.length) > 0;
+      const res = await api().apiJson("/api/mods/download", "POST", { mod_ids: ["awalol_ds5dongle"] }), ok = (res && res.staged && res.staged.length) > 0;
       if (ok) window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "easy" } }));
       notify(ok ? "Прошивка DS5Dongle (.uf2) скачана и проверена в папке downloads/mods/." : "Не удалось скачать прошивку — используйте ссылку GitHub.", ok ? "info" : "warn");
+      if (!ok) return false;
     }));
     const pauseBtn = el("button", { id: "easy-btn-pause", type: "button", className: "btn btn-secondary btn-xs", "aria-pressed": "false", title: "Поставить мост на паузу или возобновить", textContent: "⏸ Пауза моста" });
     pauseBtn.addEventListener("click", safeBtn(pauseBtn, async () => {
-      const next = !state.manualPause;
-      const res = await api().apiJson("/api/easy/pause", "POST", { paused: next });
-      state.manualPause = Boolean(res && typeof res.paused === "boolean" ? res.paused : next);
+      const next = !state.manualPause, res = await api().apiJson("/api/easy/pause", "POST", { paused: next });
+      state.manualPause = Boolean(res && typeof res.manual_pause === "boolean" ? res.manual_pause : (res && typeof res.paused === "boolean" ? res.paused : next));
       renderHeroFromSnapshot(res && res.state ? res.state : { ...snapOrEmpty(), manual_pause: state.manualPause });
       notify(state.manualPause ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
     }));
@@ -665,7 +662,7 @@
     autoThemeBtn.addEventListener("click", () => { setTheme("auto", true); notify("Включена автоматическая тема по настройкам Windows."); });
     const closeBtn = el("button", { id: "easy-btn-help-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть справку" });
     closeBtn.addEventListener("click", () => closeEasyDrawer("easy-help-drawer", state.mode === "simple" ? "easy-btn-help" : "pro-btn-help", true));
-    const hkLine = el("p", { id: "easy-help-global-hk", textContent: "Глобальные (Win32): Ctrl+Alt+F9 (пауза) · Ctrl+Alt+F10 (хаптика) · Ctrl+Alt+F11 (пресет)" });
+    const hkLine = el("p", { id: "easy-help-global-hk", textContent: "Глобальные (Win32): Ctrl+Alt+F9 (пауза) · Ctrl+Alt+F10 (пресет) · Ctrl+Alt+F11 (хаптика)" });
     const hkCard = el("article", { id: "easy-help-hotkeys-card", className: "easy-help-item" }, [
       el("strong", { textContent: "⌨️ Горячие клавиши и быстрые команды" }),
       el("p", { textContent: "Вкладки Pro: Alt+1..Alt+9 · Экстренный стоп: Alt+0 / Shift+Esc · Справка: ? · Закрыть окно: Esc" }),
@@ -673,10 +670,9 @@
     ]);
     if (api() && typeof api().apiJson === "function") {
       api().apiJson("/api/desktop-prefs").then((p) => {
-        const d = (p && p.prefs) || p;
-        if (d && (d.hotkey_pause || d.hotkey_haptics || d.hotkey_cycle_profile)) {
-          window.DSB.setText(hkLine, `Глобальные (Win32): ${d.hotkey_pause || "Ctrl+Alt+F9"} · ${d.hotkey_haptics || "Ctrl+Alt+F10"} · ${d.hotkey_cycle_profile || "Ctrl+Alt+F11"}`);
-        }
+        const dp = (p && (p.desktop_prefs || p.prefs || p)) || {}, hk = dp.global_hotkey_bindings || {};
+        const pK = hk.pause || dp.hotkey_pause, cK = hk.cycle_preset || dp.hotkey_cycle_profile, hK = hk.toggle_haptics || dp.hotkey_haptics;
+        if (pK || cK || hK) window.DSB.setText(hkLine, `Глобальные (Win32): ${pK || "Ctrl+Alt+F9"} (пауза) · ${cK || "Ctrl+Alt+F10"} (пресет) · ${hK || "Ctrl+Alt+F11"} (хаптика)`);
       }).catch(() => {});
     }
     return el("section", { id: "easy-help-drawer", className: "easy-card hidden", "aria-label": "Справка и словарь терминов" }, [

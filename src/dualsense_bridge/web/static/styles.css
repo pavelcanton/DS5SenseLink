@@ -225,8 +225,10 @@ h3 { margin: 0.75rem 0; font-size: 0.88rem; color: var(--accent); letter-spacing
 .fw2-card .form-grid, #a2t-card .form-grid { --form-col-min: 245px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); }
 #tab-triggers .form-grid, #tab-audio .form-grid,
 #custom-game-drawer .form-grid, #custom-mod-drawer .form-grid { --form-col-min: 245px; }
-#obs-url-builder .form-grid { --form-col-min: 205px; }
-#desktop-prefs-card .form-grid { --form-col-min: 260px; }
+#tab-overview .form-grid { --form-col-min: 270px; }
+#tab-mods .form-grid { --form-col-min: 195px; }
+#obs-url-builder .form-grid { --form-col-min: 260px; }
+#desktop-prefs-card .form-grid { --form-col-min: 320px; }
 #fw3-multipad-card .form-grid { max-width: 480px; }
 #fw2-dsu-card .form-grid { max-width: 340px; }
 #fw3-wiretap-card .form-grid { max-width: 680px; }

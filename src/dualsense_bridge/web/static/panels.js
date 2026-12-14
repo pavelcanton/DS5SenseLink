@@ -439,18 +439,13 @@
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", "Быстрые фильтры модов");
     facets.forEach(([key, lbl]) => {
-      const b = makeBtn(lbl, key === modFacet ? "btn-primary btn-xs facet-chip" : "btn-ghost btn-xs facet-chip", () => {
+      const b = mk("button", "facet-chip", lbl); b.type = "button";
+      b.addEventListener("click", () => {
         modFacet = key;
-        Array.from(bar.children).forEach((c) => {
-          const onF = c.dataset.facet === modFacet;
-          c.className = onF ? "btn btn-primary btn-xs facet-chip" : "btn btn-ghost btn-xs facet-chip";
-          c.setAttribute("aria-pressed", onF ? "true" : "false");
-        });
+        Array.from(bar.children).forEach((c) => c.setAttribute("aria-pressed", c.dataset.facet === modFacet ? "true" : "false"));
         renderModCatalogList(true);
       });
-      b.dataset.facet = key;
-      b.setAttribute("aria-pressed", key === modFacet ? "true" : "false");
-      bar.append(b);
+      b.dataset.facet = key; b.setAttribute("aria-pressed", key === modFacet ? "true" : "false"); bar.append(b);
     });
     list.parentElement.insertBefore(bar, list);
   }
@@ -510,7 +505,10 @@
       badges.append(makeBadge("Свой мод", "badge-accent"));
       const del = makeBtn("Удалить", "btn-danger btn-xs");
       del.setAttribute("aria-label", `Удалить — ${m.name}`);
-      del.addEventListener("click", safeAction(del, () => window.DSB.deleteUserMod(m.id)));
+      del.addEventListener("click", safeAction(del, async () => {
+        await window.DSB.deleteUserMod(m.id);
+        const fb = $("mods-search") || $("btn-mods-refresh"); if (fb && typeof fb.focus === "function") fb.focus();
+      }));
       badges.append(del);
     }
     return mk("div", "list-item", "", [head, badges, mk("p", "", m.notes)]);
@@ -577,6 +575,8 @@
         window.DSB.showAlert(`Откат ${ins.mod_id}: удалено ${res.removed_files ?? 0}, восстановлено ${res.restored_files ?? 0}.`);
         await loadModHub(true);
         window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
+        const fb = ($("mods-installed-list") && $("mods-installed-list").querySelector("button")) || $("btn-mods-refresh") || $("mods-search");
+        if (fb && typeof fb.focus === "function") fb.focus();
       }));
       const target = ins.target_label || ins.target_dir || ins.game_id || "папка игры";
       const fileCount = ins.file_count !== undefined ? ins.file_count : (ins.created_files || []).length;

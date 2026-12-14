@@ -187,13 +187,21 @@
     gap: 0.45rem;
     max-width: min(520px, calc(100vw - 2rem));
   }
+  .dsb-toast-stack:empty { display: none; }
   .dsb-toast-item {
     display: flex;
     align-items: center;
     gap: 0.55rem;
     margin-bottom: 0;
+    padding: 0.6rem 0.85rem;
+    border-radius: 10px;
+    border: 1px solid var(--primary-hi);
+    background: var(--panel);
+    color: var(--text);
     box-shadow: 0 10px 26px rgba(2, 6, 23, 0.65);
   }
+  html[data-theme="light"] .dsb-toast-item { background: #ffffff; color: #0f172a; box-shadow: 0 8px 22px rgba(15, 23, 42, 0.16); }
+  .dsb-toast-close { margin-left: auto; flex-shrink: 0; min-width: 28px; }
   .dsb-toast-undo { flex-shrink: 0; }
   .pill-btn {
     cursor: pointer;

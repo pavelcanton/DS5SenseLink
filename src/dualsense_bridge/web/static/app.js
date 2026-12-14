@@ -6,7 +6,7 @@ const LOOPBACK_MODE_LABELS = {
   system_loopback_fallback: "Системный звук",
 };
 const MOCK_THROTTLE_MS = 45, WS_BASE_BACKOFF_MS = 500, WS_MAX_BACKOFF_MS = 15000, ALERT_INFO_TTL_MS = 4500;
-let csrfTokenPromise = null, alertAutoTimer = null, alertPaused = false, alertCurrentKind = "info";
+let csrfTokenPromise = null, alertAutoTimer = null, alertPaused = false, alertCurrentKind = "info", alertCurrentText = "", alertCurrentUndo = null, alertCurrentUndoLabel = "";
 let profilesReqCache = null, modCatalogReqCache = null, wsReconnectTimer = null, wsReconnectAttempt = 0, wsHasConnectedOnce = false, wsTelemetryEpoch = 0;
 let lastConnected = null, lastConnMode = null, lastIsMock = true, lastManualPause = false, lastLiveHapRunning = false, lastBatAnnounceKey = "";
 let policyInFlight = 0, policyGen = 0, mockInFlight = false, mockPending = false, mockThrottleTimer = null, lastMockSentAt = 0;
@@ -56,7 +56,7 @@ function renderToastStack() {
   host.replaceChildren();
   toastItems.slice(-3).forEach((item) => {
     const row = document.createElement("div");
-    row.className = `dsb-toast-item ${item.kind === "error" ? "alert-error" : item.kind === "warn" ? "alert-warn" : ""}`.trim();
+    row.className = `alert dsb-toast-item ${item.kind === "error" ? "alert-error" : item.kind === "warn" ? "alert-warn" : ""}`.trim();
     const sp = document.createElement("span"); sp.textContent = i18nTxt(item.text); row.append(sp);
     if (item.onUndo) {
       const ub = document.createElement("button");
@@ -64,11 +64,18 @@ function renderToastStack() {
       ub.addEventListener("click", async () => { const fn = item.onUndo; item.onUndo = null; const idx = toastItems.indexOf(item); if (idx >= 0) toastItems.splice(idx, 1); renderToastStack(); try { await fn(); } catch (e) { showAlert(e.message || String(e), "error"); } });
       row.append(ub);
     }
+    const cb = document.createElement("button");
+    Object.assign(cb, { type: "button", className: "btn btn-ghost btn-xs dsb-toast-close", textContent: "×" });
+    cb.setAttribute("aria-label", i18nTxt("Закрыть уведомление"));
+    cb.addEventListener("click", () => { const idx = toastItems.indexOf(item); if (idx >= 0) { toastItems.splice(idx, 1); renderToastStack(); } });
+    row.append(cb);
     host.append(row);
   });
 }
 function dismissAlert() {
   clearAlertTimer();
+  alertCurrentText = ""; alertCurrentUndo = null; alertCurrentUndoLabel = "";
+  if (toastItems.length) { toastItems.length = 0; renderToastStack(); }
   const el = $("banner-alert");
   if (!el) return;
   const hadFocus = typeof el.contains === "function" && el.contains(document.activeElement);
@@ -87,14 +94,21 @@ function showAlert(message, kind = "info", opts = null) {
     ? window.DSB_RU.translateError(message) : String(message || "");
   announceLive(txt, kind === "error" ? "assertive" : "polite");
   if (!el) return;
-  alertCurrentKind = kind;
+  if (!el.classList.contains("hidden") && alertCurrentText && alertCurrentText !== txt) {
+    const prev = { text: alertCurrentText, kind: alertCurrentKind, onUndo: alertCurrentUndo, undoLabel: alertCurrentUndoLabel };
+    toastItems.push(prev); while (toastItems.length > 3) toastItems.shift();
+    renderToastStack();
+    if (prev.kind === "info") setTimeout(() => { const i = toastItems.indexOf(prev); if (i >= 0) { toastItems.splice(i, 1); renderToastStack(); } }, ALERT_INFO_TTL_MS);
+  }
+  alertCurrentKind = kind; alertCurrentText = txt;
+  const hasUndo = opts && typeof opts.onUndo === "function";
+  alertCurrentUndo = hasUndo ? opts.onUndo : null; alertCurrentUndoLabel = (opts && opts.undoLabel) || "";
   const cls = `alert ${kind === "error" ? "alert-error" : kind === "warn" ? "alert-warn" : ""}`.trim();
   setClass(el, cls);
   setAttr(el, "data-alert-kind", kind);
   setText($("banner-alert-text") || el, txt);
   const oldUndo = el.querySelector && el.querySelector(".dsb-toast-undo");
   if (oldUndo) oldUndo.remove();
-  const hasUndo = opts && typeof opts.onUndo === "function";
   if (hasUndo && typeof document.createElement === "function") {
     const uBtn = document.createElement("button");
     Object.assign(uBtn, { type: "button", className: "btn btn-secondary btn-xs dsb-toast-undo", textContent: i18nTxt(opts.undoLabel || "Отменить") });
@@ -102,14 +116,9 @@ function showAlert(message, kind = "info", opts = null) {
     const closeB = $("btn-dismiss-alert");
     if (closeB && closeB.parentNode === el) el.insertBefore(uBtn, closeB); else el.append(uBtn);
   }
-  const entry = { text: txt, kind, onUndo: hasUndo ? opts.onUndo : null, undoLabel: opts && opts.undoLabel };
-  toastItems.push(entry); while (toastItems.length > 3) toastItems.shift();
-  renderToastStack();
   const ttl = (opts && opts.ttlMs) || (hasUndo ? 5500 : ALERT_INFO_TTL_MS);
-  if (kind === "info") {
-    scheduleAlertAutoDismiss(ttl);
-    setTimeout(() => { const i = toastItems.indexOf(entry); if (i >= 0) { toastItems.splice(i, 1); renderToastStack(); } }, ttl);
-  } else clearAlertTimer();
+  if (kind === "info") scheduleAlertAutoDismiss(ttl);
+  else clearAlertTimer();
 }
 async function parseJsonResponse(resp) {
   const ct = (resp.headers.get("content-type") || "").toLowerCase();
@@ -420,7 +429,7 @@ function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standb
     setText(yieldBadge, `Активный мост (${connMode.toUpperCase()})`); setClass(yieldBadge, "badge badge-ok");
   }
 }
-function renderSnapshot(snap) {
+function renderSnapshot(snap, opts = null) {
   if (!snap) return;
   window.DSB.lastSnapshot = snap;
   if (snap.csrf_token) window.DSB.csrfToken = snap.csrf_token;
@@ -472,7 +481,7 @@ function renderSnapshot(snap) {
   const mockPanel = $("mock-panel");
   if (mockPanel) mockPanel.classList.toggle("hidden", !effMock);
   if (window.DSB_EASY && typeof window.DSB_EASY.onSnapshot === "function") window.DSB_EASY.onSnapshot(snap);
-  window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: viewSnap }));
+  if (!(opts && opts.skipDispatch)) window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: viewSnap }));
 }
 function computeWsBackoffMs(attempt) {
   const exp = Math.min(WS_MAX_BACKOFF_MS, WS_BASE_BACKOFF_MS * Math.pow(2, attempt));
@@ -634,7 +643,7 @@ function wireConnectionAndOutputControls() {
     showAlert("Manual-переопределения очищены.", "info", prevOut ? {
       undoLabel: "Отменить",
       onUndo: async () => {
-        await apiJson("/api/output", "POST", { lightbar_rgb: prevOut.lightbar_rgb || [0, 112, 243], motor_left: prevOut.rumble_left || 0, motor_right: prevOut.rumble_right || 0, player_leds: prevOut.player_leds ?? 1, mute_led: prevOut.mute_led ?? 0 });
+        await apiJson("/api/output", "POST", { lightbar_rgb: prevOut.lightbar_rgb || [0, 112, 243], motor_left: prevOut.motor_left ?? prevOut.rumble_left ?? 0, motor_right: prevOut.motor_right ?? prevOut.rumble_right ?? 0, player_leds: prevOut.player_leds ?? 1, mute_led: prevOut.mute_led ?? 0 });
         showAlert("Ручной слой восстановлен.");
       },
     } : null);
@@ -642,7 +651,7 @@ function wireConnectionAndOutputControls() {
   on("pill-yield", "click", safeButtonAction("pill-yield", async () => {
     const nextPaused = !lastManualPause;
     const res = await apiJson("/api/bridge/pause", "POST", { paused: nextPaused });
-    lastManualPause = Boolean(res && typeof res.paused === "boolean" ? res.paused : nextPaused);
+    lastManualPause = Boolean(res && typeof res.manual_pause === "boolean" ? res.manual_pause : (res && typeof res.paused === "boolean" ? res.paused : nextPaused));
     if (res && res.state) renderSnapshot(res.state);
     else if (window.DSB.lastSnapshot) renderSnapshot({ ...window.DSB.lastSnapshot, manual_pause: lastManualPause });
     showAlert(lastManualPause ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
@@ -754,7 +763,7 @@ function wireCoreControls() {
     if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
   window.addEventListener("dsb:theme-change", () => { lastCurveKey = ""; drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview); });
-  window.addEventListener("dsb:lang-change", () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot); });
+  window.addEventListener("dsb:lang-change", () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot, { skipDispatch: true }); });
   window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro" && window.DSB.lastSnapshot) { lastCurveKey = ""; renderSnapshot(window.DSB.lastSnapshot); } });
   window.addEventListener("dsb:profiles-loaded", () => { if (window.DSB_WIDGETS && window.DSB.lastSnapshot && window.DSB.lastSnapshot.arbitration) window.DSB_WIDGETS.renderYieldGamesList(window.DSB.lastSnapshot.arbitration, true); });
 }

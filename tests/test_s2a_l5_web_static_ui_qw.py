@@ -365,9 +365,11 @@ class LiveUiServer:
         ]
         self.desktop_prefs: dict[str, Any] = {
             "launch_mode": "app",
-            "hotkey_pause": "Ctrl+Alt+F9",
-            "hotkey_haptics": "Ctrl+Alt+F10",
-            "hotkey_cycle_profile": "Ctrl+Alt+F11",
+            "global_hotkey_bindings": {
+                "pause": "Ctrl+Alt+F9",
+                "cycle_preset": "Ctrl+Alt+F10",
+                "toggle_haptics": "Ctrl+Alt+F11",
+            },
         }
         self.wiretap_events: list[dict[str, Any]] = [
             {"id": 1, "ts": 1.0, "channel": "hid_out", "summary": "EVT_1"},
@@ -608,7 +610,7 @@ class LiveUiServer:
         if path == "/api/desktop-prefs":
             if method == "POST" and isinstance(body, dict):
                 self.desktop_prefs.update(body)
-            return self._ok({"prefs": self.desktop_prefs, **self.desktop_prefs})
+            return self._ok({"desktop_prefs": self.desktop_prefs})
         if path == "/api/mock/mode":
             if self.mock_mode_status != 200:
                 return web.json_response(
@@ -668,7 +670,7 @@ class LiveUiServer:
             paused = bool((body or {}).get("paused", not self.state["manual_pause"]))
             self.state["manual_pause"] = paused
             self.state["easy"]["manual_pause"] = paused
-            return self._ok({"paused": paused, "state": self.state})
+            return self._ok({"manual_pause": paused, "state": self.state})
         if path == "/api/audio/live/start":
             self.state["audio"]["live_haptics"]["running"] = True
             return self._ok({"running": True})
