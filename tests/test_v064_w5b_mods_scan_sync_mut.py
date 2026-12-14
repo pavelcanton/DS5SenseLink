@@ -222,6 +222,7 @@ def test_f2_06_custom_scanner_content_layouts_and_mixed_dir_subpaths(
     nested_a.mkdir(parents=True)
     (nested_a / "NestedA.exe").write_bytes(b"MZ")
 
+    (pack_dir / "NestedUEGame" / "Engine").mkdir(parents=True)
     nested_b = pack_dir / "NestedUEGame" / "GameProj" / "Binaries" / "Win64"
     nested_b.mkdir(parents=True)
     (nested_b / "NestedB.exe").write_bytes(b"MZ")
