@@ -665,6 +665,38 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     assert eng_ag._policy.active_game is None
     assert eng_ag._arbiter.resolve().active_source == "DEFAULT"
 
+    # (9) Partial bundle with easy_mode preset='auto' & omitted haptics/connection_policy
+    #     must preserve imported easy_mode.auto_adapt=False and haptics_strength_pct=25 (gain=0.4)
+    eng_part, _ = _make_engine(tmp_path / "b9_part")
+    svc_part = _cb.ConfigBackupService(eng_part)
+    partial_easy = {
+        "schema_version": 1,
+        "kind": _cb.BACKUP_KIND,
+        "easy_prefs": {
+            "easy_mode": {
+                "preset": "auto",
+                "trigger_strength_pct": 80,
+                "haptics_strength_pct": 25,
+                "auto_adapt": False,
+            }
+        },
+    }
+    svc_part.import_bundle(partial_easy, mode="replace", dry_run=False)
+    assert eng_part._policy.auto_profile_enabled is False
+    assert eng_part.get_easy_controller().get_state().auto_adapt is False
+    assert eng_part.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(0.4)
+
+    eng_part.configure_haptics(haptics_gain=1.9)
+    eng_part.set_auto_profile_enabled(True)
+    partial_merge = {
+        **partial_easy,
+        "pro_settings": {"led_effects": {"mode": "battery"}},
+    }
+    svc_part.import_bundle(partial_merge, mode="merge", dry_run=False)
+    assert eng_part._policy.auto_profile_enabled is False
+    assert eng_part.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(0.4)
+    assert eng_part._fw2.get_led_effects_status()["config"]["mode"] == "battery"
+
 
 # =====================================================================
 # BUG-035: EasyPresetController playground state & rehydrate_from_prefs
@@ -1315,6 +1347,43 @@ def test_concurrency_021_dock_sleep_exit_respects_yield_and_manual_pause(
         eng._live_haptics.set_paused(True, reason="dock_sleep")
         _pe.handle_engine_fw2_side_effects(eng, eng._transport, InputState(), eff)
         assert eng._live_haptics.get_status().paused is True
+        eng.set_manual_pause(False)
+        assert eng._live_haptics.get_status().paused is False
+
+        # Lattice 1: dock -> suspend -> undock (while suspended) -> resume unpauses cleanly
+        eff_on = _pe.Fw2TickEffect(
+            False, False, False, False, dock_sleep_active=True, dock_sleep_changed=True
+        )
+        eng._fw2._dock_sleep._active = True
+        _pe.handle_engine_fw2_side_effects(eng, eng._transport, InputState(), eff_on)
+        _pe.apply_engine_suspend(eng)
+        eng._fw2._dock_sleep._active = False
+        _pe.handle_engine_fw2_side_effects(eng, eng._transport, InputState(), eff)
+        assert eng._live_haptics.get_status().paused is True
+        assert eng._live_haptics.get_status().pause_reason == "system_suspend"
+        _pe.apply_engine_resume(eng)
+        assert eng._live_haptics.get_status().paused is False
+
+        # Lattice 2: suspend -> dock -> resume (while docked) -> undock unpauses cleanly
+        _pe.apply_engine_suspend(eng)
+        eng._fw2._dock_sleep._active = True
+        _pe.handle_engine_fw2_side_effects(eng, eng._transport, InputState(), eff_on)
+        _pe.apply_engine_resume(eng)
+        assert eng._live_haptics.get_status().paused is True
+        assert eng._live_haptics.get_status().pause_reason == "dock_sleep"
+        eng._fw2._dock_sleep._active = False
+        _pe.handle_engine_fw2_side_effects(eng, eng._transport, InputState(), eff)
+        assert eng._live_haptics.get_status().paused is False
+
+        # Lattice 3: manual_pause release during active suspend stays paused ('system_suspend')
+        eng.set_manual_pause(True)
+        _pe.apply_engine_suspend(eng)
+        eng.set_manual_pause(False)
+        st_mp_sus = eng._live_haptics.get_status()
+        assert st_mp_sus.paused is True
+        assert st_mp_sus.pause_reason == "system_suspend"
+        _pe.apply_engine_resume(eng)
+        assert eng._live_haptics.get_status().paused is False
     finally:
         eng.stop_live_haptics()
 

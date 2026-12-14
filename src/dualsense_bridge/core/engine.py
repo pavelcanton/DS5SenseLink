@@ -98,7 +98,11 @@ class DualSenseWorkbenchEngine(
         self._policy = _yield_policy.YieldPolicyController(
             flush_lock=self._flush_lock, profiles=self._profiles, arbiter=self._arbiter,
             on_enter_yield=self._on_enter_yield,
-            set_live_paused=lambda p, r: self._live_haptics.set_paused(p, reason=r),
+            set_live_paused=lambda _p, _r: (
+                _power_events.reconcile_engine_live_haptics_pause_locked(
+                    self, require_running=False
+                )
+            ),
             is_live_running=lambda: self._live_haptics.get_status().running,
             mute_usb_speaker=self._mute_usb_speaker_for_haptics)
         self._broadcaster, self._replayer = SnapshotBroadcaster(maxsize=16), RecordingReplayer()

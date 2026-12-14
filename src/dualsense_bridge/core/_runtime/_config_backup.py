@@ -450,6 +450,31 @@ class ConfigBackupService:
             "pro_settings": {"changed_sections": changed_pro},
         }
 
+    def _refresh_active_game_profile(
+        self, incoming_ids: set[str], mode: BackupImportMode
+    ) -> None:
+        pol = getattr(self._engine, "_policy", None)
+        if pol is None:
+            return
+        should_flush = False
+        with contextlib.suppress(KeyError, OSError, RuntimeError, ValueError):
+            with getattr(pol, "lock", contextlib.nullcontext()):
+                ag = getattr(pol, "active_game", None)
+                ag_pid = getattr(ag, "profile_id", None)
+                if (
+                    ag is not None
+                    and isinstance(ag_pid, str)
+                    and (mode == "replace" or ag_pid in incoming_ids)
+                ):
+                    tx_mode = pol.effective_connection_mode(
+                        getattr(self._engine, "_transport", None)
+                    )
+                    pol.apply_yield_and_game_layer(ag, connection_mode=tx_mode, now=None)
+                    sync_effective_profile_overrides(self._engine)
+                    should_flush = True
+            if should_flush and callable(flush := getattr(self._engine, "flush_output", None)):
+                flush(note="backup_game_profile")
+
     def _apply_profiles(self, profs: list[ProfileConfigModel], mode: BackupImportMode) -> None:
         incoming_ids = {p.id for p in profs}
         if mode == "replace":
@@ -472,26 +497,7 @@ class ConfigBackupService:
         if isinstance(cur_def, str) and cur_def in incoming_ids:
             with contextlib.suppress(KeyError, OSError, RuntimeError):
                 self._engine.select_profile(cur_def)
-        pol = getattr(self._engine, "_policy", None)
-        if pol is not None:
-            should_flush = False
-            with contextlib.suppress(KeyError, OSError, RuntimeError, ValueError):
-                with getattr(pol, "lock", contextlib.nullcontext()):
-                    ag = getattr(pol, "active_game", None)
-                    ag_pid = getattr(ag, "profile_id", None)
-                    if (
-                        ag is not None
-                        and isinstance(ag_pid, str)
-                        and (mode == "replace" or ag_pid in incoming_ids)
-                    ):
-                        tx_mode = pol.effective_connection_mode(
-                            getattr(self._engine, "_transport", None)
-                        )
-                        pol.apply_yield_and_game_layer(ag, connection_mode=tx_mode, now=None)
-                        sync_effective_profile_overrides(self._engine)
-                        should_flush = True
-                if should_flush and callable(flush := getattr(self._engine, "flush_output", None)):
-                    flush(note="backup_game_profile")
+        self._refresh_active_game_profile(incoming_ids, mode)
 
     def _hydrate_live_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
         chords = easy.get("chords_enabled")
@@ -588,22 +594,62 @@ class ConfigBackupService:
         return merged
 
     def _reconcile_post_easy_pro_state(
-        self, easy: dict[str, Any], pro: dict[str, Any], applied_pro: dict[str, Any]
+        self,
+        easy: dict[str, Any],
+        pro: dict[str, Any],
+        applied_pro: dict[str, Any],
+        mode: BackupImportMode,
     ) -> None:
         em = easy.get("easy_mode")
         if not (isinstance(em, dict) and em.get("preset") == "auto"):
             return
         if applied_pro:
-            reapply = dict(applied_pro)
-            if type(easy.get("chords_enabled")) is bool and "hardware_deck" not in pro:
-                reapply.pop("hardware_deck", None)
-            apply_pro_settings_live(self._engine, reapply)
+            reapply: dict[str, Any] = {}
+            if "haptics" in pro and "haptics" in applied_pro:
+                reapply["haptics"] = applied_pro["haptics"]
+            if "connection_policy" in pro and "connection_policy" in applied_pro:
+                reapply["connection_policy"] = applied_pro["connection_policy"]
+            if ("power_guardian" in pro or mode == "replace") and "power_guardian" in applied_pro:
+                reapply["power_guardian"] = applied_pro["power_guardian"]
+            if reapply:
+                apply_pro_settings_live(self._engine, reapply)
         self._sync_active_profile_locked()
+
+    def _capture_live_runtime_rollback(self) -> dict[str, Any]:
+        pol = getattr(self._engine, "_policy", None)
+        with getattr(pol, "lock", contextlib.nullcontext()):
+            yield_games = frozenset(self._engine._direct_hid_yield_games)
+            force_games = frozenset(getattr(pol, "force_profile_games", ())) if pol else frozenset()
+        chains = getattr(self._engine, "_auto_chains", None)
+        dismissed_mods: frozenset[str] | None = None
+        if chains is not None and hasattr(chains, "_dismissed_mod_suggestions"):
+            with getattr(chains, "_lock", contextlib.nullcontext()):
+                dismissed_mods = frozenset(chains._dismissed_mod_suggestions)
+        easy_ctrl = getattr(self._engine, "_easy_ctrl", None)
+        easy_meta: tuple[bool | None, bool | None] | None = None
+        if easy_ctrl is not None and hasattr(easy_ctrl, "_lock"):
+            with easy_ctrl._lock:
+                easy_meta = (
+                    getattr(easy_ctrl, "_prev_eco_throttle", None),
+                    getattr(easy_ctrl, "_prev_pg_enabled", None),
+                )
+        manual_layer: Any = None
+        arb = getattr(self._engine, "_arbiter", None)
+        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_layers"):
+            with arb._lock:
+                manual_layer = arb._layers.get("MANUAL_LAB")
+        return {
+            "yield_games": yield_games,
+            "force_games": force_games,
+            "dismissed_mods": dismissed_mods,
+            "easy_state": easy_ctrl.get_state() if easy_ctrl is not None else None,
+            "easy_meta": easy_meta,
+            "manual_layer": manual_layer,
+        }
 
     def _capture_rollback_state(self, *, mode: BackupImportMode = "merge") -> dict[str, Any]:
         pro_store = resolve_engine_settings_store(self._engine)
         easy_store = self._engine.get_easy_prefs_store()
-        easy_ctrl = getattr(self._engine, "_easy_ctrl", None)
         pro_corrupt = easy_corrupt = False
         try:
             pro_files = pro_store.snapshot_raw_files()
@@ -621,16 +667,6 @@ class ConfigBackupService:
         for p in self._export_portable_profiles():
             with contextlib.suppress(KeyError):
                 profs.append(self._engine.get_profile(str(p["id"])))
-        pol = getattr(self._engine, "_policy", None)
-        pol_lock = getattr(pol, "lock", None)
-        with (pol_lock if pol_lock is not None else contextlib.nullcontext()):
-            yield_games = frozenset(self._engine._direct_hid_yield_games)
-            force_games = frozenset(getattr(pol, "force_profile_games", ())) if pol else frozenset()
-        chains = getattr(self._engine, "_auto_chains", None)
-        dismissed_mods: frozenset[str] | None = None
-        if chains is not None and hasattr(chains, "_dismissed_mod_suggestions"):
-            with getattr(chains, "_lock", contextlib.nullcontext()):
-                dismissed_mods = frozenset(chains._dismissed_mod_suggestions)
         return {
             "profs": profs,
             "games": self._catalog.list_user_games() if self._catalog is not None else [],
@@ -640,11 +676,39 @@ class ConfigBackupService:
             "pro_corrupt": pro_corrupt,
             "easy_raw": easy_raw,
             "easy_corrupt": easy_corrupt,
-            "yield_games": yield_games,
-            "force_games": force_games,
-            "dismissed_mods": dismissed_mods,
-            "easy_state": easy_ctrl.get_state() if easy_ctrl is not None else None,
+            **self._capture_live_runtime_rollback(),
         }
+
+    def _restore_live_runtime_rollback(self, snap: dict[str, Any]) -> None:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self._engine.set_connection_policy(
+                direct_hid_yield_games=snap["yield_games"],
+                force_profile_games=snap.get("force_games", frozenset()),
+            )
+        chains = getattr(self._engine, "_auto_chains", None)
+        if (
+            chains is not None
+            and snap.get("dismissed_mods") is not None
+            and hasattr(chains, "_dismissed_mod_suggestions")
+        ):
+            with getattr(chains, "_lock", contextlib.nullcontext()):
+                chains._dismissed_mod_suggestions = set(snap["dismissed_mods"])
+        easy_ctrl = getattr(self._engine, "_easy_ctrl", None)
+        if easy_ctrl is not None and snap["easy_state"] is not None:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                easy_ctrl.restore_local_state(snap["easy_state"])
+                if isinstance(em_meta := snap.get("easy_meta"), tuple) and hasattr(
+                    easy_ctrl, "_lock"
+                ):
+                    with easy_ctrl._lock:
+                        easy_ctrl._prev_eco_throttle, easy_ctrl._prev_pg_enabled = em_meta
+        arb = getattr(self._engine, "_arbiter", None)
+        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_layers"):
+            with arb._lock:
+                if snap.get("manual_layer") is not None:
+                    arb._layers["MANUAL_LAB"] = snap["manual_layer"]
+                else:
+                    arb._layers.pop("MANUAL_LAB", None)
 
     def _rollback_apply(self, snap: dict[str, Any]) -> None:
         with contextlib.suppress(OSError, ValueError, RuntimeError, KeyError):
@@ -664,23 +728,7 @@ class ConfigBackupService:
             easy_store = self._engine.get_easy_prefs_store()
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 easy_store.restore_raw_bytes(snap["easy_raw"])
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            self._engine.set_connection_policy(
-                direct_hid_yield_games=snap["yield_games"],
-                force_profile_games=snap.get("force_games", frozenset()),
-            )
-        chains = getattr(self._engine, "_auto_chains", None)
-        if (
-            chains is not None
-            and snap.get("dismissed_mods") is not None
-            and hasattr(chains, "_dismissed_mod_suggestions")
-        ):
-            with getattr(chains, "_lock", contextlib.nullcontext()):
-                chains._dismissed_mod_suggestions = set(snap["dismissed_mods"])
-        easy_ctrl = getattr(self._engine, "_easy_ctrl", None)
-        if easy_ctrl is not None and snap["easy_state"] is not None:
-            with contextlib.suppress(OSError, ValueError, RuntimeError):
-                easy_ctrl.restore_local_state(snap["easy_state"])
+        self._restore_live_runtime_rollback(snap)
 
     def import_bundle(
         self,
@@ -708,7 +756,7 @@ class ConfigBackupService:
                         )
                     applied_pro = self._apply_pro_settings(pro, mode)
                     self._apply_easy_prefs(easy, mode)
-                    self._reconcile_post_easy_pro_state(easy, pro, applied_pro)
+                    self._reconcile_post_easy_pro_state(easy, pro, applied_pro, mode)
                 except BaseException:
                     self._rollback_apply(rb_snap)
                     raise
