@@ -47,18 +47,17 @@ class Fw3RuntimeCoordinator:
         _process_enumerator: Callable[..., Sequence[_pl.ProcessCandidate]] | None = None,
         _process_capture_factory: Callable[..., CaptureSource] | None = None,
     ) -> None:
-        for nm, fn in (
-            ("transport_factory", transport_factory), ("device_enumerator", device_enumerator),
-            ("_process_enumerator", _process_enumerator),
-            ("_process_capture_factory", _process_capture_factory),
-        ):
+        for nm, fn in (("transport_factory", transport_factory),
+                       ("device_enumerator", device_enumerator),
+                       ("_process_enumerator", _process_enumerator),
+                       ("_process_capture_factory", _process_capture_factory)):
             if fn is not None and not callable(fn):
                 raise TypeError(f"{nm} must be callable or None")
         self._platform = sys.platform if _platform is None else _platform
         self._os_build = _resolve_os_build(os_build, self._platform)
         self._process_loopback_supported = _pl.is_process_loopback_supported(
             self._os_build, platform=self._platform)
-        self._lock, self._pl_config_lock = threading.Lock(), threading.Lock()
+        self._lock, self._pl_config_lock = threading.Lock(), threading.RLock()
         self._scan_lock, self._scan_local = threading.Lock(), threading.local()
         self._pgen, self._active_pgen, self._pexe, self._ptree = 0, 0, "", True
         self._ppid: int | None = None
@@ -78,10 +77,8 @@ class Fw3RuntimeCoordinator:
         lsgen = getattr(self._scan_local, "sgen", None)
         lyield = getattr(self._scan_local, "is_yielding", None)
         with self._lock:
-            aborted = (
-                self._stopping or (lsgen is not None and self._stop_gen != lsgen)
-                or (lgen is not None and self._scan_gen != lgen)
-            )
+            aborted = (self._stopping or (lsgen is not None and self._stop_gen != lsgen)
+                       or (lgen is not None and self._scan_gen != lgen))
         if aborted or (callable(lyield) and bool(lyield())):
             raise OSError("Aborted: yield or stop active")
         return self._raw_tx_factory(dev)
@@ -107,8 +104,7 @@ class Fw3RuntimeCoordinator:
                 if gen != self._active_pgen:
                     return
                 self._ppid, self._pexe = None, ""
-            if getattr(self._auto_follow, "_manual_pin_pid", None) == target_pid:
-                self._auto_follow.on_manual_configure(None)
+            self._auto_follow.clear_manual_pin_if_matches(target_pid)
             self._auto_follow.mark_pid_access_denied(target_pid)
             if fallback_cb is not None:
                 with contextlib.suppress(Exception):
@@ -117,13 +113,10 @@ class Fw3RuntimeCoordinator:
         self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
         with self._lock:
             sup, pid, err = self._process_loopback_supported, self._ppid, self._perr
-            return {
-                "supported": sup, "os_build": self._os_build, "last_error": err,
-                "min_build": _pl.MIN_PROCESS_LOOPBACK_BUILD, "target_pid": pid,
-                "active": bool(sup and pid is not None and not err),
-                "target_exe": self._pexe, "include_tree": self._ptree,
-                **self._auto_follow.get_status(),
-            }
+            return {"supported": sup, "os_build": self._os_build, "last_error": err,
+                    "min_build": _pl.MIN_PROCESS_LOOPBACK_BUILD, "target_pid": pid,
+                    "active": bool(sup and pid is not None and not err), "target_exe": self._pexe,
+                    "include_tree": self._ptree, **self._auto_follow.get_status()}
     def list_audio_processes(self, limit: int = 128) -> list[_Dict]:
         lim = _require_int_range("limit", limit, 1)
         cands = (
@@ -165,6 +158,7 @@ class Fw3RuntimeCoordinator:
         self, target_pid: int | None, *, include_tree: bool = True, is_mock: _MockFlag = False,
         apply_factory_cb: Callable[[_CapFac | None], None] | None = None,
         auto_follow: bool | None = None, _from_auto_follow: bool = False, _exe_override: str = "",
+        _expected_af_gen: int | None = None, _af_decision: Any = None, _af_now: float | None = None,
     ) -> tuple[_Dict, _CapFac | None]:
         tree = _require_bool("include_tree", include_tree)
         af = None if auto_follow is None else _require_bool("auto_follow", auto_follow)
@@ -172,6 +166,10 @@ class Fw3RuntimeCoordinator:
             "target_pid", target_pid, 1, 0xFFFFFFFF)
         with self._pl_config_lock:
             self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
+            if (_from_auto_follow and _expected_af_gen is not None and _af_decision is not None
+                    and not self._auto_follow.can_commit_decision(
+                        _af_decision, expected_gen=_expected_af_gen, now=_af_now)):
+                return self.get_process_loopback_status(), None
             if (pid is not None or af is True) and not self._process_loopback_supported:
                 raise _pl.ProcessLoopbackUnsupportedError(
                     f"Requires Win11 build >= {_pl.MIN_PROCESS_LOOPBACK_BUILD} "
@@ -191,14 +189,13 @@ class Fw3RuntimeCoordinator:
                     with self._lock:
                         self._active_pgen, self._ppid, self._pexe, self._ptree, self._perr = prev
                     raise
-            if af is not None:
-                self._auto_follow.set_enabled(af)
-            if not _from_auto_follow:
-                self._auto_follow.on_manual_configure(pid)
+            _pf.finalize_pl_auto_follow_state(
+                self, gen, pid, af, _from_auto_follow, _expected_af_gen, _af_decision, _af_now)
             return self.get_process_loopback_status(), fac
     def get_auto_follow_config(self) -> _Dict: return self._auto_follow.config.to_dict()
     def update_auto_follow_config(self, patch: Mapping[str, Any]) -> _Dict:
-        return self._auto_follow.update_config(patch).to_dict()
+        with self._pl_config_lock:
+            return self._auto_follow.update_config(patch).to_dict()
     def get_trigger_detents_status(self) -> _Dict: return self._detents.get_status()
     def update_trigger_detents_config(self, patch: Mapping[str, Any]) -> _Dict:
         self._detents.update_config(patch)
@@ -330,6 +327,7 @@ class Fw3RuntimeCoordinator:
         with self._lock:
             self._stop_gen += 1
         self._detents.reset()
+        _ac.disarm_multi_pad_secondary_slots(self._multi_pad)
         self._multi_pad.close_all()
 class _Host(Protocol):
     _fw2: Any

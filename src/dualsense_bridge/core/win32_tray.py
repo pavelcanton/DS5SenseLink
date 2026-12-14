@@ -277,6 +277,8 @@ class Win32TrayBackend:
                 if readd:
                     with self._io_lock:
                         self._icon_added = ok
+            elif msg == WM_TRAY_UPDATE:
+                self._hotkeys.mark_post_failed()
             return True
         return self._handle_close_or_endsession(libs, msg, wparam)
     def _wndproc(self, hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
@@ -366,6 +368,7 @@ class WindowsTrayController:
         self._timeouts = (_req_timeout("start_timeout_s", start_timeout_s),
                           _req_timeout("stop_timeout_s", stop_timeout_s))
         self._lock, self._ready_event = threading.Lock(), threading.Event()
+        self._update_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._running = self._starting = self._stop_requested = self._start_ok = False
         self._last_error: str | None = None
@@ -378,17 +381,32 @@ class WindowsTrayController:
     def current_state(self) -> TrayState: return cast(TrayState, self._locked_attr("_state"))
     @property
     def last_error(self) -> str | None: return cast(str | None, self._locked_attr("_last_error"))
+    def _push_latest_tooltip(self) -> None:
+        with self._update_lock:
+            with self._lock:
+                if not self._running:
+                    return
+                latest = self._state
+            _safe_call(
+                "update_tooltip", self._backend.update_tooltip,
+                format_tray_tooltip(latest), latest,
+            )
     def _pump_main(self) -> None:
         try:
+            init_state = self.current_state
             ok = bool(self._backend.initialize(
-                self.current_state, self._callbacks, lambda: self.current_state))
+                init_state, self._callbacks, lambda: self.current_state))
+            needs_sync = False
             with self._lock:
                 if run := (ok and not self._stop_requested):
                     self._start_ok, self._running, self._starting = True, True, False
-                    self._ready_event.set()
+                    needs_sync = self._state != init_state
                 elif not ok and self._last_error is None:
                     self._last_error = "Tray backend initialization failed"
             if run:
+                if needs_sync:
+                    self._push_latest_tooltip()
+                self._ready_event.set()
                 self._backend.run_message_loop()
         except Exception as exc:
             logger.warning("%s", msg := f"Tray message loop failed ({type(exc).__name__})")
@@ -445,8 +463,7 @@ class WindowsTrayController:
                 return
             self._state, running = state, self._running
         if running:
-            _safe_call(
-                "update_tooltip", self._backend.update_tooltip, format_tray_tooltip(state), state)
+            self._push_latest_tooltip()
     def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
         fn = getattr(self._backend, "show_notification", None) if self.is_running else None
         try:

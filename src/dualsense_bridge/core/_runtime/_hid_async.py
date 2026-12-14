@@ -4,18 +4,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
-import inspect
 import logging
 import threading
 import time
 import weakref
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection
 from typing import Any, Protocol
 
 from dualsense_bridge.core._runtime import _auto_chains as _ac
+from dualsense_bridge.core._runtime import _profile_overrides as _po
 from dualsense_bridge.core._runtime._yield_policy import (
     CoalescedAsyncFlusher,
     _task_dead_or_foreign,
+    validate_poll_hz,
 )
 from dualsense_bridge.core._runtime._yield_policy import (
     _cancel_task_safely as cancel_task_safely,
@@ -25,6 +26,8 @@ from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport,
 from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
 
 logger = logging.getLogger(__name__)
+maybe_run_bt_wake_followup = _po.maybe_run_bt_wake_followup
+run_teardown_steps = _po.run_teardown_steps_ordered
 def _timer_mod() -> Any:
     try:
         return importlib.import_module("dualsense_bridge.audio._win32_timer")
@@ -38,22 +41,6 @@ def consume_prelock_stop_cancel(task: asyncio.Task[Any] | None) -> bool:
         return False
     _PRELOCK_STOP_CANCELS.discard(task)
     return True
-async def run_teardown_steps(
-    steps: Sequence[Callable[[], Any]], *, on_cancelled_fallback: Callable[[], None] | None = None
-) -> None:
-    fatal: BaseException | None = None
-    for step in steps:
-        try:
-            if inspect.isawaitable(res := step()):
-                await res
-        except Exception as exc:
-            logger.debug("Teardown step suppressed %s", type(exc).__name__)
-        except BaseException as exc:
-            fatal = exc if fatal is None else fatal
-    if fatal is not None:
-        if on_cancelled_fallback is not None:
-            on_cancelled_fallback()
-        raise fatal
 def _close_quietly(tx: _Tx | None) -> None:
     if tx is not None:
         with contextlib.suppress(OSError, RuntimeError):
@@ -138,7 +125,11 @@ class EngineLifecycleHost(Protocol):
     _hid_read_lock: threading.Lock
     _running: bool
     _stopping: bool
+    _suspended: bool
     _was_connected: bool
+    _bt_seen_enhanced_rx: bool
+    _bt_wake_followup_at: float | None
+    _bt_last_feature05_recovery_ts: float | None
     _last_sent_command: Any
     _last_headphones_connected: bool | None
     _latest_input: InputState
@@ -201,16 +192,10 @@ def _finalize_physical_input(
             if rx_seq <= pump._finalized_seq:
                 return None
             pump._finalized_seq = rx_seq
-        wake = (prev_rx is not None and (now_rx - prev_rx) >= host._wake_resync_silence_s
-                and not host._policy.yield_active)
         fw2_flush = host._on_fw2_input_sample(tx, inp, now=now_rx)
-        note: str | None = None
-        if wake:
-            with host._flush_lock:
-                if host._transport is tx:
-                    host._last_sent_command, note = None, "wake_resync"
-        elif fw2_flush and not host._policy.yield_active and host._transport is tx:
-            note = "fw2_overlay"
+        note = _po.evaluate_physical_wake_recovery(
+            host, tx, inp, now_rx, prev_rx, fw2_flush=fw2_flush
+        )
     if note is not None and sync_flush and not host._stopping and host._transport is tx:
         host._flush_output_safe(note=note)
         return None
@@ -310,22 +295,28 @@ class FastHidInputPump:
         elif s is None and (time.monotonic() - t0) < 0.001:
             stop_evt.wait(0.004)
         self._maybe_poll_secondary_slots()
+    @staticmethod
+    def _sync_timer(tm: Any, held: bool, want: bool) -> bool:
+        if want == held:
+            return held
+        if want:
+            return bool(tm.acquire_high_res_timer_1ms())
+        tm.release_high_res_timer_1ms()
+        return False
     def _run(self, stop_evt: threading.Event) -> None:
         cur, host, held, tm = threading.current_thread(), self._host, False, _timer_mod()
         try:
             while not stop_evt.is_set():
-                want = not _skip_phys_read(host, host._transport)
-                if want != held:
-                    held = bool(tm.acquire_high_res_timer_1ms()) if want else (
-                        tm.release_high_res_timer_1ms() or False)
                 try:
+                    held = self._sync_timer(tm, held, not _skip_phys_read(host, host._transport))
                     self._step(stop_evt)
                 except Exception as exc:
                     logger.debug("Fast HID pump step error: %s", type(exc).__name__)
                     stop_evt.wait(0.02)
         finally:
             if held:
-                tm.release_high_res_timer_1ms()
+                with contextlib.suppress(Exception):
+                    tm.release_high_res_timer_1ms()
             with self._lock:
                 if self._thread is cur:
                     self._thread = self._stop_evt = None
@@ -335,12 +326,13 @@ def _signal_non_wedging_cancels(host: EngineLifecycleHost) -> None:
     for evt in list(host._active_hotplug_cancels):
         evt.set()
 def _close_host_transport_locked(host: EngineLifecycleHost) -> None:
-    with host._flush_lock:
-        tx, host._was_connected = host._transport, False
-        _close_quietly(tx)
+    _po.disarm_and_close_host_transport(host, _close_quietly)
 def _stop_fallback(host: EngineLifecycleHost, fw3: Any) -> None:
     host._fast_hid_pump.request_stop()
-    for fn in (host._live_haptics.stop, host._audio.finish_stop, lambda: _ac.on_engine_stop(host)):
+    for fn in (
+        host._live_haptics.stop, host._audio.finish_stop, host._audio.clear_stop,
+        lambda: _ac.on_engine_stop(host),
+    ):
         with contextlib.suppress(Exception):
             fn()
     _close_host_transport_locked(host)
@@ -350,8 +342,21 @@ def _stop_fallback(host: EngineLifecycleHost, fw3: Any) -> None:
         fw3.clear_stop()
     host._fw2.clear_stop()
     host._stopping = False
+def _open_tx_recording(tx: _Tx, opened_box: list[bool]) -> None:
+    tx.open()
+    opened_box[0] = True
+def _rollback_failed_start(host: _Host, tx: _Tx, opened: bool) -> None:
+    host._running = False
+    with contextlib.suppress(Exception):
+        host._fast_hid_pump.stop()
+    with contextlib.suppress(Exception):
+        _ac.on_engine_stop(host)
+    if opened:
+        host._was_connected = False
+        _close_quietly(tx)
 async def start_engine_lifecycle(host: _Host, hz: float) -> None:
     """Open transport if needed and start pump + poll loop with rollback on failure."""
+    clean_hz = validate_poll_hz(hz)
     loop = asyncio.get_running_loop()
     async with host._lifecycle_lock:
         task = host._loop_task
@@ -363,26 +368,23 @@ async def start_engine_lifecycle(host: _Host, hz: float) -> None:
             if live:
                 await cancel_task_safely(task)
         host._fw2.clear_stop()
+        host._audio.clear_stop()
+        if hasattr(host, "_suspended"):
+            host._suspended = False
         if (fw3 := getattr(host, "_fw3", None)) is not None:
             fw3.clear_stop()
-        tx, opened = host._transport, False
+        tx, opened_box = host._transport, [False]
         try:
             if not tx.is_connected:
-                tx.open()
-                opened = True
+                await asyncio.to_thread(_open_tx_recording, tx, opened_box)
             host._was_connected, host._running, host._stopping = tx.is_connected, True, False
             host._on_fw2_transport_reset(tx)
-            host._flush_output_safe(note="start")
-            host._fast_hid_pump.start()
+            await host._flush_output_async_safe(note="start")
+            await asyncio.to_thread(host._fast_hid_pump.start)
             await asyncio.to_thread(_ac.on_engine_start, host)
-            host._loop_task = asyncio.create_task(host._run_loop(1.0 / max(1.0, hz)))
+            host._loop_task = asyncio.create_task(host._run_loop(1.0 / max(1.0, clean_hz)))
         except BaseException:
-            host._running = False
-            host._fast_hid_pump.stop()
-            _ac.on_engine_stop(host)
-            if opened:
-                host._was_connected = False
-                _close_quietly(tx)
+            _rollback_failed_start(host, tx, opened_box[0])
             raise
 async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
     """Stop producers (pump, loop), then consumers (replay, haptics, telemetry, FW2/3) & HID."""
@@ -417,6 +419,7 @@ async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
         await run_teardown_steps(steps, on_cancelled_fallback=lambda: _stop_fallback(host, fw3))
     finally:
         host._stopping = False
+        host._audio.clear_stop()
         host._fw2.clear_stop()
         if fw3 is not None:
             fw3.clear_stop()
@@ -427,6 +430,7 @@ def _commit_hotplug_swap(host: _Host, new_tx: _Tx) -> tuple[_Tx, ConnectionMode,
         will_yield, _ = pol.compute_yield_decision(pol.active_game, connection_mode=mode)
         if will_yield:
             pol.reapply_active_game(connection_mode=mode, now=None, defer_speaker_mute=True)
+            _po.sync_effective_profile_overrides(host)
         old_tx = host._swap_transport(new_tx)
         with host._flush_lock:
             if host._transport is new_tx:
@@ -454,7 +458,12 @@ async def try_hotplug_reconnect(
     if not host._running or cancel_evt.is_set():
         await _close_async_safe(new_tx)
         return False
-    old_tx, mode, will_yield = _commit_hotplug_swap(host, new_tx)
+    try:
+        old_tx, mode, will_yield = _commit_hotplug_swap(host, new_tx)
+    except BaseException:
+        if host._transport is not new_tx:
+            _close_quietly(new_tx)
+        raise
     await _close_async_safe(old_tx)
     if not host._running or host._transport is not new_tx:
         return False
@@ -465,6 +474,7 @@ async def try_hotplug_reconnect(
             if not host._running or host._transport is not new_tx:
                 return False
             pol.reapply_active_game(connection_mode=mode, now=None, defer_speaker_mute=True)
+            _po.sync_effective_profile_overrides(host)
     if host._live_haptics.get_status().running and mode == "usb" and not host._policy.yield_active:
         await asyncio.to_thread(host._mute_usb_speaker_for_haptics)
     if not host._running or host._transport is not new_tx:
@@ -496,15 +506,10 @@ async def poll_physical_input(host: _Host) -> None:
         await host._flush_output_async_safe(note=result[1])
 async def maybe_handle_hotplug(host: _Host) -> None:
     """Handle physical disconnect transition and rate-limited hot-plug discovery."""
-    tx, connected = host._transport, host._transport.is_connected
-    if host._was_connected and not connected:
-        host._was_connected = False
-        with host._flush_lock:
-            host._last_sent_command = None
-            with contextlib.suppress(AttributeError):
-                host._last_headphones_connected = None
-        set_hp = getattr(host._live_haptics, "set_headphones_connected", None)
-        if callable(set_hp):
+    tx = host._transport
+    tx, connected, did_disconnect = _po.handle_physical_disconnect_locked(host, tx, tx.is_connected)
+    if did_disconnect:
+        if callable(set_hp := getattr(host._live_haptics, "set_headphones_connected", None)):
             with contextlib.suppress(Exception):
                 set_hp(False)
         host._audio.cancel_active_burst()
@@ -517,6 +522,7 @@ async def maybe_handle_hotplug(host: _Host) -> None:
         await host._try_hotplug_reconnect()
 async def run_engine_loop(host: _Host, interval_s: float) -> None:
     """Run periodic hotplug, physical HID read, arbitration sync, and snapshot broadcast loop."""
+    step_s = _po.validate_loop_interval_s(interval_s)
     detect_counter, next_tick = 0, time.perf_counter()
     try:
         while host._running:
@@ -548,9 +554,9 @@ async def run_engine_loop(host: _Host, interval_s: float) -> None:
             except (OSError, RuntimeError) as exc:
                 logger.warning("HID poll/tick I/O error: %s", type(exc).__name__)
             detect_counter += 1
-            next_tick += interval_s
+            next_tick += step_s
             delay = next_tick - (now_t := time.perf_counter())
-            if delay <= -3.0 * interval_s:
+            if delay <= -3.0 * step_s:
                 next_tick, delay = now_t, 0.0
             await asyncio.sleep(delay if delay > 0.0 else 0.0)
     finally:

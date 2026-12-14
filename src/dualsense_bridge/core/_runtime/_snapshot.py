@@ -168,20 +168,22 @@ def arbitration_to_dict(
     resolved: ResolvedArbitration, *, auto_profile_enabled: bool, foreground_exe: str | None,
     active_game: GameMetadata | None, connection_mode: ConnectionMode, yield_active: bool,
     yield_reason: str, force_override_native: bool, direct_hid_yield_games: Collection[str],
-    manual_pause: bool = False,
+    manual_pause: bool = False, force_profile_games: Collection[str] = (),
+    sticky_on_alt_tab: bool = True, focus_debounce_s: float = 1.5,
 ) -> dict[str, Any]:
     """Serialize arbitration & yield policy state directly."""
     return {
         "active_source": resolved.active_source, "label": resolved.label,
-        "active_layers": list(resolved.active_layers),
-        "auto_profile_enabled": auto_profile_enabled, "foreground_exe": foreground_exe,
-        "active_game": active_game.title if active_game else None,
+        "active_layers": list(resolved.active_layers), "auto_profile_enabled": auto_profile_enabled,
+        "foreground_exe": foreground_exe, "active_game": active_game.title if active_game else None,
         "active_game_id": active_game.game_id if active_game else None,
         "active_game_mode": active_game.passthrough_mode if active_game else None,
         "connection_mode": connection_mode, "yield_active": yield_active,
-        "yield_reason": yield_reason, "manual_pause": bool(manual_pause),
-        "force_override_native": force_override_native,
+        "yield_reason": yield_reason, "force_override_native": force_override_native,
+        "manual_pause": bool(manual_pause), "sticky_on_alt_tab": bool(sticky_on_alt_tab),
+        "focus_debounce_s": _finite_float(focus_debounce_s, 1.5),
         "direct_hid_yield_games": sorted(direct_hid_yield_games),
+        "force_profile_games": sorted(force_profile_games),
     }
 
 
@@ -366,8 +368,8 @@ class _EngineAuxMixin:
         res: dict[str, Any] = self._fw3.get_trigger_detents_status()
         return res
     def update_trigger_detents_config(self: _AuxHost, patch: dict[str, Any]) -> dict[str, Any]:
-        self._detents_baseline = None
         res: dict[str, Any] = self._fw3.update_trigger_detents_config(patch)
+        self._detents_baseline = None
         return res
     def is_wiretap_enabled(self: _AuxHost) -> bool: return bool(self._fw3.wiretap_enabled)
     def get_wiretap_status(self: _AuxHost) -> dict[str, Any]:
@@ -384,8 +386,7 @@ class _EngineAuxMixin:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         res: list[dict[str, Any]] = self._fw3.get_wiretap_events(
-            channel=channel, since_seq=since_seq, limit=limit
-        )
+            channel=channel, since_seq=since_seq, limit=limit)
         return res
     def record_dsx_wiretap_packet(
         self: _AuxHost, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
