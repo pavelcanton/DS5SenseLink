@@ -520,7 +520,47 @@ def _apply_haptics_and_mic(engine: Any, doc: Mapping[str, Any]) -> None:
             engine._audio.update_mic_dsp_config(m_cfg)
 
 
-def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
+def _apply_connection_policy_cfg(engine: Any, cp: Mapping[str, Any], *, flush: bool) -> None:
+    with contextlib.suppress(ValueError, RuntimeError, TypeError, OverflowError):
+        pol = getattr(engine, "_policy", None)
+        if "auto_profile_enabled" in cp and type(cp["auto_profile_enabled"]) is bool:
+            pol_auto = None if flush else getattr(pol, "set_auto_profile_enabled", None)
+            if callable(pol_auto):
+                pol_auto(cp["auto_profile_enabled"])
+            else:
+                engine.set_auto_profile_enabled(cp["auto_profile_enabled"])
+        pol_kwargs: dict[str, Any] = {}
+        if "force_override_native" in cp and type(cp["force_override_native"]) is bool:
+            pol_kwargs["force_override_native"] = cp["force_override_native"]
+        if hasattr(engine._policy, "sticky_on_alt_tab"):
+            if "sticky_on_alt_tab" in cp and type(cp["sticky_on_alt_tab"]) is bool:
+                pol_kwargs["sticky_on_alt_tab"] = cp["sticky_on_alt_tab"]
+            if (
+                "focus_debounce_s" in cp
+                and not isinstance(cp["focus_debounce_s"], bool)
+                and isinstance(cp["focus_debounce_s"], (int, float))
+                and math.isfinite(float(cp["focus_debounce_s"]))
+            ):
+                pol_kwargs["focus_debounce_s"] = float(cp["focus_debounce_s"])
+        if not pol_kwargs:
+            return
+        pol_apply = None if flush else getattr(pol, "apply_connection_policy", None)
+        if callable(pol_apply):
+            pol_apply(
+                getattr(engine, "_transport", None),
+                force_override_native=pol_kwargs.get("force_override_native"),
+                simulated_connection_mode=None,
+                direct_hid_yield_games=None,
+                force_profile_games=None,
+                sticky_on_alt_tab=pol_kwargs.get("sticky_on_alt_tab"),
+                focus_debounce_s=pol_kwargs.get("focus_debounce_s"),
+                now=None,
+            )
+        else:
+            engine.set_connection_policy(**pol_kwargs)
+
+
+def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any], *, flush: bool = True) -> None:
     if isinstance(pg := doc.get("power_guardian"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
             engine._fw2.update_power_guardian_config(pg)
@@ -534,11 +574,13 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
     if isinstance(a2t := doc.get("audio_trigger"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
             upd_a2t = getattr(engine, "update_audio_trigger_config", None)
-            if callable(upd_a2t):
+            if flush and callable(upd_a2t):
                 upd_a2t(dict(a2t))
             else:
                 mode = str(getattr(engine, "effective_connection_mode", "mock"))
                 engine._audio.update_audio_trigger_config(a2t, connection_mode=mode)
+                if a2t.get("enabled") is False and (arb := getattr(engine, "_arbiter", None)):
+                    arb.clear_layer("AUDIO_TRIGGER")
     if isinstance(td := doc.get("trigger_detents"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
             engine._fw3.update_trigger_detents_config(td)
@@ -551,24 +593,7 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
         with contextlib.suppress(ValueError, RuntimeError):
             engine._fw3.update_auto_follow_config(af)
     if isinstance(cp := doc.get("connection_policy"), Mapping):
-        with contextlib.suppress(ValueError, RuntimeError, TypeError, OverflowError):
-            if "auto_profile_enabled" in cp and type(cp["auto_profile_enabled"]) is bool:
-                engine.set_auto_profile_enabled(cp["auto_profile_enabled"])
-            pol_kwargs: dict[str, Any] = {}
-            if "force_override_native" in cp and type(cp["force_override_native"]) is bool:
-                pol_kwargs["force_override_native"] = cp["force_override_native"]
-            if hasattr(engine._policy, "sticky_on_alt_tab"):
-                if "sticky_on_alt_tab" in cp and type(cp["sticky_on_alt_tab"]) is bool:
-                    pol_kwargs["sticky_on_alt_tab"] = cp["sticky_on_alt_tab"]
-                if (
-                    "focus_debounce_s" in cp
-                    and not isinstance(cp["focus_debounce_s"], bool)
-                    and isinstance(cp["focus_debounce_s"], (int, float))
-                    and math.isfinite(float(cp["focus_debounce_s"]))
-                ):
-                    pol_kwargs["focus_debounce_s"] = float(cp["focus_debounce_s"])
-            if pol_kwargs:
-                engine.set_connection_policy(**pol_kwargs)
+        _apply_connection_policy_cfg(engine, cp, flush=flush)
 
 
 def apply_pro_settings_live(
@@ -576,7 +601,7 @@ def apply_pro_settings_live(
 ) -> None:
     """Apply validated Pro subsystem configs + optional default_profile_id into live engine."""
     _apply_haptics_and_mic(engine, doc)
-    _apply_subsystem_configs(engine, doc)
+    _apply_subsystem_configs(engine, doc, flush=flush)
     if select_default:
         pid = doc.get("default_profile_id")
         if not isinstance(pid, str) or not pid:

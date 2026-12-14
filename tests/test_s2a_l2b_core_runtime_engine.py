@@ -769,11 +769,47 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     assert eng_ml._arbiter.resolve().label == "easy:fps"
     assert eng_ml._audio.haptics_config.haptics_gain == pytest.approx(0.8)
     new_rb_reports = tx_ml.sent_reports[rb_start_idx[0]:]
-    assert len(new_rb_reports) >= 1
-    assert all(
-        rep.command.right_trigger is not None and rep.command.right_trigger.mode != "off"
-        for rep in new_rb_reports
-    )
+    assert len(new_rb_reports) == 1
+    assert new_rb_reports[0].command.right_trigger is not None
+    assert new_rb_reports[0].command.right_trigger.mode != "off"
+
+    # (10b) Self-merge export_bundle()->import_bundle(mode='merge') preserves MANUAL_LAB, and
+    #       rollback starting from unmodified built-in 'default' emits exactly 1 non-off TX
+    eng_sm, tx_sm = _make_engine(tmp_path / "b10_sm")
+    svc_sm = _cb.ConfigBackupService(eng_sm)
+    eng_sm.get_easy_controller().apply_preset("fps", now=1.0)
+    self_bundle = svc_sm.export_bundle()
+    svc_sm.import_bundle(self_bundle, mode="merge", dry_run=False)
+    assert eng_sm._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_sm._arbiter.resolve().label == "easy:fps"
+
+    rb_idx2 = [0]
+
+    def _boom_easy_write2(*_args: Any, **_kwargs: Any) -> None:
+        rb_idx2[0] = len(tx_sm.sent_reports)
+        raise OSError("simulated easy_prefs write failure 2")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_eprefs.EasyPrefsStore, "_write_doc_locked", _boom_easy_write2)
+        with pytest.raises(OSError, match="simulated easy_prefs"):
+            svc_sm.import_bundle(
+                {
+                    "schema_version": 1,
+                    "kind": _cb.BACKUP_KIND,
+                    "profiles": [
+                        ProfileConfigModel(id="tmp_custom_prof", name="Tmp").model_dump(mode="json")
+                    ],
+                    "pro_settings": {"default_profile_id": "tmp_custom_prof"},
+                },
+                mode="replace",
+                dry_run=False,
+            )
+    assert eng_sm._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_sm._arbiter.resolve().label == "easy:fps"
+    rb_reports2 = tx_sm.sent_reports[rb_idx2[0]:]
+    assert len(rb_reports2) == 1
+    assert rb_reports2[0].command.right_trigger is not None
+    assert rb_reports2[0].command.right_trigger.mode != "off"
 
     # (11) Transitioning from 'eco' -> 'fps' via replace/merge honors imported power_guardian
     eng_eco, _ = _make_engine(tmp_path / "b11_eco")

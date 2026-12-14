@@ -475,7 +475,24 @@ class ConfigBackupService:
             if should_flush and callable(flush := getattr(self._engine, "flush_output", None)):
                 flush(note="backup_game_profile")
 
-    def _prune_replaced_profiles(self, incoming_ids: set[str]) -> None:
+    def _prune_replaced_profiles(
+        self, incoming_ids: set[str], *, preserve_manual_lab: bool = False, flush: bool = True
+    ) -> None:
+        direct_store = (
+            getattr(self._engine, "_profiles", None)
+            if (preserve_manual_lab or not flush)
+            else None
+        )
+        del_fn = (
+            direct_store.delete_custom
+            if (direct_store is not None and callable(getattr(direct_store, "delete_custom", None)))
+            else self._engine.delete_custom_profile
+        )
+        reset_fn = (
+            direct_store.reset_builtin
+            if (direct_store is not None and callable(getattr(direct_store, "reset_builtin", None)))
+            else self._engine.reset_builtin_profile
+        )
         for existing in list(self._engine.list_profiles()):
             if existing.id in incoming_ids:
                 continue
@@ -485,10 +502,10 @@ class ConfigBackupService:
                 continue
             if orig == "custom":
                 with contextlib.suppress(KeyError):
-                    self._engine.delete_custom_profile(existing.id)
+                    del_fn(existing.id)
             elif orig == "builtin_override" and existing.id in BUILTIN_PROFILES:
                 with contextlib.suppress(KeyError):
-                    self._engine.reset_builtin_profile(existing.id)
+                    reset_fn(existing.id)
 
     def _refresh_default_slot_in_place(self, profile_id: str, *, flush: bool = True) -> None:
         with contextlib.suppress(KeyError, OSError, RuntimeError, ValueError):
@@ -527,7 +544,9 @@ class ConfigBackupService:
     ) -> None:
         incoming_ids = {p.id for p in profs}
         if mode == "replace":
-            self._prune_replaced_profiles(incoming_ids)
+            self._prune_replaced_profiles(
+                incoming_ids, preserve_manual_lab=preserve_manual_lab, flush=flush
+            )
         for prof in profs:
             self._engine.save_custom_profile(prof)
         cur_def = getattr(self._engine, "default_profile_id", None)
@@ -635,9 +654,10 @@ class ConfigBackupService:
         incoming_pro = {k: v for k, v in pro.items() if k != "schema_version"}
         merged = {**store.load(), **incoming_pro}
         store.save_snapshot(merged, preserve_extras=True)
-        apply_pro_settings_live(
-            self._engine, incoming_pro, select_default=("default_profile_id" in incoming_pro)
-        )
+        cur_def = getattr(self._engine, "default_profile_id", None)
+        inc_def = incoming_pro.get("default_profile_id")
+        def_changed = isinstance(inc_def, str) and inc_def != cur_def
+        apply_pro_settings_live(self._engine, incoming_pro, select_default=def_changed)
         self._sync_active_profile_locked()
         return merged
 
@@ -760,10 +780,21 @@ class ConfigBackupService:
 
     def _restore_live_runtime_rollback(self, snap: dict[str, Any]) -> None:
         with contextlib.suppress(OSError, ValueError, RuntimeError):
-            self._engine.set_connection_policy(
-                direct_hid_yield_games=snap["yield_games"],
-                force_profile_games=snap.get("force_games", frozenset()),
-            )
+            pol = getattr(self._engine, "_policy", None)
+            if pol is not None and callable(getattr(pol, "apply_connection_policy", None)):
+                pol.apply_connection_policy(
+                    getattr(self._engine, "_transport", None),
+                    force_override_native=None,
+                    simulated_connection_mode=None,
+                    direct_hid_yield_games=snap["yield_games"],
+                    force_profile_games=snap.get("force_games", frozenset()),
+                    now=None,
+                )
+            else:
+                self._engine.set_connection_policy(
+                    direct_hid_yield_games=snap["yield_games"],
+                    force_profile_games=snap.get("force_games", frozenset()),
+                )
         chains = getattr(self._engine, "_auto_chains", None)
         if (
             chains is not None
@@ -781,6 +812,9 @@ class ConfigBackupService:
                 ):
                     with easy_ctrl._lock:
                         easy_ctrl._prev_eco_throttle, easy_ctrl._prev_pg_enabled = em_meta
+        elif easy_ctrl is not None and hasattr(easy_ctrl, "reset_local_state_without_haptics"):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                easy_ctrl.reset_local_state_without_haptics()
         self._restore_manual_lab_slots(snap)
 
     def _rollback_apply(self, snap: dict[str, Any]) -> None:

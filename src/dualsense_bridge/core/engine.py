@@ -537,8 +537,10 @@ class DualSenseWorkbenchEngine(
     def process_base64_haptic_audio(self, b64_payload: str) -> dict[str, Any]:
         tx, mode, is_mock = self._tx_context()
         return self._audio.process_type10_for_transport(
-            b64_payload, tx, connection_mode=mode, yield_active=self._policy.yield_active,
-            is_mock=is_mock, is_yielding=self._policy.is_yielding)
+            b64_payload, tx, connection_mode=mode,
+            yield_active=_power_events.is_engine_tx_suppressed(self),
+            is_mock=is_mock,
+            is_yielding=lambda: _power_events.is_engine_tx_suppressed(self))
     def run_haptics_pipeline(
         self, stereo_frames: Sequence[tuple[float, float]],
         *, rumble_left: int = 0, rumble_right: int = 0,
@@ -553,9 +555,10 @@ class DualSenseWorkbenchEngine(
     ) -> dict[str, Any]:
         tx, mode, is_mock = self._tx_context()
         return self._audio.run_channel_test_for_transport(
-            target, tx, connection_mode=mode, yield_active=self._policy.yield_active,
+            target, tx, connection_mode=mode,
+            yield_active=_power_events.is_engine_tx_suppressed(self),
             is_mock=is_mock, duration_ms=duration_ms, gain=gain, frequency_hz=frequency_hz,
-            is_yielding=self._policy.is_yielding)
+            is_yielding=lambda: _power_events.is_engine_tx_suppressed(self))
     def get_audio_trigger_status(self, *, now: float | None = None) -> _Dict:
         return self._audio.get_audio_trigger_status(
             connection_mode=self.effective_connection_mode, now=now)
