@@ -573,7 +573,7 @@
       notify("Короткий безопасный импульс отправлен на DualSense!");
     }));
     const panicBtn = el("button", { id: "easy-btn-panic-stop", type: "button", className: "btn btn-danger-outline", "aria-keyshortcuts": "Alt+0 Shift+Escape", title: "Экстренный стоп курков и вибрации (Alt+0 / Shift+Esc)", textContent: "⏹ Стоп" });
-    panicBtn.addEventListener("click", safeBtn(panicBtn, async () => { if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.runPanicReset === "function") await window.DSB_WIDGETS.runPanicReset(); }));
+    panicBtn.addEventListener("click", safeBtn(panicBtn, async () => (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.runPanicReset === "function" ? window.DSB_WIDGETS.runPanicReset() : false)));
     const liveHapBtn = el("button", { id: "easy-btn-live-haptics", type: "button", className: "btn btn-secondary btn-xs", "aria-pressed": "false", title: "Включить или остановить живую аудио-хаптику по звуку игры", textContent: "🎵 Живая хаптика: Выкл" });
     liveHapBtn.addEventListener("click", safeBtn(liveHapBtn, async () => {
       if (state.liveHapRunning) { await api().apiJson("/api/audio/live/stop", "POST", {}); state.liveHapRunning = false; notify("Живая аудио-хаптика остановлена."); }

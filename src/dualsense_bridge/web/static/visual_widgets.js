@@ -140,8 +140,9 @@
     if (!btn) return;
     const opts = typeof optsOrConfirmText === "string" ? { confirmText: optsOrConfirmText, onConfirm: maybeOnConfirm } : (optsOrConfirmText || {});
     const baseText = opts.baseText || btn.textContent, confirmText = opts.confirmText || "Подтвердить?", timeoutMs = Number(opts.timeoutMs) || 4000;
+    const tUi = (s) => (window.DSB_I18N && typeof window.DSB_I18N.t === "function" ? window.DSB_I18N.t(s) : s);
     let timer = null;
-    const disarm = () => { if (timer !== null) { clearTimeout(timer); timer = null; } btn.removeAttribute("data-confirm-armed"); btn.textContent = baseText; };
+    const disarm = () => { if (timer !== null) { clearTimeout(timer); timer = null; } btn.removeAttribute("data-confirm-armed"); btn.textContent = tUi(baseText); };
     btn.addEventListener("keydown", (evt) => {
       if (evt && evt.key === "Escape" && btn.getAttribute("data-confirm-armed") === "true") { evt.preventDefault(); disarm(); }
     });
@@ -149,7 +150,7 @@
     btn.addEventListener("click", async () => {
       if (btn.disabled) return;
       if (btn.getAttribute("data-confirm-armed") !== "true") {
-        btn.setAttribute("data-confirm-armed", "true"); btn.textContent = confirmText;
+        btn.setAttribute("data-confirm-armed", "true"); btn.textContent = tUi(confirmText);
         timer = setTimeout(disarm, timeoutMs); return;
       }
       disarm();
@@ -407,7 +408,8 @@
       const sc = Number(scale.sel.value || 100) / 100, padAdd = padOpt.sel.value === "1" ? 120 : 0;
       const opVal = Number(opacity.sel.value || 90);
       const opNote = opVal <= 25 ? " · Низкая прозрачность (≤25%): проверьте читаемость и контраст поверх яркого видео." : "";
-      sizeHint.textContent = `Рекомендуемый размер OBS Browser Source: ${Math.round((bw + padAdd) * sc)}×${Math.round(bh * sc)} px${opNote}`;
+      const hintTxt = `Рекомендуемый размер OBS Browser Source: ${Math.round((bw + padAdd) * sc)}×${Math.round(bh * sc)} px${opNote}`;
+      if (window.DSB && typeof window.DSB.setText === "function") window.DSB.setText(sizeHint, hintTxt); else sizeHint.textContent = hintTxt;
       const qs = params.toString(), relPath = qs ? `/overlay?${qs}` : "/overlay", fullUrl = `${origin}${relPath}`;
       urlOut.value = fullUrl; openLink.setAttribute("href", relPath); return fullUrl;
     };

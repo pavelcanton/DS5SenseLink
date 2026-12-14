@@ -239,9 +239,15 @@
   ]);
   function translateError(errOrMsg, errorCode = "") {
     const code = String(errorCode || (errOrMsg && errOrMsg.errorCode) || "").trim();
+    const raw = typeof errOrMsg === "string" ? errOrMsg.trim() : String((errOrMsg && errOrMsg.message) || errOrMsg || "").trim();
+    if (currentLang === "en") {
+      if (!raw) return code ? `Error: ${code}` : "An unknown error occurred. Please try again.";
+      const hm = raw.match(/^HTTP\s+(\d{3})\b/i);
+      if (hm) { const s = Number(hm[1]); return s === 400 ? "Bad request (HTTP 400). Check your input." : s === 403 ? "Security token expired (HTTP 403). Reload the page." : s === 404 ? "Requested item or route not found (HTTP 404)." : s === 409 ? "State conflict (HTTP 409). Refresh and try again." : s >= 500 ? `Internal local server error (HTTP ${s}).` : `Request failed: ${raw.slice(0, 140)}`; }
+      return hasCyrillic(raw) ? translateTextToEn(raw) : (/^(?:Request failed|Error|Bad request|Security token|Requested item|State conflict|Internal local)/i.test(raw) ? raw : `Request failed: ${raw.slice(0, 140)}`);
+    }
     const codeHit = code ? own(ERROR_CODE_RU, code) : undefined;
     if (codeHit && !GENERIC_ERROR_CODES.has(code)) return codeHit;
-    const raw = typeof errOrMsg === "string" ? errOrMsg.trim() : String((errOrMsg && errOrMsg.message) || errOrMsg || "").trim();
     if (!raw) return codeHit || "Произошла неизвестная ошибка. Повторите попытку.";
     const rawHit = own(ERROR_CODE_RU, raw) || own(REASON_RU, raw);
     if (rawHit) return rawHit;
@@ -567,7 +573,7 @@
     "Прямая телеметрия автосимуляторов (Forza, F1, Assetto Corsa, BeamNG): педали и тахометр (Alt+4)": "Live racing sim telemetry (Forza, F1, Assetto Corsa, BeamNG): pedals & RPM (Alt+4)", "Расширенный менеджер модов DualSense: скачивание, проверка SHA-256, установка и откат (Alt+6)": "Advanced DualSense Mod Hub: download, SHA-256 check, install & rollback (Alt+6)",
     "Ручная настройка сопротивления курков L2/R2 на графике, рисование кривых и запись (Alt+2)": "Manual L2/R2 trigger resistance curves, painter & recorder (Alt+2)", "Советы по выбору кабеля USB-C, адаптера DS5Dongle и совместимости DualSense на ПК (Alt+8)": "USB-C cable, DS5Dongle & PC DualSense compatibility guide (Alt+8)",
     "Состояние геймпада, живая схема кнопок, подсветка, заряд и правила авто-уступки играм (Alt+1)": "Controller status, live diagram, lightbar, battery & Auto-Yield rules (Alt+1)", "Экстренный стоп курков и вибрации (Alt+0 / Shift+Esc)": "Emergency stop triggers & rumble (Alt+0 / Shift+Esc)",
-    "Недоступно в режиме ожидания: подключите DualSense": "Unavailable in Standby: connect DualSense", "Мост поставлен на паузу.": "Bridge paused.", "Работа моста возобновлена.": "Bridge resumed.",
+    "Недоступно в режиме ожидания: подключите DualSense": "Unavailable in Standby: connect DualSense", "Мост поставлен на паузу.": "Bridge paused.", "Работа моста возобновлена.": "Bridge resumed.", "Точно очистить?": "Confirm clear?", "Точно откатить все моды?": "Confirm rollback all?", "Подтвердить?": "Confirm?", "— выбрать пресет —": "— select preset —",
   };
 
   const EN_RX = [
@@ -577,7 +583,7 @@
     [/^(L2|R2):\s*Выкл\s*·\s*Свободен\s*\((S\d+)\)$/i, "$1: Off · Free ($2)"], [/^(\d+)\s*мин$/i, "$1 min"], [/^Idle:\s*([0-9.]+)\s*с$/i, "Idle: $1 s"], [/^BT\s*≤(\d+)\s*Гц$/i, "BT ≤$1 Hz"],
     [/^Пульт:\s*ВЫКЛ\s*\(Opt-in\)\s*·\s*Действий:\s*(\d+)$/i, "Couch: OFF (Opt-in) · Actions: $1"], [/^Режим:\s*Статический\s*·\s*Кадров:\s*(\d+)$/i, "Mode: Static · Frames: $1"], [/^([−-]?[0-9.]+)\s*дБ$/i, "$1 dB"], [/^Gate:\s*Closed\s*\(([−-]?[0-9.]+)\s*дБ\)$/i, "Gate: Closed ($1 dB)"],
     [/^([0-9.]+)\s*км\/ч$/i, "$1 km/h"], [/^P\s*([0-9.-]+)\s*·\s*Y\s*([0-9.-]+)\s*·\s*R\s*([0-9.-]+)\s*°\/с$/i, "P $1 · Y $2 · R $3 °/s"], [/^Выбрано:\s*(\d+)(?:\s*\(показано:\s*(\d+)\))?$/i, "Selected: $1"], [/^Актуальная\s*·\s*(.+)$/i, "Latest · $1"],
-    [/^Рекомендуемый размер OBS Browser Source:\s*(.+)$/i, "Recommended OBS Browser Source size: $1"], [/^Установлен драйвер usbip2_ude:\s*(.+?)\.\s*Старше актуальной версии\s*(.+)\.$/i, "usbip2_ude driver $1 installed. Older than latest $2."],
+    [/^Рекомендуемый размер OBS Browser Source:\s*(.+)$/i, (_m, r) => `Recommended OBS Browser Source size: ${r.replace("Низкая прозрачность (≤25%): проверьте читаемость и контраст поверх яркого видео.", "Low opacity (≤25%): check readability and contrast over bright video.")}`], [/^Установлен драйвер usbip2_ude:\s*(.+?)\.\s*Старше актуальной версии\s*(.+)\.$/i, "usbip2_ude driver $1 installed. Older than latest $2."],
     [/^Цель:\s*ПК на Windows 10 \/ 11.*Рекомендуем\s*([A-Z0-9-]+)\s*\(([^)]+)\):.*$/i, "Target: Windows 10/11 PC (USB-C, DS5Dongle or Bluetooth; port :3240 isolated, non-CNVi safe). Recommended $1 ($2): 12–15 h battery, reinforced triggers, full DS5Dongle v0.8.0 support."],
     [/^Вкладки Pro:\s*(.+)$/i, "Pro tabs: $1"], [/^Экстренный стоп:\s*(.+)$/i, "Emergency stop: $1"], [/^Справка:\s*(.+)$/i, "Help: $1"],
     [/^Связь:\s*(.+)$/i, "Link: $1"], [/^Мост:\s*Активен$/i, "Bridge: Active"], [/^Мост:\s*Пауза$/i, "Bridge: Paused"], [/^Мост:\s*Ожидание$/i, "Bridge: Standby"], [/^Уступка:\s*(.+)$/i, "Yield: $1"],
@@ -601,7 +607,7 @@
     [/^(L2|R2):\s*Ожидание\s*·\s*(S\d+)$/i, "$1: Standby · $2"], [/^Сборка Windows\s+(\d+)\s+поддерживает попроцессный WASAPI loopback-захват\.$/i, "Windows Build $1 supports per-process WASAPI loopback capture."],
     [/^(L2|R2):\s*([^·]+?)\s*·\s*([^(]+?)\s*\((S\d+)\)$/i, (_m, s, mode, st, loc) => `${s}: ${translateTextToEn(mode)} · ${translateTextToEn(st)} (${loc})`],
     [/^Конфликтов Steam Input для нативных игр не найдено \(глобально:\s*(.+)\)\.$/i, (_m, g) => `No Steam Input conflicts for native games (global: ${g === "неизвестно" ? "unknown" : g === "вкл" ? "on" : g === "выкл" ? "off" : g}).`],
-    [/^Локальный UDP\s+(\S+)\s+свободен для модов DSX(.*)$/i, "Local UDP $1 is available for DSX mods$2"],
+    [/^Локальный UDP\s+(\S+)\s+свободен для модов DSX(.*)$/i, "Local UDP $1 is available for DSX mods$2"], [/^Сторона\s+(LEFT|RIGHT)\s*·\s*Зона\s+(\d+)\s*=\s*(.+)$/i, "Side $1 · Zone $2 = $3"],
   ];
 
   function translateTextToEn(raw) {

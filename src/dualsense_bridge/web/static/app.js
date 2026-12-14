@@ -665,6 +665,7 @@ function wireConnectionAndOutputControls() {
   }));
   on("btn-panic-stop", "click", safeButtonAction("btn-panic-stop", async () => {
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.runPanicReset === "function") return window.DSB_WIDGETS.runPanicReset();
+    return false;
   }));
   on("btn-overview-live-haptics", "click", safeButtonAction("btn-overview-live-haptics", async () => {
     if (lastLiveHapRunning) {

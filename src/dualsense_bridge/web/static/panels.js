@@ -772,7 +772,10 @@
   window.addEventListener("dsb:snapshot", (evt) => { if (evt && evt.detail) syncActiveProfileHighlight(resolveActiveProfileId(evt.detail)); });
   window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "profiles") syncActiveProfileHighlight(activeProfileId, true); });
   window.addEventListener("dsb:mods-updated", (evt) => { if (!evt || !evt.detail || evt.detail.source !== "pro") loadModHub(true).catch(() => {}); });
-  window.addEventListener("dsb:lang-change", () => { const pList = $("profiles-list"); if (pList && Array.isArray(window.DSB.profiles) && window.DSB.profiles.length && window.DSB_WIDGETS && typeof window.DSB_WIDGETS.renderProfileList === "function") window.DSB_WIDGETS.renderProfileList(pList, window.DSB.profiles, activeProfileId, (pid) => syncActiveProfileHighlight(pid, true), loadProfilesAndGames); });
+  window.addEventListener("dsb:lang-change", () => {
+    const pList = $("profiles-list"); if (pList && Array.isArray(window.DSB.profiles) && window.DSB.profiles.length && window.DSB_WIDGETS && typeof window.DSB_WIDGETS.renderProfileList === "function") window.DSB_WIDGETS.renderProfileList(pList, window.DSB.profiles, activeProfileId, (pid) => syncActiveProfileHighlight(pid, true), loadProfilesAndGames);
+    const pSel = $("trig-preset"); if (pSel && window.DSB.presets && Object.keys(window.DSB.presets).length) { const prev = pSel.value; pSel.replaceChildren(mk("option", "", window.DSB_I18N ? window.DSB_I18N.t("— выбрать пресет —") : "— выбрать пресет —")); pSel.firstChild.value = ""; Object.keys(window.DSB.presets).forEach((name) => { const o = mk("option", "", window.DSB_RU && window.DSB_RU.formatPresetLabel ? window.DSB_RU.formatPresetLabel(name, window.DSB.presets[name].mode) : `${name} (${window.DSB.presets[name].mode})`); o.value = name; pSel.append(o); }); pSel.value = prev; }
+  });
   window.addEventListener("DOMContentLoaded", async () => {
     const prevKeepDisabled = window.DSB.shouldKeepDisabled;
     Object.assign(window.DSB, {

@@ -259,7 +259,8 @@
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#cbd5e1");
     ctx.font = "10px system-ui, ui-monospace, Consolas, monospace";
     const hoverTip = hoveredZone >= 0 ? ` · Z${hoveredZone}=F${zones[hoveredZone]}/8` : "";
-    ctx.fillText(`■ Редактор · ┄ Применено${hoverTip}`, b.l, 11);
+    const isEn = window.DSB_I18N && typeof window.DSB_I18N.getLang === "function" && window.DSB_I18N.getLang() === "en";
+    ctx.fillText(`${isEn ? "■ Editor · ┄ Applied" : "■ Редактор · ┄ Применено"}${hoverTip}`, b.l, 11);
     let pillRight = b.w - b.r;
     const drawTopPill = (raw, ratio, tag, textCol, borderCol) => {
       if (raw <= 0) return;
@@ -286,7 +287,10 @@
       const st = $("painter-status");
       const l2Safe = clampByte(liveInput.l2);
       const r2Safe = clampByte(liveInput.r2);
-      const base = `Сторона ${activeSide.toUpperCase()} · Зона ${focusedZone} = ${zones[focusedZone]}/8 · L2:${l2Safe} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${r2Safe} (${formatFeedbackByte(liveInput.r2_feedback_status)})`;
+      const isEn = window.DSB_I18N && typeof window.DSB_I18N.getLang === "function" && window.DSB_I18N.getLang() === "en";
+      const base = isEn
+        ? `Side ${activeSide.toUpperCase()} · Zone ${focusedZone} = ${zones[focusedZone]}/8 · L2:${l2Safe} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${r2Safe} (${formatFeedbackByte(liveInput.r2_feedback_status)})`
+        : `Сторона ${activeSide.toUpperCase()} · Зона ${focusedZone} = ${zones[focusedZone]}/8 · L2:${l2Safe} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${r2Safe} (${formatFeedbackByte(liveInput.r2_feedback_status)})`;
       window.DSB.setText(st, extra ? `${base} · ${extra}` : base);
     };
     if (statusDebounceTimer !== null) {
@@ -637,6 +641,7 @@
       } else {
         window.DSB.setText(statusOut, "Код выделен — нажмите Ctrl+C для копирования.");
         window.DSB.showAlert("Код выделен — нажмите Ctrl+C для копирования.", "warn");
+        return false;
       }
     }));
 
@@ -751,6 +756,10 @@
   window.addEventListener("dsb:theme-change", () => {
     const p = $("tab-triggers");
     if (!p || !p.hidden) drawPainterCanvas(true);
+  });
+  window.addEventListener("dsb:lang-change", () => {
+    populatePresetSelectors(); renderRecipeProfileSelect(cachedProfiles); updatePainterStatus("", true);
+    const p = $("tab-triggers"); if (!p || !p.hidden) drawPainterCanvas(true);
   });
   window.addEventListener("dsb:ui-mode-change", (evt) => {
     const p = $("tab-triggers");

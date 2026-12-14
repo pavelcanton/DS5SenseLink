@@ -273,6 +273,7 @@
         ta.remove();
       }
       window.DSB.showAlert(copied ? "Zero-PII Markdown паспорт скопирован в буфер обмена." : "Буфер обмена недоступен — скопируйте текст из поля ниже.", copied ? "info" : "warn");
+      if (!copied) return false;
     }));
     btnDlJson.addEventListener("click", window.DSB.safeButtonAction(btnDlJson, async () => {
       const data = await fetchPassport();

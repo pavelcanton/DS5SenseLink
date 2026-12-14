@@ -601,6 +601,7 @@
         }
         emitModsUpdated();
         await refresh();
+        if (failed.length > 0) return false;
       });
       if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.armInlineConfirm === "function") {
         window.DSB_WIDGETS.armInlineConfirm(onlineBtn, { confirmText: "Точно откатить все моды?", onConfirm: execRollback });

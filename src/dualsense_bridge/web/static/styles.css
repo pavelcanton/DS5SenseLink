@@ -226,8 +226,7 @@ h3 { margin: 0.75rem 0; font-size: 0.88rem; color: var(--accent); letter-spacing
 #tab-triggers .form-grid, #tab-audio .form-grid,
 #custom-game-drawer .form-grid, #custom-mod-drawer .form-grid { --form-col-min: 245px; }
 #tab-overview .form-grid { --form-col-min: 270px; }
-#tab-mods .form-grid { --form-col-min: 195px; }
-@media (min-width: 1100px) { #tab-mods .form-grid { --form-col-min: 240px; } }
+#tab-mods .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 #obs-url-builder .form-grid { --form-col-min: 260px; }
 #desktop-prefs-card .form-grid { --form-col-min: 320px; }
 #fw3-multipad-card .form-grid { max-width: 480px; }
@@ -693,7 +692,7 @@ label.mod-check-head {
 @media (max-width: 640px) {
   .container { padding: 0.85rem 0.9rem 4.5rem; }
   .card { padding: 0.95rem; }
-  .form-grid, .fw2-card .form-grid, #a2t-card .form-grid, #mock-panel .form-grid { --form-col-min: 100%; grid-template-columns: 1fr; }
+  .form-grid, .fw2-card .form-grid, #a2t-card .form-grid, #mock-panel .form-grid, #tab-mods .form-grid { --form-col-min: 100%; grid-template-columns: 1fr; }
   .metrics-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
