@@ -484,7 +484,7 @@ def reconcile_engine_live_haptics_pause_locked(
     cur = lh.get_status() if hasattr(lh, "get_status") else st
     use_cur = st is None or getattr(cur, "running", False) or not getattr(st, "running", False)
     eff = cur if use_cur else st
-    if eff is None or (require_running and not getattr(eff, "running", False)):
+    if eff is None:
         return eff
     pol, fw2 = getattr(engine, "_policy", None), getattr(engine, "_fw2", None)
     cur_reason = str(getattr(eff, "pause_reason", ""))
@@ -492,6 +492,8 @@ def reconcile_engine_live_haptics_pause_locked(
         engine, pol, fw2, force_suspended=force_suspended, force_dock_sleep=force_dock_sleep
     )
     if want is not None:
+        if require_running and not getattr(eff, "running", False):
+            return eff
         can_set = not eff.paused or (
             cur_reason != want and (force_any or cur_reason in _ENGINE_REASSIGNABLE_REASONS)
         )

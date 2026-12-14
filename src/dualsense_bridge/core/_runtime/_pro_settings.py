@@ -571,21 +571,26 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
                 engine.set_connection_policy(**pol_kwargs)
 
 
-def apply_pro_settings_live(engine: Any, doc: Mapping[str, Any]) -> None:
-    """Apply validated Pro subsystem configs + default_profile_id directly into live engine."""
+def apply_pro_settings_live(
+    engine: Any, doc: Mapping[str, Any], *, select_default: bool = True
+) -> None:
+    """Apply validated Pro subsystem configs + optional default_profile_id into live engine."""
     _apply_haptics_and_mic(engine, doc)
     _apply_subsystem_configs(engine, doc)
-    pid = doc.get("default_profile_id")
-    if not isinstance(pid, str) or not pid:
-        pid = getattr(engine, "default_profile_id", "default")
-    if isinstance(pid, str) and pid:
-        with contextlib.suppress(KeyError, ValueError, RuntimeError):
-            prof = engine._profiles.get(pid)
-            with engine._policy.lock:
-                engine._arbiter.select_default_profile(prof.to_output_command(), label=prof.id)
-                engine._default_profile_id = prof.id
-                engine._fw3.sync_primary_slot_profile(prof.id)
-                engine._sync_profile_haptics_dsp(prof)
+    if select_default:
+        pid = doc.get("default_profile_id")
+        if not isinstance(pid, str) or not pid:
+            pid = getattr(engine, "default_profile_id", "default")
+        if isinstance(pid, str) and pid:
+            with contextlib.suppress(KeyError, ValueError, RuntimeError):
+                prof = engine._profiles.get(pid)
+                with engine._policy.lock:
+                    engine._arbiter.select_default_profile(
+                        prof.to_output_command(), label=prof.id
+                    )
+                    engine._default_profile_id = prof.id
+                    engine._fw3.sync_primary_slot_profile(prof.id)
+                    engine._sync_profile_haptics_dsp(prof)
     tx = getattr(engine, "_transport", None)
     flush_safe = getattr(engine, "_flush_output_safe", None)
     if tx is not None and getattr(tx, "is_connected", False) and callable(flush_safe):

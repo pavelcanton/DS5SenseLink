@@ -697,6 +697,82 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     assert eng_part.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(0.4)
     assert eng_part._fw2.get_led_effects_status()["config"]["mode"] == "battery"
 
+    # (10) Partial mode='merge' preserves active Easy preset MANUAL_LAB triggers, and
+    #      mid-apply OSError rollback restores MANUAL_LAB (_slots + hardware flush)
+    eng_ml, tx_ml = _make_engine(tmp_path / "b10_ml")
+    svc_ml = _cb.ConfigBackupService(eng_ml)
+    ctrl_ml = eng_ml.get_easy_controller()
+    ctrl_ml.apply_preset("fps", now=1.0)
+    assert eng_ml._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_ml._arbiter.resolve().label == "easy:fps"
+
+    svc_ml.import_bundle(
+        {
+            "schema_version": 1,
+            "kind": _cb.BACKUP_KIND,
+            "easy_prefs": {"ignored_exes": ["vlc.exe"]},
+        },
+        mode="merge",
+        dry_run=False,
+    )
+    assert eng_ml._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_ml._arbiter.resolve().label == "easy:fps"
+
+    svc_ml.import_bundle(
+        {
+            "schema_version": 1,
+            "kind": _cb.BACKUP_KIND,
+            "pro_settings": {"led_effects": {"mode": "battery"}},
+        },
+        mode="merge",
+        dry_run=False,
+    )
+    assert eng_ml._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_ml._arbiter.resolve().label == "easy:fps"
+    assert eng_ml._fw2.get_led_effects_status()["config"]["mode"] == "battery"
+
+    def _boom_easy_write(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated easy_prefs write failure")
+
+    tx_before_rb = len(tx_ml.sent_reports)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_eprefs.EasyPrefsStore, "_write_doc_locked", _boom_easy_write)
+        with pytest.raises(OSError, match="simulated easy_prefs"):
+            svc_ml.import_bundle(
+                {"schema_version": 1, "kind": _cb.BACKUP_KIND},
+                mode="replace",
+                dry_run=False,
+            )
+    assert eng_ml._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_ml._arbiter.resolve().label == "easy:fps"
+    assert len(tx_ml.sent_reports) > tx_before_rb
+
+    # (11) Transitioning from 'eco' -> 'fps' via replace/merge honors imported power_guardian
+    eng_eco, _ = _make_engine(tmp_path / "b11_eco")
+    svc_eco = _cb.ConfigBackupService(eng_eco)
+    ctrl_eco = eng_eco.get_easy_controller()
+    ctrl_eco.apply_preset("eco", now=1.0)
+    assert eng_eco.get_power_guardian_status()["config"]["enabled"] is True
+    fps_pg_bundle = {
+        "schema_version": 1,
+        "kind": _cb.BACKUP_KIND,
+        "easy_prefs": {
+            "easy_mode": {
+                "preset": "fps",
+                "trigger_strength_pct": 80,
+                "haptics_strength_pct": 80,
+                "auto_adapt": True,
+            }
+        },
+        "pro_settings": {
+            "power_guardian": {"enabled": False, "auto_eco_throttle_enabled": False}
+        },
+    }
+    svc_eco.import_bundle(fps_pg_bundle, mode="replace", dry_run=False)
+    assert eng_eco._arbiter.resolve().label == "easy:fps"
+    pg_after = eng_eco.get_power_guardian_status()["config"]
+    assert pg_after["enabled"] is False and pg_after["auto_eco_throttle_enabled"] is False
+
 
 # =====================================================================
 # BUG-035: EasyPresetController playground state & rehydrate_from_prefs
@@ -1384,8 +1460,70 @@ def test_concurrency_021_dock_sleep_exit_respects_yield_and_manual_pause(
         assert st_mp_sus.pause_reason == "system_suspend"
         _pe.apply_engine_resume(eng)
         assert eng._live_haptics.get_status().paused is False
+
+        # Lattice 4: P1 evaluate_p1_haptics never unpauses 'idle' during suspend/dock/live-yield
+        chains = _ac.AutoAutomationChains(eng, allow_mock=True)
+        chains._haptics_auto_owned = True
+        gm_p1 = GameMetadata(
+            game_id="p1_g", title="P1", exe_names=("p1.exe",),
+            profile_id="default", native_dualsense_usb=False, native_dualsense_bt=False,
+            notes="", steam_app_id=None,
+        )
+        eng._live_haptics.set_paused(True, reason="idle")
+        _pe.apply_engine_suspend(eng)
+        assert chains.evaluate_p1_haptics(
+            active_game=gm_p1, yield_active=False, connected=True,
+            is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+        ) == "steady"
+        assert eng._live_haptics.get_status().paused is True
+        _pe.apply_engine_resume(eng)
+
+        eng._fw2._dock_sleep._active = True
+        eng._live_haptics.set_paused(True, reason="idle")
+        assert chains.evaluate_p1_haptics(
+            active_game=gm_p1, yield_active=False, connected=True,
+            is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+        ) == "steady"
+        assert eng._live_haptics.get_status().paused is True
+        eng._fw2._dock_sleep._active = False
+
+        # Stale yield_active=False param must still respect live pol.yield_active=True
+        eng._policy.force_set_yield_active(True)
+        eng._live_haptics.set_paused(True, reason="native_usb_yield")
+        assert chains.evaluate_p1_haptics(
+            active_game=gm_p1, yield_active=False, connected=True,
+            is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+        ) == "yield_paused"
+        assert eng._live_haptics.get_status().paused is True
+        eng._policy.force_set_yield_active(False)
+        eng._live_haptics.set_paused(False, reason="")
     finally:
         eng.stop_live_haptics()
+
+    # Lattice 5: exiting manual_pause during active suspend suppresses USB speaker mute TX
+    usb_tx = _FakePhysicalTransport("usb", connected=True)
+    eng_usb = DualSenseWorkbenchEngine(
+        usb_tx, profile_dir=tmp_path / "usb_sus", explicit_mock=False
+    )
+    eng_usb.start_live_haptics("mock")
+    try:
+        eng_usb.set_manual_pause(True)
+        _pe.apply_engine_suspend(eng_usb)
+        tx_before = len(usb_tx.sent)
+        eng_usb.set_manual_pause(False)
+        assert len(usb_tx.sent) == tx_before
+        assert eng_usb._live_haptics.get_status().paused is True
+        assert eng_usb._live_haptics.get_status().pause_reason == "system_suspend"
+    finally:
+        eng_usb.stop_live_haptics()
+
+    # Stopped live_haptics resume clears stale system_suspend status cleanly
+    eng_stop, _ = _make_engine(tmp_path / "stop_sus")
+    eng_stop.set_manual_pause(True)
+    _pe.apply_engine_suspend(eng_stop)
+    eng_stop.set_manual_pause(False)
+    _pe.apply_engine_resume(eng_stop)
+    assert eng_stop._live_haptics.get_status().paused is False
 
 
 # =====================================================================

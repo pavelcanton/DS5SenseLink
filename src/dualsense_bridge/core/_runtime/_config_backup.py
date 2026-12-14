@@ -475,22 +475,25 @@ class ConfigBackupService:
             if should_flush and callable(flush := getattr(self._engine, "flush_output", None)):
                 flush(note="backup_game_profile")
 
+    def _prune_replaced_profiles(self, incoming_ids: set[str]) -> None:
+        for existing in list(self._engine.list_profiles()):
+            if existing.id in incoming_ids:
+                continue
+            try:
+                orig = self._engine.profile_origin(existing.id)
+            except KeyError:
+                continue
+            if orig == "custom":
+                with contextlib.suppress(KeyError):
+                    self._engine.delete_custom_profile(existing.id)
+            elif orig == "builtin_override" and existing.id in BUILTIN_PROFILES:
+                with contextlib.suppress(KeyError):
+                    self._engine.reset_builtin_profile(existing.id)
+
     def _apply_profiles(self, profs: list[ProfileConfigModel], mode: BackupImportMode) -> None:
         incoming_ids = {p.id for p in profs}
         if mode == "replace":
-            for existing in list(self._engine.list_profiles()):
-                if existing.id in incoming_ids:
-                    continue
-                try:
-                    orig = self._engine.profile_origin(existing.id)
-                except KeyError:
-                    continue
-                if orig == "custom":
-                    with contextlib.suppress(KeyError):
-                        self._engine.delete_custom_profile(existing.id)
-                elif orig == "builtin_override" and existing.id in BUILTIN_PROFILES:
-                    with contextlib.suppress(KeyError):
-                        self._engine.reset_builtin_profile(existing.id)
+            self._prune_replaced_profiles(incoming_ids)
         for prof in profs:
             self._engine.save_custom_profile(prof)
         cur_def = getattr(self._engine, "default_profile_id", None)
@@ -530,6 +533,22 @@ class ConfigBackupService:
             if ctrl is not None and hasattr(ctrl, "reset_local_state_without_haptics"):
                 ctrl.reset_local_state_without_haptics()
 
+    @staticmethod
+    def _merge_easy_list_key(
+        doc: dict[str, Any], easy: dict[str, Any], key: str, mode: BackupImportMode
+    ) -> None:
+        if key not in easy:
+            if mode == "replace":
+                doc[key] = []
+            return
+        if mode == "replace":
+            existing_vals: set[str] = set()
+        elif key == "ignored_exes":
+            existing_vals = set(_extract_valid_exes(doc))
+        else:
+            existing_vals = set(_extract_valid_ids(doc, key))
+        doc[key] = sorted(existing_vals | set(easy[key]))
+
     def _apply_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
         store = self._engine.get_easy_prefs_store()
         with store._lock:
@@ -552,16 +571,7 @@ class ConfigBackupService:
             elif mode == "replace":
                 doc.pop("chords_enabled", None)
             for key in _EASY_LIST_KEYS:
-                if key in easy:
-                    if mode == "replace":
-                        existing_vals: set[str] = set()
-                    elif key == "ignored_exes":
-                        existing_vals = set(_extract_valid_exes(doc))
-                    else:
-                        existing_vals = set(_extract_valid_ids(doc, key))
-                    doc[key] = sorted(existing_vals | set(easy[key]))
-                elif mode == "replace":
-                    doc[key] = []
+                self._merge_easy_list_key(doc, easy, key, mode)
             store._write_doc_locked(doc, is_corrupt=is_corrupt)
         self._hydrate_live_easy_prefs(easy, mode)
 
@@ -578,18 +588,18 @@ class ConfigBackupService:
                 **{k: v for k, v in pro.items() if k != "schema_version"},
             }
             store.save_snapshot(full, preserve_extras=False)
-            apply_pro_settings_live(self._engine, full)
+            apply_pro_settings_live(self._engine, full, select_default=True)
             self._sync_active_profile_locked()
             return full
         if not pro:
-            cur_id = getattr(self._engine, "default_profile_id", None)
-            if isinstance(cur_id, str) and cur_id:
-                apply_pro_settings_live(self._engine, {"default_profile_id": cur_id})
             self._sync_active_profile_locked()
             return {}
-        merged = {**store.load(), **{k: v for k, v in pro.items() if k != "schema_version"}}
+        incoming_pro = {k: v for k, v in pro.items() if k != "schema_version"}
+        merged = {**store.load(), **incoming_pro}
         store.save_snapshot(merged, preserve_extras=True)
-        apply_pro_settings_live(self._engine, merged)
+        apply_pro_settings_live(
+            self._engine, incoming_pro, select_default=("default_profile_id" in incoming_pro)
+        )
         self._sync_active_profile_locked()
         return merged
 
@@ -601,19 +611,26 @@ class ConfigBackupService:
         mode: BackupImportMode,
     ) -> None:
         em = easy.get("easy_mode")
-        if not (isinstance(em, dict) and em.get("preset") == "auto"):
+        if not isinstance(em, dict):
             return
-        if applied_pro:
-            reapply: dict[str, Any] = {}
+        preset = em.get("preset")
+        reapply: dict[str, Any] = {}
+        if preset == "auto" and applied_pro:
             if "haptics" in pro and "haptics" in applied_pro:
                 reapply["haptics"] = applied_pro["haptics"]
             if "connection_policy" in pro and "connection_policy" in applied_pro:
                 reapply["connection_policy"] = applied_pro["connection_policy"]
-            if ("power_guardian" in pro or mode == "replace") and "power_guardian" in applied_pro:
-                reapply["power_guardian"] = applied_pro["power_guardian"]
-            if reapply:
-                apply_pro_settings_live(self._engine, reapply)
-        self._sync_active_profile_locked()
+        if (
+            preset != "eco"
+            and applied_pro
+            and ("power_guardian" in pro or mode == "replace")
+            and "power_guardian" in applied_pro
+        ):
+            reapply["power_guardian"] = applied_pro["power_guardian"]
+        if reapply:
+            apply_pro_settings_live(self._engine, reapply, select_default=False)
+        if preset == "auto":
+            self._sync_active_profile_locked()
 
     def _capture_live_runtime_rollback(self) -> dict[str, Any]:
         pol = getattr(self._engine, "_policy", None)
@@ -633,18 +650,22 @@ class ConfigBackupService:
                     getattr(easy_ctrl, "_prev_eco_throttle", None),
                     getattr(easy_ctrl, "_prev_pg_enabled", None),
                 )
-        manual_layer: Any = None
+        manual_slot: Any = None
+        manual_restore_slot: Any = None
         arb = getattr(self._engine, "_arbiter", None)
-        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_layers"):
+        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_slots"):
             with arb._lock:
-                manual_layer = arb._layers.get("MANUAL_LAB")
+                manual_slot = arb._slots.get("MANUAL_LAB")
+                if hasattr(arb, "_restore_slots"):
+                    manual_restore_slot = arb._restore_slots.get("MANUAL_LAB")
         return {
             "yield_games": yield_games,
             "force_games": force_games,
             "dismissed_mods": dismissed_mods,
             "easy_state": easy_ctrl.get_state() if easy_ctrl is not None else None,
             "easy_meta": easy_meta,
-            "manual_layer": manual_layer,
+            "manual_slot": manual_slot,
+            "manual_restore_slot": manual_restore_slot,
         }
 
     def _capture_rollback_state(self, *, mode: BackupImportMode = "merge") -> dict[str, Any]:
@@ -703,12 +724,23 @@ class ConfigBackupService:
                     with easy_ctrl._lock:
                         easy_ctrl._prev_eco_throttle, easy_ctrl._prev_pg_enabled = em_meta
         arb = getattr(self._engine, "_arbiter", None)
-        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_layers"):
+        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_slots"):
             with arb._lock:
-                if snap.get("manual_layer") is not None:
-                    arb._layers["MANUAL_LAB"] = snap["manual_layer"]
+                if snap.get("manual_slot") is not None:
+                    arb._slots["MANUAL_LAB"] = snap["manual_slot"]
                 else:
-                    arb._layers.pop("MANUAL_LAB", None)
+                    arb._slots.pop("MANUAL_LAB", None)
+                if hasattr(arb, "_restore_slots"):
+                    if snap.get("manual_restore_slot") is not None:
+                        arb._restore_slots["MANUAL_LAB"] = snap["manual_restore_slot"]
+                    else:
+                        arb._restore_slots.pop("MANUAL_LAB", None)
+            flush_fn = getattr(self._engine, "_flush_output_safe", None) or getattr(
+                self._engine, "flush_output", None
+            )
+            if callable(flush_fn):
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    flush_fn(note="backup_rollback")
 
     def _rollback_apply(self, snap: dict[str, Any]) -> None:
         with contextlib.suppress(OSError, ValueError, RuntimeError, KeyError):

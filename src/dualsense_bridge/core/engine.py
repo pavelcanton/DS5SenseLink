@@ -214,6 +214,8 @@ class DualSenseWorkbenchEngine(
     async def _run_loop(self, interval_s: float) -> None:
         await _hid_async.run_engine_loop(self, interval_s)
     def _mute_usb_speaker_for_haptics(self) -> None:
+        if self._suspended or getattr(self._fw2, "dock_sleep_active", False):
+            return
         tx, mode, is_mock = self._tx_context()
         self._audio.mute_usb_speaker_for_haptics(
             tx, connection_mode=("mock" if is_mock else mode),

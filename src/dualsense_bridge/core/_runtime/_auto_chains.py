@@ -15,6 +15,7 @@ from typing import Any
 from dualsense_bridge.audio import _session_probe as _sp
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
 from dualsense_bridge.audio import wasapi_com as _wcom
+from dualsense_bridge.core._runtime import _power_events as _pe
 from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core._runtime._easy_prefs import (
     _MAX_ID_ITEMS,
@@ -297,6 +298,50 @@ class AutoAutomationChains:
                 self._last_f7_pid = None
     def _skip_mock(self, is_mock: bool) -> bool:
         return is_mock and not self.allow_mock
+    def _evaluate_p1_locked(
+        self, *, active_game: Any, yield_active: bool, connected: bool,
+        clean_idle_s: float, auto_adapt: bool, eco_active: bool,
+        manual_override: bool, owned: bool,
+    ) -> str | None:
+        lh = self._engine._live_haptics
+        pol = getattr(self._engine, "_policy", None)
+        fw2 = getattr(self._engine, "_fw2", None)
+        live_yield = bool(yield_active) or bool(
+            pol is not None
+            and (getattr(pol, "yield_active", False) or getattr(pol, "manual_pause", False))
+        )
+        st = lh.get_status()
+        if live_yield:
+            if st.running and not st.paused:
+                _pe.reconcile_engine_live_haptics_pause_locked(self._engine, st)
+                if not lh.get_status().paused:
+                    lh.set_paused(True, reason="native_usb_yield")
+            return "yield_paused"
+        if not auto_adapt or manual_override:
+            return "skipped"
+        is_idle = active_game is None and clean_idle_s >= self._idle_pause_s
+        if eco_active or not connected or is_idle:
+            if owned and st.running and not st.paused:
+                lh.set_paused(True, reason="idle")
+                return "auto_paused"
+            return "idle_noop"
+        if bool(getattr(self._engine, "_suspended", False)) or bool(
+            fw2 is not None and getattr(fw2, "dock_sleep_active", False)
+        ):
+            if st.running:
+                _pe.reconcile_engine_live_haptics_pause_locked(self._engine, st)
+            return "steady"
+        if active_game is not None and not st.running:
+            return None
+        if (
+            active_game is not None and owned and st.paused
+            and st.pause_reason in ("idle", "auto", "native_usb_yield")
+        ):
+            lh.set_paused(False, reason="")
+            _pe.reconcile_engine_live_haptics_pause_locked(self._engine)
+            return "auto_resumed"
+        return "steady"
+
     def evaluate_p1_haptics(
         self, *, active_game: Any, yield_active: bool, connected: bool,
         is_mock: bool, idle_s: float, auto_adapt: bool, eco_active: bool,
@@ -308,33 +353,21 @@ class AutoAutomationChains:
             owned = self._haptics_auto_owned
         if skip_mock:
             return "skipped"
-        lh, st = self._engine._live_haptics, self._engine._live_haptics.get_status()
-        if yield_active:
-            if st.running and not st.paused:
-                lh.set_paused(True, reason="native_usb_yield")
-            return "yield_paused"
-        if not auto_adapt or manual_override:
-            return "skipped"
-        if (
-            eco_active
-            or not connected
-            or (active_game is None and clean_idle_s >= self._idle_pause_s)
-        ):
-            if owned and st.running and not st.paused:
-                lh.set_paused(True, reason="idle")
-                return "auto_paused"
-            return "idle_noop"
-        if active_game is not None and not st.running:
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                res = self._start_live_haptics_auto(is_mock)
-                if bool(getattr(res, "running", False)):
-                    self._set_flag(_haptics_auto_owned=True)
-                    return "auto_started"
-                return "start_failed"
-        if (active_game is not None and owned and st.paused
-                and st.pause_reason in ("idle", "auto", "native_usb_yield")):
-            lh.set_paused(False)
-            return "auto_resumed"
+        pol = getattr(self._engine, "_policy", None)
+        with getattr(pol, "lock", contextlib.nullcontext()):
+            decision = self._evaluate_p1_locked(
+                active_game=active_game, yield_active=yield_active, connected=connected,
+                clean_idle_s=clean_idle_s, auto_adapt=auto_adapt, eco_active=eco_active,
+                manual_override=manual_override, owned=owned,
+            )
+        if decision is not None:
+            return decision
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            res = self._start_live_haptics_auto(is_mock)
+            if bool(getattr(res, "running", False)):
+                self._set_flag(_haptics_auto_owned=True)
+                return "auto_started"
+            return "start_failed"
         return "steady"
     @staticmethod
     def _pick_session(
@@ -482,6 +515,42 @@ class AutoAutomationChains:
             self._engine.scan_controllers()
             return True
         return False
+    async def _sync_p3_telemetry(
+        self, src: str | None, gen: int, cur_tel: str | None
+    ) -> None:
+        if src is not None and src != cur_tel:
+            if cur_tel is None and self._engine.get_telemetry_status().get("running"):
+                return
+            await self._engine._telemetry.start(sources=frozenset({src}))
+            with self._lock:
+                stale = self._runtime_gen != gen
+                if not stale:
+                    self._telemetry_auto_source = src
+            if stale:
+                await self._engine.stop_telemetry()
+            return
+        if src is None and cur_tel is not None:
+            await self._engine.stop_telemetry()
+            with self._lock:
+                if self._runtime_gen == gen:
+                    self._telemetry_auto_source = None
+
+    async def _sync_p3_dsu(self, emu: bool, gen: int, cur_dsu: bool, dsu_port: int) -> None:
+        if emu and not cur_dsu and not self._engine.get_dsu_status().get("running"):
+            await self._engine.start_dsu(host="127.0.0.1", port=dsu_port)
+            with self._lock:
+                stale_dsu = self._runtime_gen != gen
+                if not stale_dsu:
+                    self._dsu_auto_started = True
+            if stale_dsu:
+                await self._engine.stop_dsu()
+            return
+        if not emu and cur_dsu:
+            await self._engine.stop_dsu()
+            with self._lock:
+                if self._runtime_gen == gen:
+                    self._dsu_auto_started = False
+
     async def evaluate_p3_telemetry_and_dsu(
         self, *, active_game: Any, fg_exe: str | None,
         running_exes: frozenset[str] | None = None, auto_adapt: bool = True, dsu_port: int = 26760,
@@ -491,37 +560,12 @@ class AutoAutomationChains:
         with self._lock:
             gen, cur_tel = self._runtime_gen, self._telemetry_auto_source
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            if src is not None and src != cur_tel:
-                if not (cur_tel is None and self._engine.get_telemetry_status().get("running")):
-                    await self._engine._telemetry.start(sources=frozenset({src}))
-                    with self._lock:
-                        stale = self._runtime_gen != gen
-                        if not stale:
-                            self._telemetry_auto_source = src
-                    if stale:
-                        await self._engine.stop_telemetry()
-            elif src is None and cur_tel is not None:
-                await self._engine.stop_telemetry()
-                with self._lock:
-                    if self._runtime_gen == gen:
-                        self._telemetry_auto_source = None
+            await self._sync_p3_telemetry(src, gen, cur_tel)
         emu = is_emulator_active(active_game, fg_exe, running_exes) if auto_adapt else False
         with self._lock:
             cur_dsu = self._dsu_auto_started
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            if emu and not cur_dsu and not self._engine.get_dsu_status().get("running"):
-                await self._engine.start_dsu(host="127.0.0.1", port=dsu_port)
-                with self._lock:
-                    stale_dsu = self._runtime_gen != gen
-                    if not stale_dsu:
-                        self._dsu_auto_started = True
-                if stale_dsu:
-                    await self._engine.stop_dsu()
-            elif not emu and cur_dsu:
-                await self._engine.stop_dsu()
-                with self._lock:
-                    if self._runtime_gen == gen:
-                        self._dsu_auto_started = False
+            await self._sync_p3_dsu(emu, gen, cur_dsu, dsu_port)
         with self._lock:
             return {"telemetry_source": self._telemetry_auto_source,
                     "dsu_auto_started": self._dsu_auto_started}
@@ -698,6 +742,12 @@ class AutoAutomationChains:
                 return False
             self._hijack_wakeup.clear()
             return True
+    @staticmethod
+    def _stop_watcher_pair(watchers: tuple[Any, ...]) -> None:
+        for w in watchers:
+            with contextlib.suppress(Exception):
+                w.stop()
+
     def _run_start_watchers_loop(self) -> None:
         while True:
             with self._lock:
@@ -706,19 +756,16 @@ class AutoAutomationChains:
                     return
                 gen = self._watchers_gen
             dw, hw = DeviceArrivalWatcher(), _sp.DefaultAudioHijackWatcher()
-            dw_started = hw_started = False
+            started: list[Any] = []
             try:
                 dw.start(self._on_device_event)
-                dw_started = True
+                started.append(dw)
                 hw.start(lambda _k: self._hijack_wakeup.set())
-                hw_started = True
+                started.append(hw)
             except BaseException:
                 with self._lock:
                     self._watchers_starting = False
-                for started, w in ((hw_started, hw), (dw_started, dw)):
-                    if started:
-                        with contextlib.suppress(Exception):
-                            w.stop()
+                self._stop_watcher_pair(tuple(reversed(started)))
                 raise
             with self._lock:
                 if self._watchers_gen == gen and self._watchers_wanted and not self._watchers:
@@ -728,9 +775,7 @@ class AutoAutomationChains:
                 retry = self._watchers_wanted and not self._watchers
                 if not retry:
                     self._watchers_starting = False
-            for w in (hw, dw):
-                with contextlib.suppress(Exception):
-                    w.stop()
+            self._stop_watcher_pair((hw, dw))
             if not retry:
                 return
     def start_watchers(self) -> None:
