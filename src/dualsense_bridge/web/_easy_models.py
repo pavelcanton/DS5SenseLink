@@ -304,28 +304,27 @@ def build_easy_payload(
 
 def _enrich_conflict_row(row: _ObjDict, catalog: Sequence[GameMetadata]) -> _ObjDict:
     code = row.get("code")
-    if code == "AUDIO_DEFAULT_HIJACK":
+    if code in ("AUDIO_DEFAULT_HIJACK", "USB_AFTER_BT_AUDIO_LOCKED"):
         row["action_uri"] = "ms-settings:sound"
     elif code == "STEAM_INPUT_CONFLICT" and not row.get("action_uri"):
         aid = row.get("steam_app_id")
-        if not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0) and (
-            _steam_conflict_app_ids is not _ORIG_STEAM_CONFLICT_APP_IDS
-        ):
-            ids = sorted(_steam_conflict_app_ids(catalog))
-            aid = ids[0] if ids else None
+        if (not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0)
+                and _steam_conflict_app_ids is not _ORIG_STEAM_CONFLICT_APP_IDS):
+            aid = ids[0] if (ids := sorted(_steam_conflict_app_ids(catalog))) else None
         if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
             row["steam_app_id"], row["action_uri"] = aid, f"steam://nav/games/details/{aid}"
     return row
 def format_conflicts(raw: Mapping[str, object], catalog: Sequence[GameMetadata] = ()) -> _ObjDict:
     raw_items = raw.get("items")
-    items = [_enrich_conflict_row(dict(it), catalog) for it in raw_items
-             if isinstance(it, Mapping) and it.get("level") in ("warn", "error")] if isinstance(
-        raw_items, list) else []
+    lst: list[Any] = raw_items if isinstance(raw_items, list) else []
+    items = [_enrich_conflict_row(dict(it), catalog) for it in lst
+             if isinstance(it, Mapping) and it.get("level") in ("warn", "error")]
+    hints = [_enrich_conflict_row(dict(it), catalog) for it in lst
+             if isinstance(it, Mapping) and it.get("code") == "HIDHIDE_ACTIVE_HINT"]
     ok_raw, has_err = raw.get("ok_count"), any(i.get("level") == "error" for i in items)
-    return {
-        "ready": not items, "status": "error" if has_err else ("warn" if items else "ok"),
-        "count": len(items), "ok_count": ok_raw if isinstance(ok_raw, int) else 0,
-        "warn_count": len(items), "items": items}
+    return {"ready": not items, "status": "error" if has_err else ("warn" if items else "ok"),
+            "count": len(items), "ok_count": ok_raw if isinstance(ok_raw, int) else 0,
+            "warn_count": len(items), "items": items, "hints": hints}
 def format_mod_suggestion(
     raw: Mapping[str, object] | None, cat: _mc.ModCatalog,
     installed_ids: frozenset[str] = frozenset(),

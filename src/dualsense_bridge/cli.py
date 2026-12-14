@@ -45,6 +45,10 @@ _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 class _HostValidationError(ValueError): ...
 class _PortValidationError(ValueError): ...
 class _ServeStartupError(RuntimeError): ...
+class _ExplicitFloatAction(argparse.Action):
+    def __call__(self, parser: Any, namespace: Any, values: Any, option_string: Any = None) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"{self.dest}_explicit", True)
 
 
 def __getattr__(name: str) -> Any:
@@ -385,7 +389,7 @@ async def _teardown_serve(
         tray_bg_tasks=tray_bg_tasks, power_watcher=power_watcher)
 async def _setup_serve_runtime(
     *, prefer_mock: bool, wire_mode: ConnectionMode, udp_port: int, dsu_port: int,
-    on_shutdown_request: Any = None, udp_ttl: float = 5.0,
+    on_shutdown_request: Any = None, udp_ttl: float = 5.0, udp_ttl_explicit: bool = True,
 ) -> tuple[
     ControllerTransport | None, DualSenseWorkbenchEngine | None,
     DsxUdpServer | None, web.AppRunner | None,
@@ -398,7 +402,11 @@ async def _setup_serve_runtime(
         transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
         engine = _build_engine(transport, explicit_mock=prefer_mock)
         await engine.start(poll_hz=25.0)
-        dsx = await _start_dsx_udp(engine, udp_port, udp_ttl=udp_ttl)
+        eff_ttl = udp_ttl if udp_ttl_explicit else float(
+            getattr(engine, "_dsx_ttl_seconds", udp_ttl))
+        dsx = await _start_dsx_udp(engine, udp_port, udp_ttl=eff_ttl)
+        if dsx is not None:
+            engine.add_active_game_listener(dsx.on_active_game_changed)
         await _start_dsu_udp(engine, dsu_port)
         runner = web.AppRunner(
             create_web_app(engine, dsx, on_shutdown_request=on_shutdown_request))
@@ -465,12 +473,18 @@ def _acquire_serve_lock(
         host, port, open_browser=open_browser,
         open_url=lambda u: _open_ui_url(u, ui_open_mode=ui_open_mode))
     if not handed_off and mutex is not None and mutex.already_running:
-        raise _ServeStartupError(f"Another DS5SenseLink instance is already running ({port})")
+        if port == 0:
+            rt_info = _rt.read_runtime_state()
+            port_lbl = str(rt_info["port"]) if rt_info and "port" in rt_info else "ephemeral"
+        else:
+            port_lbl = str(port)
+        raise _ServeStartupError(f"Another DS5SenseLink instance is already running ({port_lbl})")
     return mutex, handed_off
 async def _run_serve(
     *, host: str, port: int, udp_port: int, prefer_mock: bool, wire_mode: ConnectionMode,
     open_browser: bool, dsu_port: int = 0, enable_tray: bool = False,
-    tray_backend: TrayBackend | None = None, ui_open_mode: str | None = None, udp_ttl: float = 5.0,
+    tray_backend: TrayBackend | None = None, ui_open_mode: str | None = None,
+    udp_ttl: float = 5.0, udp_ttl_explicit: bool = True,
 ) -> None:
     import asyncio
 
@@ -489,8 +503,9 @@ async def _run_serve(
     try:
         try:
             transport, engine, dsx, runner = await _setup_serve_runtime(
-                prefer_mock=prefer_mock, wire_mode=wire_mode, udp_port=udp_port,
-                dsu_port=dsu_port, on_shutdown_request=shutdown_event.set, udp_ttl=udp_ttl)
+                prefer_mock=prefer_mock, wire_mode=wire_mode, udp_port=udp_port, dsu_port=dsu_port,
+                on_shutdown_request=shutdown_event.set, udp_ttl=udp_ttl,
+                udp_ttl_explicit=udp_ttl_explicit)
         except OSError as exc:
             raise _ServeStartupError(_scrub_pii(str(exc))) from exc
         if runner is not None and transport is not None and engine is not None:
@@ -506,23 +521,30 @@ async def _run_serve(
         _rt.uncancel_current_task()
         raise
     finally:
-        try:
-            restore_signals()
-            shutdown_event.set()
-            if rt_path is not None:
-                _rt.remove_runtime_state(path=rt_path)
-            await _teardown_serve(runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
-                                  tray_bg_tasks=tb[2], power_watcher=pw)
-        finally:
-            if mutex is not None:
-                mutex.release()
+        await _finalize_serve_teardown(
+            restore_signals, shutdown_event, rt_path, runner, dsx, engine, transport, tb, pw, mutex)
+async def _finalize_serve_teardown(
+    restore_signals: Any, shutdown_event: Any, rt_path: pathlib.Path | None,
+    runner: Any, dsx: Any, engine: Any, transport: Any, tb: _TrayBundle, pw: Any, mutex: Any,
+) -> None:
+    from dualsense_bridge import _cli_runtime as _rt
+    try:
+        restore_signals()
+        shutdown_event.set()
+        if rt_path is not None:
+            _rt.remove_runtime_state(path=rt_path)
+        await _teardown_serve(runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
+                              tray_bg_tasks=tb[2], power_watcher=pw)
+    finally:
+        if mutex is not None:
+            mutex.release()
 def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser("serve", help="Start local Web UI Dashboard and DSX UDP 6969 server")
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     p.add_argument("--port", type=int, default=8765, help="HTTP Web UI port (default 8765)")
     p.add_argument("--udp-port", type=int, default=_DEFAULT_DSX_UDP_PORT, help="DSX UDP (0=off)")
     p.add_argument(
-        "--udp-ttl", type=float, default=5.0,
+        "--udp-ttl", type=float, default=5.0, action=_ExplicitFloatAction,
         help="DSX UDP override TTL in seconds (0=sticky until game exit/reset, default 5.0)",
     )
     p.add_argument("--mock", action="store_true", help="Force mock simulator transport")
@@ -610,6 +632,7 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     ui_open_mode = getattr(args, "ui_open_mode", None)
     dsu_port, exit_code, err_msg = getattr(args, "dsu_port", 0), 0, ""
     udp_ttl = getattr(args, "udp_ttl", 5.0)
+    udp_ttl_exp = bool(getattr(args, "udp_ttl_explicit", False))
     asyncio_mod = _get_asyncio()
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port, udp_ttl)
@@ -618,7 +641,8 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
             asyncio_mod.run(_run_serve(
                 host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
                 wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
-                enable_tray=enable_tray, ui_open_mode=ui_open_mode, udp_ttl=udp_ttl))
+                enable_tray=enable_tray, ui_open_mode=ui_open_mode, udp_ttl=udp_ttl,
+                udp_ttl_explicit=udp_ttl_exp))
     except (KeyboardInterrupt, asyncio_mod.CancelledError):
         return 0
     except Exception as exc:

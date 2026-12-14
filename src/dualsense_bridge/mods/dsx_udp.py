@@ -16,8 +16,8 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+import dualsense_bridge.mods._dsx_transport as _tr
 from dualsense_bridge.doctor._fs_primitives import scrub_windows_paths
-from dualsense_bridge.mods import _dsx_transport as _tr
 from dualsense_bridge.mods._dsx_codec import (
     FORBIDDEN_DSX_UDP_PORT,
     MAX_BASE64_AUDIO_CHARS,
@@ -165,6 +165,13 @@ class DsxUdpServer:
             if transport is not None and self._transport is transport:
                 self._transport = self._protocol = self._bound_port = None
 
+    async def _teardown_transport(
+        self, transport: asyncio.DatagramTransport | None, protocol: _DsxDatagramProtocol | None,
+        owner_loop: asyncio.AbstractEventLoop | None, running_loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        await _tr.teardown_transport(
+            transport, protocol, owner_loop, running_loop, timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S)
+
     def _prepare_start_locked(
         self, loop: asyncio.AbstractEventLoop
     ) -> tuple[
@@ -205,9 +212,7 @@ class DsxUdpServer:
             if stale_tr is not None:
                 if stale_pr is not None:
                     stale_pr.deactivate()
-                await _tr.teardown_transport(
-                    stale_tr, stale_pr, stale_lp, loop, timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S
-                )
+                await self._teardown_transport(stale_tr, stale_pr, stale_lp, loop)
                 with self._state_lock:
                     if self._lifecycle_gen != start_gen:
                         return 0
@@ -224,9 +229,7 @@ class DsxUdpServer:
                     protocol.activate(bound_port=bound_port)
             if aborted:
                 protocol.deactivate()
-                await _tr.teardown_transport(
-                    transport, protocol, loop, loop, timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S
-                )
+                await self._teardown_transport(transport, protocol, loop, loop)
                 return 0
             return bound_port
 
@@ -260,9 +263,8 @@ class DsxUdpServer:
                     self._transport = self._protocol = self._bound_port = None
                 try:
                     try:
-                        await _tr.teardown_transport(
-                            transport, protocol, owner_loop, running_loop,
-                            timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S,
+                        await self._teardown_transport(
+                            transport, protocol, owner_loop, running_loop
                         )
                     finally:
                         await _tr.cancel_loop_task(

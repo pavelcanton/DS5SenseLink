@@ -427,7 +427,10 @@ def _select_primary_release_asset(
     downloadable = [
         (idx, a)
         for idx, a in enumerate(assets)
-        if isinstance(a, dict) and not _is_metadata_asset(str(a.get("name", "")).lower())
+        if isinstance(a, dict)
+        and isinstance(a.get("name"), str)
+        and a["name"].strip()
+        and not _is_metadata_asset(a["name"].strip().lower())
     ]
     desired_ext = f".{asset_type.lower().lstrip('.')}"
     matching_ext = [

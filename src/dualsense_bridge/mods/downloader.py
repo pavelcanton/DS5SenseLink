@@ -801,7 +801,7 @@ class ModDownloader:
         if expected_sha is None and auto_gh_zip and not allow_unverified:
             raise ValueError(
                 f"Refusing to stage unverified auto-installable GitHub ZIP '{filename}' for "
-                f"{entry.id}: missing SHA-256 digest (pass allow_unverified=True to opt in)"
+                f"{entry.id}: missing SHA-256 digest"
             )
         digest = hashlib.sha256(content).hexdigest()
         sha_verified: bool | None = None

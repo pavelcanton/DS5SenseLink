@@ -39,6 +39,7 @@ PRO_SUBSYSTEM_KEYS: frozenset[str] = frozenset(
         "haptics",
         "mic_dsp",
         "connection_policy",
+        "dsx_udp",
     }
 )
 _CONNECTION_POLICY_FIELDS: frozenset[str] = frozenset(
@@ -189,6 +190,23 @@ def _validate_reactive_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
     return ReactiveTriggerConfig(**(base | dict(raw))).to_dict()
 
 
+def _validate_dsx_udp_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    _reject_forbidden_keys(raw, label="dsx_udp")
+    unknown = sorted(set(raw) - {"ttl_seconds"})
+    if unknown:
+        raise ValueError(f"Unknown dsx_udp fields: {', '.join(unknown)}")
+    val = raw.get("ttl_seconds", 5.0)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"dsx_udp.ttl_seconds must be a finite number, got {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError("dsx_udp.ttl_seconds numeric overflow") from exc
+    if not math.isfinite(fval) or fval < 0.0 or fval > 86_400.0 or (0.0 < fval < 1e-3):
+        raise ValueError(f"dsx_udp.ttl_seconds must be 0 or in [0.001, 86400.0], got {val!r}")
+    return {"ttl_seconds": fval}
+
+
 def validate_subsystem_config(section: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     """Validate one Pro subsystem mapping against its domain config & Trigger Opcode Firewall."""
     if section not in PRO_SUBSYSTEM_KEYS:
@@ -214,6 +232,8 @@ def validate_subsystem_config(section: str, raw: Mapping[str, Any]) -> dict[str,
         return _validate_haptics_dict(raw)
     if section == "connection_policy":
         return _validate_connection_policy_dict(raw)
+    if section == "dsx_udp":
+        return _validate_dsx_udp_dict(raw)
     return _validate_mic_dsp_dict(raw)
 
 
@@ -232,6 +252,7 @@ def default_pro_settings_document() -> dict[str, Any]:
         "haptics": {k: getattr(HapticsConfig(), k) for k in sorted(_HAPTICS_FIELDS)},
         "mic_dsp": {k: getattr(MicDspConfig(), k) for k in sorted(_MIC_DSP_FIELDS)},
         "connection_policy": _default_connection_policy_dict(),
+        "dsx_udp": {"ttl_seconds": 5.0},
     }
 
 
@@ -594,6 +615,13 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any], *, flush: bool
             engine._fw3.update_auto_follow_config(af)
     if isinstance(cp := doc.get("connection_policy"), Mapping):
         _apply_connection_policy_cfg(engine, cp, flush=flush)
+    if isinstance(dsx_cfg := doc.get("dsx_udp"), Mapping) and "ttl_seconds" in dsx_cfg:
+        ttl_val = float(dsx_cfg["ttl_seconds"])
+        engine._dsx_ttl_seconds = ttl_val
+        setter = getattr(engine, "_dsx_ttl_setter", None)
+        if callable(setter):
+            with contextlib.suppress(ValueError, RuntimeError):
+                setter(ttl_val)
 
 
 def apply_pro_settings_live(
@@ -689,6 +717,7 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
         "haptics": {k: getattr(h_cfg, k) for k in sorted(_HAPTICS_FIELDS)},
         "mic_dsp": {k: getattr(m_cfg, k) for k in sorted(_MIC_DSP_FIELDS)},
         "connection_policy": _snapshot_connection_policy(engine),
+        "dsx_udp": {"ttl_seconds": float(getattr(engine, "_dsx_ttl_seconds", 5.0))},
     }
 
 
@@ -738,6 +767,26 @@ class _ProSettingsEngineMixin:
         with self._policy.lock:
             self._sync_profile_haptics_dsp(source)
         self._flush_output_safe(note="recipe_overrides")
+
+    def get_dsx_ttl_seconds(self: Any) -> float:
+        return float(getattr(self, "_dsx_ttl_seconds", 5.0))
+
+    def set_dsx_ttl_seconds(self: Any, ttl_seconds: float) -> None:
+        self._dsx_ttl_seconds = float(ttl_seconds)
+
+    def bind_dsx_server(self: Any, dsx_server: Any) -> None:
+        if callable(on_chg := getattr(dsx_server, "on_active_game_changed", None)):
+            self.add_active_game_listener(on_chg)
+        if callable(set_ttl := getattr(dsx_server, "set_ttl_seconds", None)):
+            self._dsx_ttl_setter = set_ttl
+            self._dsx_ttl_seconds = float(getattr(dsx_server, "ttl_seconds", 5.0))
+
+    def is_hid_open_blocked(self: Any) -> bool:
+        return bool(
+            (getattr(self, "_hid_open_blocked", False)
+             or getattr(getattr(self, "_transport", None), "_hid_open_blocked", False))
+            and self.is_mock
+        )
 
 
 __all__ = [

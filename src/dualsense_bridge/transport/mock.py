@@ -111,6 +111,7 @@ class MockDualSenseTransport:
             serial="MOCK-DS5-0001",
         )
         self._connected = False
+        self._hid_open_blocked = False
         self._lock = threading.Lock()
         self._seq = 0
         self._bt_seq = 1 if validated_mode == "bluetooth" else 0

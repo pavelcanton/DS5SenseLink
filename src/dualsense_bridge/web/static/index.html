@@ -676,6 +676,16 @@
             <div class="metric"><span class="metric-label">Отклонено</span><strong id="m-dsx-rej">0</strong></div>
             <div class="metric"><span class="metric-label">Блок. опкодов</span><strong id="m-dsx-blk">0</strong></div>
           </div>
+          <div class="form-grid mb-1">
+            <label for="dsx-ttl-select">Таймаут удержания DSX (TTL)
+              <select id="dsx-ttl-select" aria-label="Таймаут удержания DSX UDP">
+                <option value="5">5 с (по умолчанию)</option>
+                <option value="15">15 с</option>
+                <option value="60">60 с</option>
+                <option value="0">Sticky (до выхода из игры)</option>
+              </select>
+            </label>
+          </div>
           <div class="btn-row wrap">
             <button id="btn-dsx-weapon" type="button" class="btn btn-primary">Тест: спуск R2</button>
             <button id="btn-dsx-rgb" type="button" class="btn btn-secondary">Тест: неон RGB</button>

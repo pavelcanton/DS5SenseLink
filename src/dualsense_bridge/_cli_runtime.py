@@ -148,7 +148,10 @@ def attach_parent_console_if_cli(
 def _normalize_probe_timeout(value: object, *, minimum: float, maximum: float) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
     return min(maximum, max(minimum, fval)) if math.isfinite(fval) else None
 def _resolve_probe_socket(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> Any:
     sock = getattr(conn, "sock", None)

@@ -493,11 +493,11 @@ def test_feat01_steam_vdf_parser_reparse_bounds_and_zero_pii(
     assert all(d.name != "100000" for d in _list_safe_steam_userdata_dirs(steam_root))
     monkeypatch.undo()
 
-    # Open OSError & mid-read growth exceeding _MAX_VDF_BYTES
-    orig_open = pathlib.Path.open
-    monkeypatch.setattr(pathlib.Path, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError()))
+    # SEC-030: os.open OSError & mid-read growth exceeding _MAX_VDF_BYTES
+    orig_os_open = os.open
+    monkeypatch.setattr(os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError()))
     assert _safe_read_vdf_text(steam_root, ("config", "config.vdf")) is None
-    monkeypatch.setattr(pathlib.Path, "open", orig_open)
+    monkeypatch.setattr(os, "open", orig_os_open)
 
     monkeypatch.setattr(conf_mod, "_MAX_VDF_BYTES", 8)
     assert _safe_read_vdf_text(steam_root, ("config", "config.vdf")) is None

@@ -397,20 +397,15 @@ async def _handle_shutdown(request: web.Request) -> Any:
 
 @_api_route
 async def _handle_doctor(request: web.Request) -> dict[str, Any]:
-    eng = _eng_of(request)
-    dsx = request.app.get(APP_DSX_KEY)
+    eng, dsx = _eng_of(request), request.app.get(APP_DSX_KEY)
     mgr = request.app.get(routes_catalog.APP_CATALOG_MANAGER_KEY)
     own_port = dsx.bound_port if (dsx is not None and dsx.is_running) else None
     games = mgr.games if mgr is not None else game_detector.GAME_CATALOG
-    dongle_tel = getattr(eng, "dongle_telemetry", None)
-    return (
-        await asyncio.to_thread(
-            run_diagnostics,
-            own_dsx_port=own_port,
-            catalog_games=games,
-            dongle_telemetry=dongle_tel,
-        )
-    ).to_dict()
+    hid_blk = bool(eng.is_hid_open_blocked()) if hasattr(eng, "is_hid_open_blocked") else False
+    return (await asyncio.to_thread(
+        run_diagnostics, own_dsx_port=own_port, catalog_games=games,
+        dongle_telemetry=getattr(eng, "dongle_telemetry", None), hid_open_blocked=hid_blk,
+    )).to_dict()
 
 
 def _profile_origin_safe(eng: _eng.DualSenseWorkbenchEngine, profile_id: str) -> str:
@@ -694,9 +689,9 @@ def create_web_app(
         app[APP_SHUTDOWN_CALLBACK_KEY] = _ShutdownHook(on_shutdown_request)
     if dsx_server is not None:
         app[APP_DSX_KEY] = dsx_server
-        set_wt = getattr(dsx_server, "set_wiretap_callback", None)
-        if callable(set_wt):
+        if callable(set_wt := getattr(dsx_server, "set_wiretap_callback", None)):
             set_wt(engine.record_dsx_wiretap_packet, is_enabled=engine.is_wiretap_enabled)
+        engine.bind_dsx_server(dsx_server)
     app[_hu.APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
     app[APP_WS_CLIENTS_KEY], app[APP_WS_TRANSPORTS_KEY] = set(), {}
     app[APP_WS_BROADCASTER_KEY] = _WsBroadcaster(engine, dsx_server)

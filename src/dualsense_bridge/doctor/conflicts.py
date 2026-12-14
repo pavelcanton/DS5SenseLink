@@ -165,6 +165,16 @@ def _read_steam_registry_path() -> pathlib.Path | None:
         if _is_valid_local_steam_dir(candidate):
             return candidate
     return None
+def _is_hidhide_service_installed_win32() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    sub = r"SYSTEM\CurrentControlSet\Services\HidHide"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub):
+            return True
+    except OSError:
+        return False
 class WindowsConflictProbe:
     """Real read-only Windows probe for audio routing, running processes, and Steam config."""
     def __init__(self) -> None:
@@ -198,6 +208,8 @@ class WindowsConflictProbe:
         return probe_ds5_dongle_status()
     def inspect_dualsense_mic(self) -> tuple[DualSenseEndpointVolumeInfo, ...]:
         return inspect_dualsense_capture_endpoints()
+    def is_hidhide_installed(self) -> bool:
+        return _is_hidhide_service_installed_win32()
 @functools.lru_cache(maxsize=1)
 def _load_native_usb_steam_games() -> dict[int, tuple[str, str]]:
     """Load bundled native-USB DualSense Steam catalog entries via Layer 0 data loader."""
@@ -217,15 +229,9 @@ def _load_native_usb_steam_games() -> dict[int, tuple[str, str]]:
     return result
 def _read_quoted_vdf_token(text: str, pos: int) -> tuple[str, int]:
     start = pos + 1
-    q = text.find('"', start)
-    if q >= 0:
-        chunk = text[start:q]
-        if "\\" not in chunk:
-            return chunk, q + 1
-    pos = start
-    out: list[str] = []
-    n = len(text)
-    first_nl: tuple[int, int] | None = None
+    if (q := text.find('"', start)) >= 0 and "\\" not in (chunk := text[start:q]):
+        return chunk, q + 1
+    pos, out, n, first_nl = start, [], len(text), None
     while pos < n:
         ch = text[pos]
         if ch == "\\" and pos + 1 < n:
@@ -350,7 +356,7 @@ def _parse_steam_localconfig_vdf(
         pending_key = None
     return overrides
 def _is_safe_vdf_segment(part: object) -> bool:
-    if not isinstance(part, str) or not part or part in (".", ".."):
+    if not isinstance(part, str) or not part or part in (".", "..") or part != part.rstrip(" ."):
         return False
     if any(ch in part for ch in ("/", "\\", ":")) or any(
         ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part
@@ -362,8 +368,10 @@ def _open_and_read_verified_vdf(path: pathlib.Path, lstat_res: os.stat_result) -
     fd, fh = os.open(path, flags), None
     try:
         fst = os.fstat(fd)
-        same_dev = lstat_res.st_dev == 0 or fst.st_dev == 0 or fst.st_dev == lstat_res.st_dev
-        same_ino = lstat_res.st_ino == 0 or fst.st_ino == 0 or fst.st_ino == lstat_res.st_ino
+        ls_dev, ls_ino = getattr(lstat_res, "st_dev", 0), getattr(lstat_res, "st_ino", 0)
+        f_dev, f_ino = getattr(fst, "st_dev", 0), getattr(fst, "st_ino", 0)
+        same_dev = ls_dev == 0 or f_dev == 0 or f_dev == ls_dev
+        same_ino = ls_ino == 0 or f_ino == 0 or f_ino == ls_ino
         if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_VDF_BYTES or not (
             same_dev and same_ino
         ):
@@ -426,36 +434,26 @@ def _list_safe_steam_userdata_dirs(steam_root: pathlib.Path) -> list[pathlib.Pat
             continue
     return dirs
 def _override_priority(val: str) -> int:
-    if val == "2":
-        return 3
-    if val == "1":
-        return 2
-    return 0 if val in ("0", "") else 1
+    return 3 if val == "2" else (2 if val == "1" else (0 if val in ("0", "") else 1))
 def _merge_override_state(existing: str | None, new_val: str) -> str:
     if existing is None:
         return new_val
     r_ex, r_new = _override_priority(existing), _override_priority(new_val)
-    if r_ex != r_new:
-        return existing if r_ex > r_new else new_val
-    return min(existing, new_val)
+    return (existing if r_ex > r_new else new_val) if r_ex != r_new else min(existing, new_val)
 def _classify_global_ps_support(raw: str | None) -> str:
-    if raw == "2":
-        return "enabled_all"
-    if raw == "1":
-        return "enabled_without_support"
-    if raw == "0":
-        return "disabled"
-    return "unknown"
+    return {"2": "enabled_all", "1": "enabled_without_support", "0": "disabled"}.get(
+        raw or "", "unknown"
+    )
 def _build_steam_conflict_rows(
     global_state: str, overrides: dict[int, str], catalog: dict[int, tuple[str, str]]
 ) -> list[dict[str, object]]:
     conflicts: list[dict[str, object]] = []
     for app_id in sorted(overrides):
-        val, detected = overrides[app_id], None
-        if val == "2":
-            detected = "per_game_forced_enabled"
-        elif global_state == "enabled_all" and val != "0":
-            detected = "global_forced_enabled"
+        val = overrides[app_id]
+        detected = (
+            "per_game_forced_enabled" if val == "2"
+            else ("global_forced_enabled" if global_state == "enabled_all" and val != "0" else None)
+        )
         if detected is not None:
             gid, title = catalog[app_id]
             conflicts.append({
@@ -487,10 +485,8 @@ def audit_audio_default_hijack(snapshot: AudioRoutingSnapshot) -> DiagnosticItem
         hijacked_ru = ", ".join(_AUDIO_ROLE_RU.get(r, r) for r in hijacked)
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=(
-                f"DualSense выбран в Windows по умолчанию для: {hijacked_ru}. "
-                "Звук игр и системы может перехватываться с основных колонок/наушников."
-            ),
+            summary=(f"DualSense выбран в Windows по умолчанию для: {hijacked_ru}. "
+                     "Звук игр и системы может перехватываться с основных колонок/наушников."),
             recommendation=(
                 "Установите основные колонки или наушники по умолчанию для звука и связи "
                 "в «Параметрах звука» Windows, чтобы 4-кан. DualSense остался для Bridge."
@@ -533,45 +529,37 @@ def audit_dualsense_haptics_health(snapshot: AudioRoutingSnapshot) -> Diagnostic
     """Audit active DualSense USB WASAPI render endpoints for 4-ch VCM readiness."""
     code, title = "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", "Состояние 4-кан. аудиовыхода DualSense"
     if not snapshot.probe_available:
+        det: dict[str, object] = {"probe_available": False, "endpoints": []}
         return DiagnosticItem(
-            code=code, title=title, level="info",
+            code=code, title=title, level="info", details=det,
             summary="Проверка 4-канального аудиовыхода DualSense недоступна на этой платформе.",
-            details={"probe_available": False, "endpoints": []},
         )
     if not snapshot.dualsense_render_endpoints:
+        det = {"probe_available": True, "endpoints": []}
         return DiagnosticItem(
-            code=code, title=title, level="info",
-            summary=(
-                "Активный USB-аудиовыход DualSense не найден "
-                "(норма при Bluetooth или без геймпада)."
-            ),
-            details={"probe_available": True, "endpoints": []},
+            code=code, title=title, level="info", details=det,
+            summary="USB-аудиовыход DualSense не найден (норма при BT или без геймпада).",
         )
-    rows: list[dict[str, object]] = []
-    all_issues: list[str] = []
+    rows, all_issues = [], []
     for ep in snapshot.dualsense_render_endpoints:
         row, issues = _endpoint_health_row(ep)
         rows.append(row)
         all_issues.extend(issues)
+    det = {"probe_available": True, "endpoints": rows}
     if all_issues:
-        uniq = sorted(set(all_issues))
-        issues_ru = ", ".join(_HAPTICS_ISSUE_RU.get(tok, tok) for tok in uniq)
+        issues_ru = ", ".join(_HAPTICS_ISSUE_RU.get(tok, tok) for tok in sorted(set(all_issues)))
         return DiagnosticItem(
-            code=code, title=title, level="warn",
+            code=code, title=title, level="warn", details=det,
             summary=f"Найдены проблемы USB-хаптики DualSense: {issues_ru}.",
             recommendation=(
                 "Нажмите «Поднять громкость DualSense» или откройте «Параметры звука» Windows: "
                 "включите звук DualSense (≥ 80%) и выберите Quadraphonic (4-кан., 0x0033)."
             ),
-            details={"probe_available": True, "endpoints": rows},
         )
     return DiagnosticItem(
-        code=code, title=title, level="ok",
-        summary=(
-            f"Проверено 4-кан. аудиовыходов DualSense: {len(rows)} "
-            "(звук включён, громкость ≥ 50%, корректная схема каналов)."
-        ),
-        details={"probe_available": True, "endpoints": rows},
+        code=code, title=title, level="ok", details=det,
+        summary=(f"Проверено 4-кан. аудиовыходов DualSense: {len(rows)} "
+                 "(звук включён, громкость ≥ 50%, корректная схема каналов)."),
     )
 def _collect_steam_overrides(
     steam_root: pathlib.Path, target_ids: frozenset[int]
@@ -652,6 +640,15 @@ def audit_steam_input_conflicts(
         summary=f"Конфликтов Steam Input для нативных игр не найдено (глобально: {state_ru}).",
         details=det,
     )
+def _competing_advisory_rec(info_apps: list[str], rgb_apps: list[str], mixers: list[str]) -> str:
+    parts: list[str] = []
+    if info_apps:
+        parts.append("Закройте PlayStation Accessories после обновления прошивки.")
+    if rgb_apps:
+        parts.append("Отключите плагин DualSense LED внутри SignalRGB/OpenRGB.")
+    if mixers:
+        parts.append("Исключите 4-кан. аудиоустройство DualSense из Voicemeeter/Sonar.")
+    return " ".join(parts)
 def audit_competing_hid_apps(running_exes: frozenset[str]) -> DiagnosticItem:
     """Audit running processes against exact lowercase DualSense HID/RGB/mixer allowlists."""
     code, title = "COMPETING_HID_APPS", "Конфликтующие HID-программы для DualSense"
@@ -665,25 +662,24 @@ def audit_competing_hid_apps(running_exes: frozenset[str]) -> DiagnosticItem:
         "rgb_apps": rgb_apps, "virtual_audio_mixers": mixers,
     }
     if warn_apps:
+        extra = rgb_apps + mixers
+        extra_s = f" Также активны: {', '.join(extra)}." if extra else ""
+        rec = (
+            "Закройте сторонние ремапперы на время работы DS5SenseLink, чтобы не было "
+            "конфликтов адаптивных курков, подсветки и хаптики."
+        )
+        if extra:
+            rec = f"{rec} {_competing_advisory_rec([], rgb_apps, mixers)}"
         return DiagnosticItem(
-            code=code, title=title, level="warn",
-            summary=f"Запущены конфликтующие HID-ремапперы: {', '.join(warn_apps)}.",
-            recommendation=(
-                "Закройте сторонние ремапперы на время работы DS5SenseLink, чтобы не было "
-                "конфликтов адаптивных курков, подсветки и хаптики."
-            ),
-            details=details,
+            code=code, title=title, level="warn", details=details, recommendation=rec,
+            summary=f"Запущены конфликтующие HID-ремапперы: {', '.join(warn_apps)}.{extra_s}",
         )
     if info_apps or rgb_apps or mixers:
         found = ", ".join(info_apps + rgb_apps + mixers)
         return DiagnosticItem(
-            code=code, title=title, level="info",
-            summary=f"Обнаружены сопутствующие утилиты DualSense/RGB/аудио: {found}.",
-            recommendation=(
-                "Закройте PlayStation Accessories, отключите DualSense LED в SignalRGB/OpenRGB "
-                "и исключите 4-кан. DualSense из Voicemeeter/Sonar при сбоях."
-            ),
-            details=details,
+            code=code, title=title, level="info", details=details,
+            summary=f"Обнаружены сопутствующие утилиты DualSense: {found}.",
+            recommendation=_competing_advisory_rec(info_apps, rgb_apps, mixers),
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
@@ -696,18 +692,16 @@ def audit_virtual_audio_mixers(running_exes: frozenset[str]) -> DiagnosticItem:
     mixers = sorted(norm & VIRTUAL_AUDIO_MIXER_EXES)
     if mixers:
         return DiagnosticItem(
-            code=code, title=title, level="info",
+            code=code, title=title, level="info", details={"detected_mixers": mixers},
             summary=f"Обнаружены виртуальные аудиомикшеры: {', '.join(mixers)}.",
             recommendation=(
                 "Исключите 4-канальное USB-аудиоустройство DualSense из микшера, "
                 "чтобы не потерять каналы 3–4 (VCM-хаптику) при сведении в стерео."
             ),
-            details={"detected_mixers": mixers},
         )
     return DiagnosticItem(
-        code=code, title=title, level="ok",
+        code=code, title=title, level="ok", details={"detected_mixers": []},
         summary="Виртуальные аудиомикшеры (Voicemeeter / Sonar) не обнаружены.",
-        details={"detected_mixers": []},
     )
 def _safe_conflict_item(
     code: str, title: str, fn: Callable[[], DiagnosticItem]
@@ -766,30 +760,26 @@ def check_ds5_dongle_readiness(
         return _check_dongle_telemetry_item(code, title, details, dongle_telemetry)
     if st.connection_kind == "usb_or_dongle":
         return DiagnosticItem(
-            code=code, title=title, level="ok",
+            code=code, title=title, level="ok", details=details,
             summary="DualSense подключён по USB-C или DS5Dongle (4-кан. аудио-хаптика готова).",
-            details=details,
         )
     if st.pico_bootsel_detected or st.connection_kind == "pico_bootsel":
         return DiagnosticItem(
-            code=code, title=title, level="info",
+            code=code, title=title, level="info", details=details,
             summary="Обнаружен Raspberry Pi Pico / Pico 2 W (VID_2E8A) в режиме BOOTSEL.",
             recommendation=(
                 "Скачайте проверенный по SHA-256 файл DS5Dongle .uf2 в центре модов и "
                 "скопируйте его вручную на диск RPI-RP2/RP2350 (защита Zero-Flash)."
             ),
-            details=details,
         )
     if st.connection_kind == "bluetooth":
         return DiagnosticItem(
-            code=code, title=title, level="info",
+            code=code, title=title, level="info", details=details,
             summary="DualSense по Bluetooth (хаптика BT 0x32; USB/DS5Dongle даёт 4-кан. аудио).",
-            details=details,
         )
     return DiagnosticItem(
-        code=code, title=title, level="info",
+        code=code, title=title, level="info", details=details,
         summary="Контроллер DualSense (USB/BT) и донгл Pico 2 W сейчас не обнаружены.",
-        details=details,
     )
 def check_special_k_padwave_conflicts(
     running_exes: frozenset[str] | None = None, *, probe: BaseConflictProbe | None = None
@@ -803,16 +793,14 @@ def check_special_k_padwave_conflicts(
     norm = frozenset(name.strip().lower() for name in raw if name and name.strip())
     sk_hits, pw_hits = sorted(norm & SPECIAL_K_EXES), sorted(norm & PADWAVE_EXES)
     details: dict[str, object] = {"special_k_apps": sk_hits, "padwave_apps": pw_hits}
-    hits = sk_hits + pw_hits
-    if hits:
+    if (hits := sk_hits + pw_hits):
         return DiagnosticItem(
-            code=code, title=title, level="warn",
+            code=code, title=title, level="warn", details=details,
             summary=f"Обнаружен потенциальный конфликт перехвата DualSense: {', '.join(hits)}.",
             recommendation=(
                 "Отключите PlayStation-хук в Special K или поставьте PadWave на паузу, пока "
                 "DS5SenseLink управляет курками и 4-канальной хаптикой."
             ),
-            details=details,
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
@@ -827,18 +815,15 @@ def audit_dualsense_mic_zero_volume(
     eps = inspect_dualsense_capture_endpoints() if endpoints is None else tuple(endpoints)
     if not eps:
         return DiagnosticItem(
-            code=code, title=title, level="info",
+            code=code, title=title, level="info", details={"endpoints": [], "zero_or_muted": []},
             summary="Активный микрофон DualSense не найден (норма при Bluetooth или без геймпада).",
-            details={"endpoints": [], "zero_or_muted": []},
         )
-    rows: list[dict[str, object]] = []
-    bad_labels: list[str] = []
+    rows, bad_labels = [], []
     for ep in eps:
         vol = _finite_volume_scalar(ep.volume_scalar)
         vol_pct = round(vol * 100.0, 1) if vol is not None else None
-        is_silent = ep.muted is True or (vol is not None and vol <= _MIC_SILENT_THRESHOLD)
         rows.append({"label": ep.label, "volume_pct": vol_pct, "muted": ep.muted})
-        if is_silent:
+        if ep.muted is True or (vol is not None and vol <= _MIC_SILENT_THRESHOLD):
             bad_labels.append(ep.label)
     if bad_labels:
         return DiagnosticItem(
@@ -852,9 +837,8 @@ def audit_dualsense_mic_zero_volume(
                      "recommended_action": "fix_dualsense_mic_gain"},
         )
     return DiagnosticItem(
-        code=code, title=title, level="ok",
+        code=code, title=title, level="ok", details={"endpoints": rows, "zero_or_muted": []},
         summary="Микрофон DualSense активен и не заглушён в Windows.",
-        details={"endpoints": rows, "zero_or_muted": []},
     )
 def _run_process_conflict_pair(probe: BaseConflictProbe) -> tuple[DiagnosticItem, DiagnosticItem]:
     try:
@@ -938,9 +922,17 @@ def _run_dongle_and_mic_checks(
     mic_item = _safe_conflict_item(
         "DUALSENSE_MIC_ZERO_VOLUME", "Микрофон DualSense (0%)", lambda: _invoke_mic_probe(probe))
     return dongle_item, mic_item, status_box[0]
+def _probe_hidhide_safe(probe: BaseConflictProbe) -> bool:
+    fn = getattr(probe, "is_hidhide_installed", None)
+    if not callable(fn):
+        return False
+    with contextlib.suppress(Exception):
+        return bool(fn())
+    return False
 def _extra_cold_start_items(
     audio_snap: AudioRoutingSnapshot | None, dongle_status: DongleProbeStatus | None,
-    *, hid_open_blocked: bool,
+    *, hid_open_blocked: bool, apps_item: DiagnosticItem | None = None,
+    hidhide_installed: bool = False,
 ) -> list[DiagnosticItem]:
     extras: list[DiagnosticItem] = []
     usb_attached = dongle_status is not None and (
@@ -956,15 +948,26 @@ def _extra_cold_start_items(
         ))
     if hid_open_blocked:
         extras.append(DiagnosticItem(
-            code="HID_OPEN_BLOCKED",
-            title="Эксклюзивная блокировка HID-устройства DualSense", level="warn",
+            code="HID_OPEN_BLOCKED", title="Эксклюзивная блокировка HID-устройства DualSense",
+            level="warn", details={"hid_open_blocked": True},
             summary="Открытие DualSense HID заблокировано сторонней программой или HidHide.",
             recommendation=(
                 "Закройте DS4Windows / DSX / reWASD / OpenDS / DualSenseClient или "
                 "добавьте DS5SenseLink.exe в белый список HidHide."
             ),
-            details={"hid_open_blocked": True},
         ))
+    no_hid = (dongle_status is not None and dongle_status.dualsense_usb_count == 0
+              and dongle_status.dualsense_bt_count == 0)
+    if no_hid and hidhide_installed:
+        extras.append(DiagnosticItem(
+            code="HIDHIDE_ACTIVE_HINT", title="Служба HidHide установлена в системе", level="info",
+            summary="DualSense не виден, но в Windows установлена служба HidHide.",
+            recommendation="Добавьте DS5SenseLink.exe в белый список HidHide или паузу скрытия.",
+            details={"hidhide_installed": True},
+        ))
+    mixers = (apps_item.details or {}).get("virtual_audio_mixers") if apps_item else None
+    if isinstance(mixers, list) and mixers:
+        extras.append(audit_virtual_audio_mixers(frozenset(str(m) for m in mixers)))
     return extras
 def run_conflict_checks(
     conflict_probe: BaseConflictProbe | None = None, *,
@@ -979,7 +982,10 @@ def run_conflict_checks(
         lambda: audit_steam_input_conflicts(probe.find_steam_root(), catalog_games=catalog_games))
     apps_item, sk_item = _run_process_conflict_pair(probe)
     dongle_item, mic_item, dongle_status = _run_dongle_and_mic_checks(probe, dongle_telemetry)
-    extras = _extra_cold_start_items(audio_snap, dongle_status, hid_open_blocked=hid_open_blocked)
+    extras = _extra_cold_start_items(
+        audio_snap, dongle_status, hid_open_blocked=hid_open_blocked,
+        apps_item=apps_item, hidhide_installed=_probe_hidhide_safe(probe),
+    )
     return (
         hijack_item, health_item, steam_item, apps_item, dongle_item, sk_item, mic_item, *extras
     )

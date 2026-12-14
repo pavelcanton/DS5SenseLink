@@ -51,6 +51,7 @@ def open_transport(
 ) -> ControllerTransport:
     """Open the first usable physical DualSense controller, or fall back to Mock."""
     validated_mock_mode = validate_wire_mode(mock_wire_mode)
+    hid_open_blocked = False
     if not prefer_mock:
         try:
             devices = enumerate_dualsense_hid_devices()
@@ -60,12 +61,14 @@ def open_transport(
                 _sanitize_transport_error(exc),
             )
             devices = []
+        open_failed = False
         for dev in devices:
             transport: ControllerTransport = Win32HidTransport(dev)
             try:
                 transport.open()
                 return transport
             except OSError as exc:
+                open_failed = True
                 safe_name = strip_control_chars(dev.product_name).strip()
                 logger.warning(
                     "Could not open %s (%s): %s. Check Steam Input, DS4Windows, or HidHide "
@@ -74,7 +77,9 @@ def open_transport(
                     dev.connection_mode,
                     _sanitize_transport_error(exc, dev),
                 )
+        hid_open_blocked = bool(devices and open_failed)
     mock = MockDualSenseTransport(wire_mode=validated_mock_mode)
+    mock._hid_open_blocked = hid_open_blocked
     mock.open()
     return mock
 

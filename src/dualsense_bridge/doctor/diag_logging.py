@@ -38,7 +38,9 @@ def ensure_diagnostic_logging(
         active_debug = ring is not None and ring.level <= logging.DEBUG
     if ring is not None and (not debug_log or active_debug):
         return None
-    return install_diagnostic_logging(data_dir=data_dir, debug_log=debug_log)
+    return install_diagnostic_logging(
+        data_dir=_resolve_active_data_dir(data_dir), debug_log=debug_log
+    )
 
 
 @contextlib.contextmanager

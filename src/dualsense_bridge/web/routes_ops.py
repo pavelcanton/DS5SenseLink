@@ -170,8 +170,11 @@ def _build_support_bundle_sync(
         "pro_settings": snapshot_engine_pro_settings(engine),
     }
     dongle_tel = getattr(engine, "dongle_telemetry", None)
+    hid_blk = bool(engine.is_hid_open_blocked()) if hasattr(
+        engine, "is_hid_open_blocked") else False
     report = run_diagnostics(
-        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel
+        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel,
+        hid_open_blocked=hid_blk,
     )
     return build_support_bundle(
         report,
@@ -714,6 +717,44 @@ async def _handle_connection_policy(request: web.Request) -> web.Response:
     return strict_json_response({"ok": True, "data": arb})
 
 
+class DsxConfigRequest(BaseModel):
+    """Strict request schema for POST /api/dsx/config (QWF-03 configurable UDP lease TTL)."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    ttl_seconds: float
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_nulls_and_bools(cls, data: Any) -> Any:
+        cleaned = reject_null_fields(data)
+        if isinstance(cleaned, Mapping) and isinstance(cleaned.get("ttl_seconds"), bool):
+            raise ValueError("ttl_seconds must be a finite number, not bool")
+        return cleaned
+def _apply_dsx_config_sync(engine: Any, dsx: DsxUdpServer | None, ttl: float) -> dict[str, Any]:
+    from dualsense_bridge.mods._dsx_codec import _validate_ttl_seconds
+    validated = _validate_ttl_seconds(ttl)
+    prev_ttl = float(dsx.ttl_seconds if dsx is not None else engine.get_dsx_ttl_seconds())
+    if dsx is not None:
+        dsx.set_ttl_seconds(validated)
+    engine.set_dsx_ttl_seconds(validated)
+    try:
+        engine.persist_pro_feature_config("dsx_udp", {"ttl_seconds": validated})
+    except BaseException:
+        if dsx is not None:
+            dsx.set_ttl_seconds(prev_ttl)
+        engine.set_dsx_ttl_seconds(prev_ttl)
+        raise
+    stats = (dsx.get_stats() if dsx is not None
+             else {"running": False, "ttl_seconds": validated, "sticky_ttl": validated == 0.0})
+    return {"ttl_seconds": validated, "sticky_ttl": validated == 0.0, "stats": stats}
+async def _handle_dsx_config(request: web.Request) -> web.Response:
+    engine, dsx = request.app[APP_ENGINE_KEY], request.app.get(APP_DSX_KEY)
+    try:
+        req = DsxConfigRequest.model_validate(await parse_json_object(request))
+        data = await asyncio.to_thread(_apply_dsx_config_sync, engine, dsx, req.ttl_seconds)
+    except (ValidationError, ValueError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return strict_json_response({"ok": True, "data": data})
 def register_ops_routes(app: web.Application) -> None:
     """Attach FEAT-001 settings reset, FEAT-002 support bundle, FEAT-003 backup & desktop prefs."""
     app[APP_TRAY_KEY] = [None]
@@ -726,23 +767,12 @@ def register_ops_routes(app: web.Application) -> None:
     app.router.add_get("/api/desktop-prefs", _handle_desktop_prefs_get)
     app.router.add_post("/api/desktop-prefs", _handle_desktop_prefs_post)
     app.router.add_post("/api/connection/policy", _handle_connection_policy)
-
-
+    app.router.add_post("/api/dsx/config", _handle_dsx_config)
 __all__ = [
-    "APP_TRAY_KEY",
-    "ConfigImportRequest",
-    "ConnectionPolicyRequest",
-    "DesktopPrefsRequest",
-    "await_shielded_drain",
-    "clear_yield_games_atomic",
-    "get_policy_lock",
-    "persist_direct_hid_yield_games",
-    "register_ops_routes",
-    "restore_dual_stores",
-    "revert_yield_games_sync",
-    "rollback_smart_yield",
-    "snapshot_dual_stores",
-    "snapshot_engine_yield_folded",
-    "sync_auto_profile_to_settings",
+    "APP_TRAY_KEY", "ConfigImportRequest", "ConnectionPolicyRequest", "DesktopPrefsRequest",
+    "DsxConfigRequest", "await_shielded_drain", "clear_yield_games_atomic", "get_policy_lock",
+    "persist_direct_hid_yield_games", "register_ops_routes", "restore_dual_stores",
+    "revert_yield_games_sync", "rollback_smart_yield", "snapshot_dual_stores",
+    "snapshot_engine_yield_folded", "sync_auto_profile_to_settings",
     "toggle_and_persist_yield_game",
 ]

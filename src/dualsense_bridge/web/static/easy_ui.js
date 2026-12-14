@@ -225,12 +225,56 @@
       btnTheme, btnHelp, conflictPill, ]));
   }
   function normalizeConflicts(raw) {
-    if (Array.isArray(raw)) { const cnt = raw.filter((c) => c && c.level && c.level !== "ok" && c.level !== "info").length; return { status: cnt > 0 ? "warn" : "ok", count: cnt, items: raw }; }
-    if (raw && typeof raw === "object") { const items = Array.isArray(raw.items) ? raw.items : [], count = Number.isFinite(Number(raw.count)) ? Number(raw.count) : items.length; return { status: String(raw.status || (count > 0 ? "warn" : "ok")), count, items }; }
-    return { status: "ok", count: 0, items: [] };
+    if (Array.isArray(raw)) { const cnt = raw.filter((c) => c && c.level && c.level !== "ok" && c.level !== "info").length; return { status: cnt > 0 ? "warn" : "ok", count: cnt, items: raw, hints: [] }; }
+    if (raw && typeof raw === "object") { const items = Array.isArray(raw.items) ? raw.items : [], hints = Array.isArray(raw.hints) ? raw.hints : [], count = Number.isFinite(Number(raw.count)) ? Number(raw.count) : items.length; return { status: String(raw.status || (count > 0 ? "warn" : "ok")), count, items, hints }; }
+    return { status: "ok", count: 0, items: [], hints: [] };
+  }
+  function renderHeroInlineBanners() {
+    const c = state.conflicts || { items: [], hints: [] };
+    const tr = (rawIt) => (window.DSB_RU && typeof window.DSB_RU.translateConflict === "function" ? window.DSB_RU.translateConflict(rawIt) : rawIt);
+    const makeRecheck = () => {
+      const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "↻ Перепроверить" });
+      b.addEventListener("click", safeBtn(b, () => refreshEasyStatus(true)));
+      return b;
+    };
+    const wHost = $("easy-waiting-alerts");
+    if (wHost) {
+      wHost.replaceChildren();
+      const waitCodes = new Set(["HID_OPEN_BLOCKED", "COMPETING_HID_APPS", "HIDHIDE_ACTIVE_HINT"]);
+      const waitItems = [...(c.items || []), ...(c.hints || [])].filter((x) => x && waitCodes.has(x.code));
+      wHost.classList.toggle("hidden", !waitItems.length);
+      waitItems.forEach((rawIt) => {
+        const it = tr(rawIt), lvl = String(it.level || "info").toLowerCase();
+        wHost.append(el("div", { className: "list-item", "data-conflict-code": it.code }, [
+          el("div", { className: "list-item-head" }, [el("strong", { textContent: it.title || it.code }), el("span", { className: `badge ${lvl === "warn" ? "badge-warn" : "badge-info"}`, textContent: CONFLICT_LEVEL_RU[lvl] || "ИНФО" })]),
+          el("p", { textContent: it.summary || "" }), it.recommendation ? el("p", { className: "warn-note", textContent: it.recommendation }) : null,
+          el("div", { className: "btn-row wrap" }, [makeRecheck()]),
+        ]));
+      });
+    }
+    const usbHost = $("easy-usb-bt-banner");
+    if (usbHost) {
+      usbHost.replaceChildren();
+      const usbIt = (c.items || []).find((x) => x && x.code === "USB_AFTER_BT_AUDIO_LOCKED");
+      usbHost.classList.toggle("hidden", !usbIt);
+      if (usbIt) {
+        const it = tr(usbIt), acts = [];
+        if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.buildDoctorActionButton === "function") {
+          const btn = window.DSB_WIDGETS.buildDoctorActionButton(it, () => refreshEasyStatus(true));
+          if (btn) acts.push(btn);
+        }
+        acts.push(makeRecheck());
+        usbHost.append(el("div", { className: "list-item", "data-conflict-code": "USB_AFTER_BT_AUDIO_LOCKED" }, [
+          el("div", { className: "list-item-head" }, [el("strong", { textContent: it.title || it.code }), el("span", { className: "badge badge-warn", textContent: "ВНИМАНИЕ" })]),
+          el("p", { textContent: it.summary || "" }), it.recommendation ? el("p", { className: "warn-note", textContent: it.recommendation }) : null,
+          el("div", { className: "btn-row wrap" }, acts),
+        ]));
+      }
+    }
   }
   function renderConflicts() {
     const pill = $("easy-conflict-pill"), list = $("easy-conflict-list"), c = state.conflicts;
+    renderHeroInlineBanners();
     if (pill) {
       const bad = c.count > 0; pill.textContent = bad ? `⚠ Внимание (${c.count})` : "ПК готов ✓";
       pill.className = `pill ${bad ? (c.status === "error" ? "pill-error" : "pill-warn") : "pill-ok"} easy-conflict-btn${state.mode !== "simple" ? " hidden" : ""}`;
@@ -511,7 +555,9 @@
       el("div", { id: "easy-waiting-box", className: "easy-waiting-box" }, [el("h3", { textContent: "Подключите геймпад DualSense" }),
         el("p", { className: "hint", textContent: "Подключите DualSense по USB-C, через DS5Dongle или Bluetooth — мост подхватит его сам." }),
         el("div", { className: "badge-row" }, [el("span", { className: "badge badge-info", textContent: "USB-C: HD-вибрация" }), el("span", { className: "badge badge-info", textContent: "BT: PS + Create (3с)" }), el("span", { className: "badge badge-info", textContent: "DS5Dongle · Сброс BT: PS 10с" })]),
+        el("div", { id: "easy-waiting-alerts", className: "easy-inline-alerts hidden" }),
         el("div", { className: "btn-row wrap mt-xs" }, [demoBtn]), ]),
+      el("div", { id: "easy-usb-bt-banner", className: "easy-inline-alerts hidden" }),
       el("div", { className: "easy-svg-frame" }, [buildLiveDualSenseSvg()]), el("div", { className: "easy-trig-grid" }, [
         el("div", { className: "easy-trig-box" }, [el("div", { className: "easy-trig-head" }, [el("span", { textContent: "L2 (Прицел / Тормоз)" }), el("strong", { id: "easy-l2-pct", textContent: "0%" })]), el("progress", { id: "easy-l2-bar", max: "255", value: "0", "aria-label": "Ход курка L2" }), el("span", { id: "easy-l2-stop", className: "easy-stop-badge", textContent: "Свободен" })]),
         el("div", { className: "easy-trig-box" }, [el("div", { className: "easy-trig-head" }, [el("span", { textContent: "R2 (Спуск / Газ)" }), el("strong", { id: "easy-r2-pct", textContent: "0%" })]), el("progress", { id: "easy-r2-bar", max: "255", value: "0", "aria-label": "Ход курка R2" }), el("span", { id: "easy-r2-stop", className: "easy-stop-badge", textContent: "Свободен" })]),

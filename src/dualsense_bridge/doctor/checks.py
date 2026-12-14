@@ -951,6 +951,7 @@ def run_diagnostics(
     probe: SystemProbe | None = None, *, dsx_udp_port: int | None = None,
     own_dsx_port: int | None = None, conflict_probe: BaseConflictProbe | None = None,
     catalog_games: Sequence[Any] | None = None, dongle_telemetry: Any | None = None,
+    hid_open_blocked: bool = False,
 ) -> DiagnosticReport:
     """Run all non-destructive read-only environment checks and return a DiagnosticReport."""
     p = probe or WindowsSystemProbe()
@@ -975,5 +976,6 @@ def run_diagnostics(
     if conflict_probe is not None or probe is None:
         items.extend(run_conflict_checks(
             conflict_probe, catalog_games=catalog_games, dongle_telemetry=dongle_telemetry,
+            hid_open_blocked=hid_open_blocked,
         ))
     return DiagnosticReport(os_build=os_build, recommended_usbip_port=rec_port, items=tuple(items))

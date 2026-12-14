@@ -125,6 +125,9 @@ class DualSenseWorkbenchEngine(
         self._bt_wake_followup_at: float | None = None
         self._bt_last_feature05_recovery_ts: float | None = None
         self._was_connected = self._transport.is_connected
+        self._hid_open_blocked = bool(getattr(self._transport, "_hid_open_blocked", False))
+        self._dsx_ttl_seconds: float = 5.0
+        self._dsx_ttl_setter: Callable[[float], Any] | None = None
         self._sync_fw3_primary_slot(self._transport, self._latest_input)
         from dualsense_bridge.core._runtime._easy_prefs import hydrate_engine_prefs
         hydrate_engine_prefs(self)
@@ -601,6 +604,8 @@ class DualSenseWorkbenchEngine(
     def game_catalog(self) -> tuple[GameMetadata, ...]: return self._detector.catalog
     def reload_game_catalog(self, catalog: tuple[GameMetadata, ...]) -> None:
         self._detector.update_catalog(catalog)
+    def add_active_game_listener(self, cb: Callable[[str | None, str | None], Any]) -> None:
+        self._policy.add_active_game_listener(cb)
     def _finish_fw2_mutation(self, res: tuple[dict[str, Any], bool], note: str) -> dict[str, Any]:
         status, needs_flush = res
         if needs_flush and not self._policy.yield_active:

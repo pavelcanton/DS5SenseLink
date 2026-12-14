@@ -169,8 +169,18 @@
   function renderDsxStats(stats) {
     dsxRunning = Boolean(stats.running);
     if (stats.port) dsxPort = Number(stats.port) || 6969;
-    window.DSB.setText($("dsx-status-badge"), dsxRunning ? `UDP :${dsxPort} активен` : "UDP выкл");
+    const isSticky = Boolean(stats.sticky_ttl || stats.ttl_seconds === 0);
+    const badgeTxt = dsxRunning ? (isSticky ? `UDP :${dsxPort} · Sticky` : `UDP :${dsxPort} активен`) : "UDP выкл";
+    window.DSB.setText($("dsx-status-badge"), badgeTxt);
     window.DSB.setClass($("dsx-status-badge"), dsxRunning ? "badge badge-ok" : "badge badge-info");
+    const ttlSel = $("dsx-ttl-select");
+    if (ttlSel && document.activeElement !== ttlSel && stats.ttl_seconds !== undefined && stats.ttl_seconds !== null) {
+      const ttlNum = Number(stats.ttl_seconds);
+      if (Number.isFinite(ttlNum)) {
+        const key = String(ttlNum === 0 ? 0 : (ttlNum === 5 || ttlNum === 15 || ttlNum === 60 ? ttlNum : ttlNum));
+        if (Array.from(ttlSel.options).some((o) => o.value === key)) ttlSel.value = key;
+      }
+    }
     window.DSB.setText($("m-dsx-rx"), stats.packets_received ?? 0);
     window.DSB.setText($("m-dsx-rej"), stats.packets_rejected ?? 0);
     window.DSB.setText($("m-dsx-blk"), stats.blocked_opcodes ?? 0);
@@ -761,6 +771,20 @@
     on("btn-dsx-status", "click", sendDsx("btn-dsx-status", { instructions: [{ type: 11, parameters: [0] }] }));
     on("btn-dsx-reset", "click", sendDsx("btn-dsx-reset", { instructions: [{ type: 7, parameters: [0] }] }));
     on("btn-dsx-firewall", "click", sendDsx("btn-dsx-firewall", { instructions: [{ type: 1, parameters: [0, 2, 12, 0xFE, 1, 2] }] }));
+    on("dsx-ttl-select", "change", async () => {
+      const sel = $("dsx-ttl-select");
+      if (!sel) return;
+      const ttl = Number(sel.value);
+      if (!Number.isFinite(ttl)) return;
+      sel.disabled = true;
+      try {
+        const res = await window.DSB.apiJson("/api/dsx/config", "POST", { ttl_seconds: ttl });
+        if (res && res.stats) renderDsxStats(res.stats);
+        window.DSB.showAlert(ttl === 0 ? "DSX UDP TTL: Sticky (удерживается до выхода из игры или сброса)." : `DSX UDP TTL обновлён: ${ttl} с.`);
+      } catch (err) {
+        window.DSB.showAlert(err && err.message ? err.message : "Не удалось сохранить DSX UDP TTL.", "error");
+      } finally { sel.disabled = false; }
+    });
     on("btn-run-doctor", "click", safeAction("btn-run-doctor", loadDoctor));
     on("guide-serial-input", "input", () => window.DSB.setText($("guide-serial-result"), decodeDualSenseSerial($("guide-serial-input").value)));
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.wireDoctorExportButtons === "function") {

@@ -615,10 +615,16 @@ class AutoAutomationChains:
 
     def _live_dongle_telemetry(self) -> Any:
         tel = getattr(self._engine, "dongle_telemetry", None)
-        if tel is not None:
-            return tel
-        tx = getattr(self._engine, "_transport", None)
-        return getattr(tx, "ds5_dongle_snapshot", None)
+        return tel if tel is not None else getattr(
+            getattr(self._engine, "_transport", None), "ds5_dongle_snapshot", None)
+
+    def _is_hid_open_blocked(self) -> bool:
+        eng = self._engine
+        return bool(
+            (getattr(eng, "_hid_open_blocked", False)
+             or getattr(getattr(eng, "_transport", None), "_hid_open_blocked", False))
+            and eng.is_mock
+        )
 
     def evaluate_debounced_conflicts(
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None
@@ -626,41 +632,28 @@ class AutoAutomationChains:
         """P4: Debounced Win11 conflict & hijack summary + deduped quiet tray alert."""
         ts = _req_finite_float("now", now)
         with self._lock:
-            if (
-                not force
-                and self._last_conflict_ts is not None
-                and (ts - self._last_conflict_ts) < _CONFLICT_DEBOUNCE_S
-            ):
+            if (not force and self._last_conflict_ts is not None
+                    and (ts - self._last_conflict_ts) < _CONFLICT_DEBOUNCE_S):
                 return dict(self._cached_conflicts)
             self._last_conflict_ts = ts
             usb_bt_locked = self._usb_after_bt_locked
-        raw_items = list(
-            _dc.run_conflict_checks(
-                self._conflict_probe,
-                catalog_games=catalog_games,
-                dongle_telemetry=self._live_dongle_telemetry(),
-            )
-        )
-        items = _dedupe_conflict_items(raw_items)
-        out_items = [_serialize_conflict_item(i) for i in items]
+        raw_items = list(_dc.run_conflict_checks(
+            self._conflict_probe, catalog_games=catalog_games,
+            dongle_telemetry=self._live_dongle_telemetry(),
+            hid_open_blocked=self._is_hid_open_blocked(),
+        ))
+        out_items = [_serialize_conflict_item(i) for i in _dedupe_conflict_items(raw_items)]
         if usb_bt_locked and not any(x["code"] == "USB_AFTER_BT_AUDIO_LOCKED" for x in out_items):
             out_items.append({
-                "code": "USB_AFTER_BT_AUDIO_LOCKED",
+                "code": "USB_AFTER_BT_AUDIO_LOCKED", "level": "warn",
                 "title": "USB-аудио заблокировано после Bluetooth",
-                "level": "warn",
-                "summary": (
-                    "После переключения с Bluetooth на USB-C не обнаружен 4-канальный звук."
-                ),
-                "recommendation": (
-                    "Удерживайте PS 10 секунд до выключения и подключите USB-C снова."
-                ),
+                "summary": "После переключения с Bluetooth на USB-C не найден 4-канальный звук.",
+                "recommendation": "Удерживайте PS 10 сек до выключения и подключите USB-C снова.",
             })
         warn_cnt = sum(1 for i in out_items if i["level"] in ("warn", "error"))
         summary: _Dict = {
-            "ready": warn_cnt == 0,
+            "ready": warn_cnt == 0, "warn_count": warn_cnt, "items": out_items,
             "ok_count": sum(1 for i in out_items if i["level"] == "ok"),
-            "warn_count": warn_cnt,
-            "items": out_items,
         }
         if any(i["code"] == "AUDIO_DEFAULT_HIJACK" and i["level"] == "warn" for i in out_items):
             self._notify_tray(

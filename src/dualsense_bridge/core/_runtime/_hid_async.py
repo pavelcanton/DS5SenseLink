@@ -15,17 +15,16 @@ from dualsense_bridge.core._runtime import _auto_chains as _ac
 from dualsense_bridge.core._runtime import _profile_overrides as _po
 from dualsense_bridge.core._runtime._yield_policy import (
     CoalescedAsyncFlusher,
+    _cancel_task_safely,
     _task_dead_or_foreign,
     validate_poll_hz,
-)
-from dualsense_bridge.core._runtime._yield_policy import (
-    _cancel_task_safely as cancel_task_safely,
 )
 from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
 
 logger = logging.getLogger(__name__)
+cancel_task_safely = _cancel_task_safely
 maybe_run_bt_wake_followup = _po.maybe_run_bt_wake_followup
 run_teardown_steps = _po.run_teardown_steps_ordered
 def _timer_mod() -> Any:
@@ -82,15 +81,11 @@ async def discover_hid_cancellable(
     pending_close: _Tx | None = None
     active_cancels.add(cancel_evt)
     try:
-        if (
-            require_mode is None
-            and not exclude_paths
-            and not preferred_serial
-            and not preferred_mac
-        ):
+        if (require_mode is None and not exclude_paths
+                and not preferred_serial and not preferred_mac):
             tx = await asyncio.to_thread(
-                _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock, state
-            )
+                _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock,
+                state)
         else:
             tx = await asyncio.to_thread(
                 _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock,
@@ -127,6 +122,7 @@ class EngineLifecycleHost(Protocol):
     _stopping: bool
     _suspended: bool
     _was_connected: bool
+    _hid_open_blocked: bool
     _bt_seen_enhanced_rx: bool
     _bt_wake_followup_at: float | None
     _bt_last_feature05_recovery_ts: float | None
@@ -437,6 +433,31 @@ def _commit_hotplug_swap(host: _Host, new_tx: _Tx) -> tuple[_Tx, ConnectionMode,
                 host._was_connected = new_tx.is_connected
                 host._last_input_rx_monotonic = time.monotonic()
     return old_tx, mode, will_yield
+async def _discover_hotplug_candidate(
+    host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
+    transport_cls: Callable[[DeviceInfo], Any],
+    *, require_mode: ConnectionMode | None, exclude_paths: Collection[str],
+    preferred_serial: str, preferred_mac: str,
+) -> tuple[_Tx | None, threading.Event]:
+    evict = getattr(getattr(getattr(host, "_fw3", None), "_multi_pad", None),
+                    "evict_secondary_path", None)
+    seen = [False]
+    def _enum() -> list[DeviceInfo]:
+        res = enumerate_fn()
+        seen[0] = seen[0] or bool(res)
+        return res
+    def _open(dev: DeviceInfo) -> Any:
+        if callable(evict) and dev.path:
+            evict(dev.path)
+        return transport_cls(dev)
+    new_tx, evt = await discover_hid_cancellable(
+        _enum, _open, host._active_hotplug_cancels, require_mode=require_mode,
+        exclude_paths=exclude_paths, preferred_serial=preferred_serial, preferred_mac=preferred_mac)
+    if new_tx is not None:
+        host._hid_open_blocked = False
+    elif not evt.is_set() and require_mode is None:
+        host._hid_open_blocked = seen[0]
+    return new_tx, evt
 async def try_hotplug_reconnect(
     host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
     transport_cls: Callable[[DeviceInfo], Any],
@@ -444,14 +465,8 @@ async def try_hotplug_reconnect(
     preferred_serial: str = "", preferred_mac: str = "",
 ) -> bool:
     """Discover, open, swap, and resync a hot-plugged physical DualSense transport."""
-    mp = getattr(getattr(host, "_fw3", None), "_multi_pad", None)
-    evict = getattr(mp, "evict_secondary_path", None)
-    def _open(dev: DeviceInfo) -> Any:
-        if callable(evict) and dev.path:
-            evict(dev.path)
-        return transport_cls(dev)
-    new_tx, cancel_evt = await discover_hid_cancellable(
-        enumerate_fn, _open, host._active_hotplug_cancels, require_mode=require_mode,
+    new_tx, cancel_evt = await _discover_hotplug_candidate(
+        host, enumerate_fn, transport_cls, require_mode=require_mode,
         exclude_paths=exclude_paths, preferred_serial=preferred_serial, preferred_mac=preferred_mac)
     if new_tx is None:
         return False
@@ -594,8 +609,6 @@ def discover_and_open_hid_transport(
             return None
         return cand
     return None
-
-
 __all__ = [
     "CoalescedAsyncFlusher", "EngineLifecycleHost", "FastHidInputPump", "cancel_task_safely",
     "consume_prelock_stop_cancel", "discover_and_open_hid_transport", "discover_hid_cancellable",

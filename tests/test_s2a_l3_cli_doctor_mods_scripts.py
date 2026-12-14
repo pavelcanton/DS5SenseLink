@@ -1913,7 +1913,9 @@ def test_proto_007_vdf_parser_skips_valve_conditional_qualifiers() -> None:
 
 
 @pytest.mark.unit
-def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear() -> None:
+def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear(
+    tmp_path: pathlib.Path,
+) -> None:
     # (a) CLI --udp-ttl defaults to 5.0 and accepts 0 (sticky), 15, 60
     parser = cli.build_parser()
     ns_default = parser.parse_args(["serve"])
@@ -1926,7 +1928,7 @@ def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear() -
     # (b) Sticky mode (ttl_seconds=0) creates non-expiring MOD_UDP layer
     tx = MockDualSenseTransport()
     tx.open()
-    eng = DualSenseWorkbenchEngine(tx, explicit_mock=True)
+    eng = DualSenseWorkbenchEngine(tx, explicit_mock=True, profile_dir=tmp_path / "profiles")
     try:
         srv = dsx_udp.DsxUdpServer(eng, host="127.0.0.1", port=0, ttl_seconds=0)
         assert srv.ttl_seconds == 0.0
@@ -1971,6 +1973,52 @@ def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear() -
         srv.handle_datagram(pkt, ("127.0.0.1", 55010))
         expired_res = eng._arbiter.resolve(now=time.monotonic() + 30.0)
         assert expired_res.active_source == "DEFAULT"
+
+        # (c) Live create_web_app wires POST /api/dsx/config (persisted in settings.json)
+        #     and active-game-exit listener auto-clears sticky MOD_UDP via YieldPolicy!
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from dualsense_bridge.web.server import create_web_app
+
+        async def _verify_web_and_listener() -> None:
+            app = create_web_app(eng, srv)
+            async with TestClient(TestServer(app)) as client:
+                csrf_r = await client.get("/api/state")
+                token = csrf_r.headers.get("X-CSRF-Token") or (await csrf_r.json())["data"].get(
+                    "csrf_token", ""
+                )
+                hdrs = {"X-CSRF-Token": token} if token else {}
+                r_set = await client.post("/api/dsx/config", json={"ttl_seconds": 0}, headers=hdrs)
+                assert r_set.status == 200
+                body = (await r_set.json())["data"]
+                assert body["ttl_seconds"] == 0.0 and body["sticky_ttl"] is True
+                assert srv.ttl_seconds == 0.0
+                saved_doc = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+                assert saved_doc["dsx_udp"]["ttl_seconds"] == 0.0
+                r_bad = await client.post("/api/dsx/config", json={"ttl_seconds": -5}, headers=hdrs)
+                assert r_bad.status == 400
+                # Trigger sticky MOD_UDP while active game is tracked, then exit game -> auto-clear!
+                fake_game = next(g for g in eng.game_catalog if g.game_id == "rdr2")
+                eng._policy.sync_foreground_game(
+                    "rdr2.exe", fake_game, connection_mode="usb", now=100.0
+                )
+                srv.handle_datagram(pkt, ("127.0.0.1", 55010))
+                assert eng.get_snapshot()["arbitration"]["active_source"] == "MOD_UDP"
+                eng._policy.sync_foreground_game(
+                    "explorer.exe", None, connection_mode="usb", now=120.0
+                )
+                assert eng.get_snapshot()["arbitration"]["active_source"] == "DEFAULT"
+
+        asyncio.run(_verify_web_and_listener())
+
+        # (d) Pro Tab 7 (#tab-dsx) exposes 5s/15s/60s/Sticky TTL selector wired to /api/dsx/config
+        static_dir = pathlib.Path(__file__).resolve().parents[1] / "src/dualsense_bridge/web/static"
+        html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
+        panels_txt = (static_dir / "panels.js").read_text(encoding="utf-8")
+        assert 'id="dsx-ttl-select"' in html_txt
+        for opt in ('value="5"', 'value="15"', 'value="60"', 'value="0"'):
+            assert opt in html_txt
+        assert "/api/dsx/config" in panels_txt and "dsx-ttl-select" in panels_txt
     finally:
         tx.close()
 
@@ -1981,7 +2029,9 @@ def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear() -
 
 
 @pytest.mark.unit
-def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide() -> None:
+def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
+    tmp_path: pathlib.Path,
+) -> None:
     # (a) Modern DualSense bridges & mappers detected as warn in COMPETING_HID_APPS
     modern_bridges = {
         "opends.exe",
@@ -2000,14 +2050,17 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide() 
     assert bridge_item.details is not None
     assert bridge_item.details["warn_apps"] == ["dualpulse.exe", "opends.exe"]
 
-    # (b) RGB utilities detected as non-alarming info advisory
+    # (b) RGB utilities detected as targeted non-alarming info advisory (no kitchen-sink lump)
     rgb_set = getattr(conflicts, "COMPETING_RGB_INFO_EXES", frozenset())
     assert {"signalrgb.exe", "openrgb.exe"}.issubset(rgb_set)
     rgb_item = conflicts.audit_competing_hid_apps(frozenset({"SignalRGB.exe"}))
     assert rgb_item.level == "info"
     assert rgb_item.details is not None and rgb_item.details.get("rgb_apps") == ["signalrgb.exe"]
+    assert rgb_item.recommendation is not None and "SignalRGB" in rgb_item.recommendation
+    assert "PlayStation Accessories" not in rgb_item.recommendation
 
-    # (c) Voicemeeter & SteelSeries Sonar detected passively
+    # (c) Voicemeeter & SteelSeries Sonar detected passively AND emitted by run_conflict_checks()
+    #     even when co-occurring with warn-level HID remappers!
     mixer_set = getattr(conflicts, "VIRTUAL_AUDIO_MIXER_EXES", frozenset())
     assert {
         "voicemeeter.exe",
@@ -2020,9 +2073,15 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide() 
     assert mixer_item.level == "info"
     assert mixer_item.details is not None
     assert mixer_item.details.get("virtual_audio_mixers") == ["voicemeeter8x64.exe"]
-    mixer_audit = conflicts.audit_virtual_audio_mixers(frozenset({"SteelSeriesSonar.exe"}))
-    assert mixer_audit.code == "VIRTUAL_AUDIO_MIXER"
-    assert mixer_audit.level == "info"
+    co_probe = _FullConflictProbe(
+        audio=AudioRoutingSnapshot(probe_available=True),
+        dongle=DongleProbeStatus(connection_kind="none"),
+        exes=frozenset({"DS4Windows.exe", "voicemeeter8x64.exe", "SignalRGB.exe"}),
+    )
+    co_map = {i.code: i for i in conflicts.run_conflict_checks(co_probe)}
+    assert "VIRTUAL_AUDIO_MIXER" in co_map and co_map["VIRTUAL_AUDIO_MIXER"].level == "info"
+    assert "voicemeeter8x64.exe" in co_map["COMPETING_HID_APPS"].summary
+    assert "signalrgb.exe" in co_map["COMPETING_HID_APPS"].summary
 
     # (d) Cold-start USB-after-BT detected in run_conflict_checks (Simple Mode ready=False)
     usb_locked_probe = _FullConflictProbe(
@@ -2036,15 +2095,57 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide() 
     assert usb_bt.level == "warn"
     assert usb_bt.recommendation is not None and "10" in usb_bt.recommendation
 
-    # (e) HidHide waiting hint in doctor/checks.py when hid_count == 0 and HidHide installed
+    # (e) HidHide waiting hint in doctor/checks.py AND run_conflict_checks() when hid_count == 0
     hidhide_probe = _StubSysProbe(hid_devices=[], installed_services={"HidHide"})
     rep_hh = checks.run_diagnostics(hidhide_probe)
     hw_item = next(i for i in rep_hh.items if i.code == "DUALSENSE_HARDWARE")
     assert hw_item.details is not None and hw_item.details.get("hidhide_installed") is True
     assert hw_item.recommendation is not None and "HidHide" in hw_item.recommendation
 
-    # (f) HID_OPEN_BLOCKED emitted as level='warn' when hid_open_blocked=True
-    blocked_items = conflicts.run_conflict_checks(usb_locked_probe, hid_open_blocked=True)
-    blocked_map = {i.code: i for i in blocked_items}
-    assert "HID_OPEN_BLOCKED" in blocked_map
-    assert blocked_map["HID_OPEN_BLOCKED"].level == "warn"
+    # (f) Live transport.open_transport() -> AutoAutomationChains emits HID_OPEN_BLOCKED!
+    import dualsense_bridge.transport as tx_pkg
+    from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
+    from dualsense_bridge.transport.base import DeviceInfo
+
+    class _BlockedHid:
+        def __init__(self, _dev: DeviceInfo) -> None:
+            pass
+
+        def open(self) -> None:
+            raise PermissionError("access denied by exclusive lock")
+
+    fake_dev = DeviceInfo(
+        path=r"\\?\hid#vid_054c&pid_0ce6#mock", vid=0x054C, pid=0x0CE6,
+        product_name="DualSense", connection_mode="usb",
+    )
+    tx_mod: Any = tx_pkg
+    orig_enum, orig_cls = tx_mod.enumerate_dualsense_hid_devices, tx_mod.Win32HidTransport
+    fallback_tx: Any = None
+    try:
+        tx_mod.enumerate_dualsense_hid_devices = lambda: [fake_dev]
+        tx_mod.Win32HidTransport = _BlockedHid
+        fallback_tx = tx_pkg.open_transport(prefer_mock=False)
+        assert getattr(fallback_tx, "_hid_open_blocked", False) is True
+        eng = DualSenseWorkbenchEngine(
+            fallback_tx, explicit_mock=False, profile_dir=tmp_path / "profiles"
+        )
+        chains = AutoAutomationChains(
+            eng, prefs_path=tmp_path / "easy_prefs.json", conflict_probe=usb_locked_probe
+        )
+        res = chains.evaluate_debounced_conflicts(now=50.0, force=True)
+        codes = {it["code"] for it in res["items"]}
+        assert "HID_OPEN_BLOCKED" in codes and "USB_AFTER_BT_AUDIO_LOCKED" in codes
+    finally:
+        tx_mod.enumerate_dualsense_hid_devices = orig_enum
+        tx_mod.Win32HidTransport = orig_cls
+        if fallback_tx is not None:
+            fallback_tx.close()
+
+    # (g) ru_errors.js (10s PS hold RU + EN_EXACT) & easy_ui.js inline banners
+    static_dir = pathlib.Path(__file__).resolve().parents[1] / "src/dualsense_bridge/web/static"
+    ru_txt = (static_dir / "ru_errors.js").read_text(encoding="utf-8")
+    easy_txt = (static_dir / "easy_ui.js").read_text(encoding="utf-8")
+    assert "Удерживайте кнопку PS 10 секунд" in ru_txt
+    assert "Hold the PS button for 10 seconds" in ru_txt
+    assert "easy-waiting-alerts" in easy_txt and "easy-usb-bt-banner" in easy_txt
+    assert "HID_OPEN_BLOCKED" in easy_txt and "HIDHIDE_ACTIVE_HINT" in easy_txt

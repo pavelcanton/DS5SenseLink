@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import sys
@@ -186,6 +187,12 @@ class YieldPolicyController:
         self._yield_active = False
         self._yield_reason = ""
         self._manual_pause = False
+        self._game_change_listeners: list[Callable[[str | None, str | None], Any]] = []
+
+    def add_active_game_listener(self, cb: Callable[[str | None, str | None], Any]) -> None:
+        with self._policy_lock:
+            if cb not in self._game_change_listeners:
+                self._game_change_listeners.append(cb)
 
     @property
     def lock(self) -> threading.RLock:
@@ -389,6 +396,8 @@ class YieldPolicyController:
     ) -> tuple[bool, bool]:
         """Update foreground game state and apply yield/profile changes if needed."""
         clean_now = validate_now(now)
+        transition: tuple[str | None, str | None] | None = None
+        listeners: tuple[Callable[[str | None, str | None], Any], ...] = ()
         with self._policy_lock:
             if not self._auto_profile_enabled:
                 return False, False
@@ -405,14 +414,23 @@ class YieldPolicyController:
             if unchanged:
                 return False, False
             if eff_game != self._active_game:
+                prev_gid = self._active_game.game_id if self._active_game else None
+                next_gid = eff_game.game_id if eff_game else None
+                if prev_gid != next_gid and self._game_change_listeners:
+                    transition, listeners = (prev_gid, next_gid), tuple(self._game_change_listeners)
                 self._arbiter.clear_layer("TELEMETRY")
             self._active_game = eff_game
-            return self.apply_yield_and_game_layer(
+            result = self.apply_yield_and_game_layer(
                 eff_game,
                 connection_mode=connection_mode,
                 now=clean_now,
                 defer_speaker_mute=defer_speaker_mute,
             )
+        if transition is not None:
+            for cb in listeners:
+                with contextlib.suppress(Exception):
+                    cb(transition[0], transition[1])
+        return result
 
     @staticmethod
     def _validate_policy_patch(

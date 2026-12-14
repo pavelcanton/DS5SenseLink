@@ -114,7 +114,7 @@
     USB_AFTER_BT_AUDIO_LOCKED: {
       title: "USB-аудио DualSense заблокировано после Bluetooth",
       summary: "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.",
-      recommendation: "Отключите и заново подключите кабель USB-C или проверьте устройство Wireless Controller в звуке Windows.",
+      recommendation: "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows.",
     },
     DUALSENSE_HAPTICS_ENDPOINT_HEALTH: {
       title: "Канал HD-вибрации DualSense приглушён в Windows",
@@ -123,8 +123,18 @@
     },
     HID_OPEN_BLOCKED: {
       title: "Доступ к DualSense занят другой программой",
-      summary: "Другое приложение (например, DS4Windows, Steam или HidHide) удерживает монопольный доступ к контроллеру.",
-      recommendation: "Закройте сторонние менеджеры геймпада, затем переподключите DualSense.",
+      summary: "Другое приложение (например, DS4Windows, DSX, reWASD, Steam или HidHide) удерживает монопольный доступ к контроллеру.",
+      recommendation: "Закройте сторонние менеджеры геймпада или добавьте DS5SenseLink.exe в белый список HidHide, затем переподключите DualSense.",
+    },
+    HIDHIDE_ACTIVE_HINT: {
+      title: "Установлен драйвер HidHide (скрытие контроллеров)",
+      summary: "DualSense сейчас не обнаружен, но в Windows установлена служба HidHide — она может скрывать контроллер от DS5SenseLink.",
+      recommendation: "Добавьте DS5SenseLink.exe в белый список HidHide или временно отключите скрытие геймпада.",
+    },
+    VIRTUAL_AUDIO_MIXER: {
+      title: "Обнаружен виртуальный аудиомикшер (Voicemeeter / Sonar)",
+      summary: "Активный виртуальный аудиомикшер может сводить 4-канальное USB-аудио DualSense в стерео.",
+      recommendation: "Исключите 4-канальное устройство Wireless Controller (DualSense) из маршрутизации Voicemeeter или SteelSeries Sonar.",
     },
   };
 
@@ -136,6 +146,7 @@
     [/manual install/i, ERROR_CODE_RU.MANUAL_INSTALL_REQUIRED],
     [/program files|protected.*dir|protected.*path|system.*dir|appdata/i, ERROR_CODE_RU.PROTECTED_PROGRAM_FILES],
     [/port\s*3240|rudesktop/i, ERROR_CODE_RU.PORT_FORBIDDEN],
+    [/missing sha-?256|unverified.*github zip/i, "Релиз GitHub не содержит проверочную SHA-256 подпись — автоустановка заблокирована для безопасности."],
     [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH],
     [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.INVALID_ZIP],
     [/not staged|no staged/i, ERROR_CODE_RU.MOD_NOT_STAGED],
@@ -428,6 +439,14 @@
     "Сервер гироскопа CemuHook / DSU UDP (:26760)": "CemuHook / DSU Motion UDP Server (:26760)", "Запустить сервер DSU": "Start DSU Server", "Остановить": "Stop",
     "Остановлен": "Stopped", "Порт UDP": "UDP Port", "Активных клиентов": "Active Clients", "Отправлено пак.": "Packets Sent", "Отброшено (ошибка CRC)": "Dropped (Bad CRC)",
     "Активировать": "Activate", "Клонировать": "Clone", "Активен": "Active", "Встроенный": "Built-in", "Изменён": "Modified", "Свой": "Custom",
+    "Таймаут удержания DSX (TTL)": "DSX Lease Timeout (TTL)",
+    "5 с (по умолчанию)": "5 s (default)", "15 с": "15 s", "60 с": "60 s",
+    "Sticky (до выхода из игры)": "Sticky (until game exit)",
+    "USB-аудио DualSense заблокировано после Bluetooth": "DualSense USB Audio Locked After Bluetooth",
+    "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.": "After switching from Bluetooth to USB-C, the 4-channel DualSense audio endpoint did not appear.",
+    "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows.": "Hold the PS button for 10 seconds until the controller turns off, then reconnect USB-C and verify Wireless Controller in Windows Sound.",
+    "Доступ к DualSense занят другой программой": "DualSense HID Access Blocked by Another App",
+    "Установлен драйвер HidHide (скрытие контроллеров)": "HidHide Driver Installed (Controller Cloaking)",
     "Родной DualSense (USB)": "Native DualSense (USB)", "Прямой HID-мод": "Direct-HID Mod", "Гироскоп DSU": "DSU Motion", "Автопрофиль": "Auto-Profile",
     "Проверен": "Verified", "Сообщество": "Community", "Официальный NexusMods": "Nexus Compliant", "Релиз GitHub ↗": "GitHub Release ↗",
     "Открыть NexusMods ↗": "Open NexusMods ↗", "Запрос статуса (Тип 11)": "Ping Status (Type 11)", "Сброс (Тип 7)": "Reset (Type 7)",

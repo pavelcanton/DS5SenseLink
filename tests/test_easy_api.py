@@ -723,7 +723,11 @@ def test_smart_games_smart_install_health_and_updates_zero_pii(tmp_path: pathlib
     dl_url = "https://github.com/OldKrab/rdr2-dualsense/releases/download/v1.4.0/rdr2_mod.zip"
     rel_json = json.dumps({
         "tag_name": "v1.3.0",
-        "assets": [{"name": "rdr2_mod.zip", "browser_download_url": dl_url}],
+        "assets": [{
+            "name": "rdr2_mod.zip",
+            "browser_download_url": dl_url,
+            "digest": f"sha256:{hashlib.sha256(zip_v1).hexdigest()}",
+        }],
     }).encode("utf-8")
 
     fetcher = _FakeFetcher({
@@ -825,7 +829,11 @@ def test_smart_games_smart_install_health_and_updates_zero_pii(tmp_path: pathlib
                     headers={},
                     body=json.dumps({
                         "tag_name": "v1.4.0",
-                        "assets": [{"name": "rdr2_mod.zip", "browser_download_url": dl_url}],
+                        "assets": [{
+                            "name": "rdr2_mod.zip",
+                            "browser_download_url": dl_url,
+                            "digest": f"sha256:{hashlib.sha256(zip_v2).hexdigest()}",
+                        }],
                     }).encode("utf-8"),
                 )
                 fetcher._responses[dl_url] = HttpResponseData(status=200, headers={}, body=zip_v2)
