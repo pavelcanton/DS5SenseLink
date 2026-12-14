@@ -412,7 +412,7 @@
     }
     const gLbl = arb.active_game || arb.foreground_exe || "Рабочий стол";
     const statusTxt = !showLive ? "Геймпад не подключён · Подключите DualSense — мост подхватит его сам"
-      : snap.manual_pause ? "Пауза моста (Yield) · Курки отпущены вручную"
+      : state.manualPause ? "Пауза моста (Yield) · Курки отпущены вручную"
         : state.demoActive ? "Демо-режим · Двигайте ползунки ниже, чтобы проверить схему курков"
           : arb.yield_active ? `Игра: ${gLbl} · Игра сама управляет DualSense (авто-уступка)` : `Игра: ${gLbl} · Мост активен`;
     window.DSB.setText($("easy-live-status"), statusTxt);
@@ -482,7 +482,8 @@
     dExit.addEventListener("click", safeBtn(dExit, async () => {
       if (state.demoPostTimer !== null) { clearTimeout(state.demoPostTimer); state.demoPostTimer = null; }
       state.demoPostPending = false; state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0";
-      await setMockModeUnified(false, "simple"); renderHeroFromSnapshot(snapOrEmpty());
+      if (!(await setMockModeUnified(false, "simple"))) return false;
+      renderHeroFromSnapshot(snapOrEmpty());
     }));
     const probeBtn = el("button", { id: "easy-btn-probe-dongle", type: "button", className: "btn btn-secondary btn-xs", textContent: "🔄 Проверить адаптер" });
     probeBtn.addEventListener("click", safeBtn(probeBtn, async (ev) => {
@@ -499,9 +500,14 @@
     const pauseBtn = el("button", { id: "easy-btn-pause", type: "button", className: "btn btn-secondary btn-xs", "aria-pressed": "false", title: "Поставить мост на паузу или возобновить", textContent: "⏸ Пауза моста" });
     pauseBtn.addEventListener("click", safeBtn(pauseBtn, async () => {
       const next = !state.manualPause, res = await api().apiJson("/api/easy/pause", "POST", { paused: next });
-      state.manualPause = Boolean(res && typeof res.manual_pause === "boolean" ? res.manual_pause : (res && typeof res.paused === "boolean" ? res.paused : next));
-      renderHeroFromSnapshot(res && res.state ? res.state : { ...snapOrEmpty(), manual_pause: state.manualPause });
-      notify(state.manualPause ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
+      const paused = Boolean(res && typeof res.manual_pause === "boolean" ? res.manual_pause : (res && typeof res.paused === "boolean" ? res.paused : next));
+      state.manualPause = paused;
+      const base = snapOrEmpty(), arb = (base.arbitration && typeof base.arbitration === "object") ? base.arbitration : {}, ez = (base.easy && typeof base.easy === "object") ? base.easy : {};
+      const ya = res && typeof res.yield_active === "boolean" ? res.yield_active : paused;
+      const yr = res && typeof res.yield_reason === "string" ? res.yield_reason : (paused ? "manual_pause" : "");
+      const merged = (res && res.state) || { ...base, manual_pause: paused, arbitration: { ...arb, manual_pause: paused, yield_active: ya, yield_reason: yr }, easy: { ...ez, manual_pause: paused } };
+      if (window.DSB && typeof window.DSB.renderSnapshot === "function") window.DSB.renderSnapshot(merged); else renderHeroFromSnapshot(merged);
+      notify(paused ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
     }));
     return el("article", { id: "easy-hero-card", className: "easy-card" }, [
       el("div", { className: "easy-card-head" }, [el("h2", { textContent: "Ваш DualSense" }), el("div", { className: "header-actions" }, [pauseBtn, el("span", { id: "easy-live-conn-badge", className: "badge badge-warn", textContent: "Ожидание геймпада" }), el("span", { id: "easy-live-battery-badge", className: "badge badge-info", textContent: "🔋 —" })])]),
@@ -684,7 +690,7 @@
     const main = $("main-content") || document.querySelector("main") || document.body; if (!main || $("easy-root")) return;
     const gamesHost = el("div", { id: "easy-games-root" });
     const hashApplyBtn = el("button", { id: "easy-btn-apply-hash-recipe", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить настройки" });
-    hashApplyBtn.addEventListener("click", safeBtn(hashApplyBtn, async () => { if (state.pendingHashRecipe) await applyRecipeCode(state.pendingHashRecipe, hashApplyBtn); }));
+    hashApplyBtn.addEventListener("click", safeBtn(hashApplyBtn, async () => { if (!state.pendingHashRecipe) return false; return applyRecipeCode(state.pendingHashRecipe, hashApplyBtn); }));
     const hashDismissBtn = el("button", { id: "easy-btn-dismiss-hash-recipe", type: "button", className: "btn btn-ghost btn-xs", textContent: "Скрыть" });
     hashDismissBtn.addEventListener("click", () => { const b = $("easy-hash-recipe-banner"); if (b) b.classList.add("hidden"); });
     const hashBanner = el("div", { id: "easy-hash-recipe-banner", className: "easy-banner hidden", role: "region", "aria-label": "Код настроек из ссылки" }, [

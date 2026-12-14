@@ -75,7 +75,8 @@ function renderToastStack() {
 function dismissAlert() {
   clearAlertTimer();
   alertCurrentText = ""; alertCurrentUndo = null; alertCurrentUndoLabel = "";
-  if (toastItems.length) { toastItems.length = 0; renderToastStack(); }
+  const kept = toastItems.filter((it) => it.kind === "error" || it.kind === "warn");
+  if (kept.length !== toastItems.length) { toastItems.length = 0; toastItems.push(...kept); renderToastStack(); }
   const el = $("banner-alert");
   if (!el) return;
   const hadFocus = typeof el.contains === "function" && el.contains(document.activeElement);
@@ -651,13 +652,19 @@ function wireConnectionAndOutputControls() {
   on("pill-yield", "click", safeButtonAction("pill-yield", async () => {
     const nextPaused = !lastManualPause;
     const res = await apiJson("/api/bridge/pause", "POST", { paused: nextPaused });
-    lastManualPause = Boolean(res && typeof res.manual_pause === "boolean" ? res.manual_pause : (res && typeof res.paused === "boolean" ? res.paused : nextPaused));
+    const paused = Boolean(res && typeof res.manual_pause === "boolean" ? res.manual_pause : (res && typeof res.paused === "boolean" ? res.paused : nextPaused));
+    lastManualPause = paused;
     if (res && res.state) renderSnapshot(res.state);
-    else if (window.DSB.lastSnapshot) renderSnapshot({ ...window.DSB.lastSnapshot, manual_pause: lastManualPause });
-    showAlert(lastManualPause ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
+    else if (window.DSB.lastSnapshot) {
+      const s = window.DSB.lastSnapshot, arb = (s.arbitration && typeof s.arbitration === "object") ? s.arbitration : {}, ez = (s.easy && typeof s.easy === "object") ? s.easy : {};
+      const ya = res && typeof res.yield_active === "boolean" ? res.yield_active : paused;
+      const yr = res && typeof res.yield_reason === "string" ? res.yield_reason : (paused ? "manual_pause" : "");
+      renderSnapshot({ ...s, manual_pause: paused, arbitration: { ...arb, manual_pause: paused, yield_active: ya, yield_reason: yr }, easy: { ...ez, manual_pause: paused } });
+    }
+    showAlert(paused ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
   }));
   on("btn-panic-stop", "click", safeButtonAction("btn-panic-stop", async () => {
-    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.runPanicReset === "function") await window.DSB_WIDGETS.runPanicReset();
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.runPanicReset === "function") return window.DSB_WIDGETS.runPanicReset();
   }));
   on("btn-overview-live-haptics", "click", safeButtonAction("btn-overview-live-haptics", async () => {
     if (lastLiveHapRunning) {

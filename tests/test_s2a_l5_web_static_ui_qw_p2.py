@@ -843,15 +843,19 @@ def test_s2a_qwui05_safe_btn_done_flash_preview_warn_sticky_alerts_guards(
         assert page.locator("#dsb-toast-stack .dsb-toast-item").count() == 0
         page.click("#tab-btn-doctor")
         assert "hidden" not in (page.get_attribute("#banner-alert", "class") or "")
-        page.evaluate("() => window.DSB.showAlert('Предупреждение 2', 'warn')")
-        assert page.locator("#dsb-toast-stack .dsb-toast-item.alert").count() == 1
-        assert page.locator("#dsb-toast-stack .dsb-toast-close").count() == 1
-        page.click("#btn-dismiss-alert")
-        assert "hidden" in (page.get_attribute("#banner-alert", "class") or "")
-        assert page.locator("#dsb-toast-stack .dsb-toast-item").count() == 0
         page.evaluate("() => window.DSB.showAlert('Обычная подсказка', 'info')")
+        assert page.locator("#dsb-toast-stack .dsb-toast-item.alert-error").count() == 1
+        err_border = page.evaluate(
+            "() => getComputedStyle("
+            "document.querySelector('#dsb-toast-stack .dsb-toast-item.alert-error')"
+            ").borderLeftColor"
+        )
+        assert err_border != "rgb(0, 96, 214)", err_border
         page.click("#tab-btn-overview")
         assert "hidden" in (page.get_attribute("#banner-alert", "class") or "")
+        assert page.locator("#dsb-toast-stack .dsb-toast-item.alert-error").count() == 1
+        page.locator("#dsb-toast-stack .dsb-toast-close").first.click()
+        assert page.locator("#dsb-toast-stack .dsb-toast-item").count() == 0
 
         page.click("#tab-btn-dsx")
         page.click("#fw3-wt-enabled")
@@ -889,6 +893,12 @@ def test_s2a_qwui06_daily_controls_pause_panic_live_haptics_and_help(
             ".getAttribute('aria-pressed') === 'true'"
         )
         assert find_requests(live_server, "POST", "/api/easy/pause")
+        page.click("#easy-btn-pause")
+        page.wait_for_function(
+            "() => document.getElementById('easy-btn-pause')"
+            ".getAttribute('aria-pressed') === 'false'"
+        )
+        assert "возобновлена" in (page.text_content("#banner-alert-text") or "").lower()
 
         live_server.clear_requests()
         page.click("#easy-btn-live-haptics")
@@ -913,12 +923,17 @@ def test_s2a_qwui06_daily_controls_pause_panic_live_haptics_and_help(
         assert page.is_visible("#btn-overview-live-haptics")
 
         live_server.clear_requests()
-        assert page.get_attribute("#pill-yield", "aria-pressed") is not None
+        assert page.get_attribute("#pill-yield", "aria-pressed") == "false"
         page.click("#pill-yield")
-        page.evaluate(
-            "() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        page.wait_for_function(
+            "() => document.getElementById('pill-yield').getAttribute('aria-pressed') === 'true'"
         )
-        assert find_requests(live_server, "POST", "/api/bridge/pause")
+        page.click("#pill-yield")
+        page.wait_for_function(
+            "() => document.getElementById('pill-yield').getAttribute('aria-pressed') === 'false'"
+        )
+        assert "возобновлена" in (page.text_content("#banner-alert-text") or "").lower()
+        assert len(find_requests(live_server, "POST", "/api/bridge/pause")) >= 2
 
         live_server.clear_requests()
         page.click("#btn-overview-live-haptics")

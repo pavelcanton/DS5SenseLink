@@ -506,7 +506,8 @@
       const del = makeBtn("Удалить", "btn-danger btn-xs");
       del.setAttribute("aria-label", `Удалить — ${m.name}`);
       del.addEventListener("click", safeAction(del, async () => {
-        await window.DSB.deleteUserMod(m.id);
+        const ok = await window.DSB.deleteUserMod(m.id);
+        if (ok === false) return false;
         const fb = $("mods-search") || $("btn-mods-refresh"); if (fb && typeof fb.focus === "function") fb.focus();
       }));
       badges.append(del);
@@ -771,6 +772,7 @@
   window.addEventListener("dsb:snapshot", (evt) => { if (evt && evt.detail) syncActiveProfileHighlight(resolveActiveProfileId(evt.detail)); });
   window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "profiles") syncActiveProfileHighlight(activeProfileId, true); });
   window.addEventListener("dsb:mods-updated", (evt) => { if (!evt || !evt.detail || evt.detail.source !== "pro") loadModHub(true).catch(() => {}); });
+  window.addEventListener("dsb:lang-change", () => { const pList = $("profiles-list"); if (pList && Array.isArray(window.DSB.profiles) && window.DSB.profiles.length && window.DSB_WIDGETS && typeof window.DSB_WIDGETS.renderProfileList === "function") window.DSB_WIDGETS.renderProfileList(pList, window.DSB.profiles, activeProfileId, (pid) => syncActiveProfileHighlight(pid, true), loadProfilesAndGames); });
   window.addEventListener("DOMContentLoaded", async () => {
     const prevKeepDisabled = window.DSB.shouldKeepDisabled;
     Object.assign(window.DSB, {

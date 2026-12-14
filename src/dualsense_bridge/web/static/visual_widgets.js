@@ -705,7 +705,7 @@
   // --- 9. IN-UI KEYBOARD SHORTCUTS (Shift+Esc Panic Reset & Alt+1..9 Pro Tabs) ---
   let uiHotkeysWired = false, panicInFlight = false;
   async function runPanicReset() {
-    if (panicInFlight || !window.DSB || typeof window.DSB.apiJson !== "function") return;
+    if (panicInFlight || !window.DSB || typeof window.DSB.apiJson !== "function") return false;
     panicInFlight = true;
     try {
       await Promise.all([
@@ -714,8 +714,10 @@
         window.DSB.apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 }),
       ]);
       if (typeof window.DSB.showAlert === "function") window.DSB.showAlert("Экстренный сброс: курки (0x05) и вибрация отключены.");
+      return true;
     } catch (err) {
       if (typeof window.DSB.showAlert === "function") window.DSB.showAlert((err && err.message) || String(err), "error");
+      return false;
     } finally { panicInFlight = false; }
   }
   const seenKeyEvents = new WeakSet();

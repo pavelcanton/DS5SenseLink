@@ -279,8 +279,9 @@
       const lEl = $("ds-trig-sum-l2");
       const rEl = $("ds-trig-sum-r2");
       const tf = opts.triggerFeedback || {};
-      if (lEl) lEl.textContent = connected ? fmtSide("L2", out.left_trigger, tf.left) : "L2: Ожидание · S0";
-      if (rEl) rEl.textContent = connected ? fmtSide("R2", out.right_trigger, tf.right) : "R2: Ожидание · S0";
+      const setTxt = (el, v) => { if (!el) return; if (window.DSB && typeof window.DSB.setText === "function") window.DSB.setText(el, v); else if (el.textContent !== v) el.textContent = v; };
+      setTxt(lEl, connected ? fmtSide("L2", out.left_trigger, tf.left) : "L2: Ожидание · S0");
+      setTxt(rEl, connected ? fmtSide("R2", out.right_trigger, tf.right) : "R2: Ожидание · S0");
     }
   }
 

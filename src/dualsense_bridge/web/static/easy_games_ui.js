@@ -229,14 +229,16 @@
       if (!chosenId) { statusEl.textContent = `Не удалось определить мод из «${file.name}» — выберите его в списке выше.`; return; }
       st.uploadInFlight = true; zone.setAttribute("aria-busy", "true"); fileInp.disabled = true; modSel.disabled = true;
       statusEl.textContent = `Проверка SHA-256 и загрузка ${chosenId}…`;
+      let uploaded = false;
       try {
         const fd = new FormData(); fd.append("mod_id", chosenId); fd.append("file", file, file.name);
         const res = await api().fetchWithCsrf("/api/mods/upload-zip", (tk) => ({ method: "POST", headers: tk ? { "X-CSRF-Token": tk } : {}, body: fd }));
         const sha = res && res.data && res.data.sha256 ? String(res.data.sha256).slice(0, 12) : "OK";
         statusEl.textContent = `✓ Архив принят (${chosenId}, SHA-256: ${sha}…). Нажмите «Установить (SHA-256)» в карточке игры.`;
-        notify(`NexusMods ZIP проверен и принят (${chosenId}).`); emitModsUpdated(); await refresh();
+        notify(`NexusMods ZIP проверен и принят (${chosenId}).`); emitModsUpdated(); uploaded = true;
       } catch (err) { statusEl.textContent = `Ошибка загрузки ZIP: ${errMsg(err)}`; notify(errMsg(err), "error"); }
       finally { st.uploadInFlight = false; zone.removeAttribute("aria-busy"); fileInp.disabled = false; modSel.disabled = false; }
+      if (uploaded) refresh().catch(() => {});
     };
     fileInp.addEventListener("change", () => { const f = fileInp.files && fileInp.files[0]; fileInp.value = ""; if (f) handleFile(f); });
     let dragDepth = 0;
@@ -331,14 +333,16 @@
     await refresh();
   }
   async function runSmartInstall(gameId, modId, isUpdate, _btn, includeDeps = false, modMeta = null, gameMeta = null) {
-    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmModInstallWithPreview === "function") {
-      const ok = await window.DSB_WIDGETS.confirmModInstallWithPreview({
-        modId, modName: (modMeta && (modMeta.name || modMeta.mod_name)) || modId,
-        gameId, gameName: (gameMeta && gameMeta.name) || (modMeta && modMeta.game_title) || "",
-        storyOnly: isStoryMod(modMeta), okLabel: isUpdate ? "Обновить" : "Установить",
-      });
-      if (!ok) return false;
+    if (!window.DSB_WIDGETS || typeof window.DSB_WIDGETS.confirmModInstallWithPreview !== "function") {
+      notify("Окно предпросмотра установки недоступно — установка отменена для безопасности.", "error");
+      return false;
     }
+    const ok = await window.DSB_WIDGETS.confirmModInstallWithPreview({
+      modId, modName: (modMeta && (modMeta.name || modMeta.mod_name)) || modId,
+      gameId, gameName: (gameMeta && gameMeta.name) || (modMeta && modMeta.game_title) || "",
+      storyOnly: isStoryMod(modMeta), okLabel: isUpdate ? "Обновить" : "Установить",
+    });
+    if (!ok) return false;
     const useBundle = Boolean(includeDeps && !isUpdate);
     const url = useBundle ? "/api/mods/install" : "/api/mods/smart-install";
     const body = { game_id: String(gameId), mod_id: String(modId) };
@@ -736,7 +740,7 @@
     const addBtn = el("button", { id: "easy-btn-add-game", type: "button", className: "btn btn-secondary btn-xs", "aria-expanded": "false", "aria-controls": "easy-add-game-drawer", textContent: "+ Своя игра" });
     const dirsBtn = el("button", { id: "easy-btn-scan-dirs", type: "button", className: "btn btn-secondary btn-xs", "aria-expanded": "false", "aria-controls": "easy-scan-dirs-drawer", textContent: "📁 Папки игр" });
     const searchInp = el("input", { id: "easy-games-search", type: "text", placeholder: "Поиск по играм и лаунчерам…", "aria-label": "Поиск по установленным играм" });
-    scanBtn.addEventListener("click", safeBtn(scanBtn, async () => { const ok = await refresh(); if (ok) notify("Библиотека игр и состояние модов обновлены."); }));
+    scanBtn.addEventListener("click", safeBtn(scanBtn, async () => { const ok = await refresh(); if (!ok) return false; notify("Библиотека игр и состояние модов обновлены."); }));
     addBtn.addEventListener("click", () => { const d = $("easy-add-game-drawer"); if (d) addBtn.setAttribute("aria-expanded", String(!d.classList.toggle("hidden"))); });
     dirsBtn.addEventListener("click", () => { const d = $("easy-scan-dirs-drawer"); if (d) dirsBtn.setAttribute("aria-expanded", String(!d.classList.toggle("hidden"))); });
     const announceFiltered = () => {

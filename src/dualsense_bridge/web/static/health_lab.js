@@ -189,10 +189,14 @@
     });
     const adviceItems = Array.isArray(hl.advice)
       ? hl.advice.filter((a) => typeof a === "string" && a.trim()).map(localizeHealthAdvice) : [];
+    const adviceKey = adviceItems.join("\n");
     ["health-advice-list", "hl-advice-list"].forEach((aid) => {
       const box = $(aid);
       if (!box) return;
-      box.replaceChildren(...adviceItems.map((msg) => el("li", { textContent: msg })));
+      if (box._dsbAdviceKey !== adviceKey) {
+        box._dsbAdviceKey = adviceKey;
+        box.replaceChildren(...adviceItems.map((msg) => el("li", { textContent: msg })));
+      }
       box.classList.toggle("hidden", adviceItems.length === 0);
     });
     window.DSB.setText($("health-m-ls"), `Дрейф ${finiteNum(ls.drift_pct).toFixed(1)}% · Ош. ${finiteNum(ls.circularity_error_pct).toFixed(1)}% · Отскок ${finiteNum(ls.snapback_count)}`);
