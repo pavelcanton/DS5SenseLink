@@ -679,31 +679,26 @@ def evaluate_physical_wake_recovery(
 
 def maybe_run_bt_wake_followup(host: Any, now: float | None) -> bool:
     """Fire the single bounded ~4s post-wake Bluetooth LIGHT_OUT + profile resync once."""
-    fu_at = getattr(host, "_bt_wake_followup_at", None)
-    if fu_at is None:
-        return False
-    if host._policy.yield_active or getattr(host, "_suspended", False):
-        host._bt_wake_followup_at = None
-        return False
-    if (time.monotonic() if now is None else now) < fu_at:
-        return False
-    host._bt_wake_followup_at = None
-    tx = host._transport
-    if (
-        isinstance(tx, _MockTx) or not tx.is_connected
-        or host._policy.effective_connection_mode(tx) != "bluetooth"
-    ):
-        return False
     with host._flush_lock:
+        fu_at = getattr(host, "_bt_wake_followup_at", None)
+        if fu_at is None:
+            return False
+        if host._policy.yield_active or getattr(host, "_suspended", False):
+            host._bt_wake_followup_at = None
+            return False
+        if (time.monotonic() if now is None else now) < fu_at:
+            return False
+        host._bt_wake_followup_at = None
+        tx = host._transport
         if (
-            host._transport is tx and tx.is_connected
-            and not host._policy.yield_active and not getattr(host, "_suspended", False)
+            isinstance(tx, _MockTx) or not tx.is_connected
+            or host._policy.effective_connection_mode(tx) != "bluetooth"
         ):
-            with contextlib.suppress(OSError, RuntimeError):
-                tx.send_output(OutputCommand(lightbar_fade_out=True))
-            host._last_sent_command = None
-            return True
-    return False
+            return False
+        with contextlib.suppress(OSError, RuntimeError):
+            tx.send_output(OutputCommand(lightbar_fade_out=True))
+        host._last_sent_command = None
+        return True
 
 
 def update_led_effects_preserving_baseline(host: Any, patch: Mapping[str, Any]) -> dict[str, Any]:

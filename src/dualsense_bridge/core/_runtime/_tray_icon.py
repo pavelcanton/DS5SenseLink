@@ -807,18 +807,21 @@ def _resolve_tray_desktop_prefs(
     hk_enabled = False
     bindings: dict[str, str] = dict(_eprefs.DEFAULT_GLOBAL_HOTKEYS)
     get_store = getattr(engine, "get_easy_prefs_store", None)
+    raw: object = None
     if callable(get_store):
         with contextlib.suppress(Exception):
             raw = get_store().get_desktop_prefs()
-            if isinstance(raw, dict):
-                if raw.get("ui_open_mode") in ("app_window", "browser"):
-                    open_mode = str(raw["ui_open_mode"])
-                hk_enabled = raw.get("global_hotkeys_enabled") is True
-                raw_b = raw.get("global_hotkey_bindings")
-                if isinstance(raw_b, dict):
-                    for act in _eprefs.HOTKEY_ACTIONS:
-                        if isinstance(raw_b.get(act), str) and raw_b[act]:
-                            bindings[act] = str(raw_b[act])
+    if not isinstance(raw, dict):
+        return open_mode, hk_enabled, tuple((act, bindings[act]) for act in _eprefs.HOTKEY_ACTIONS)
+    if raw.get("ui_open_mode") in ("app_window", "browser"):
+        open_mode = str(raw["ui_open_mode"])
+    hk_enabled = raw.get("global_hotkeys_enabled") is True
+    raw_b = raw.get("global_hotkey_bindings")
+    if isinstance(raw_b, dict):
+        for act in _eprefs.HOTKEY_ACTIONS:
+            val = raw_b.get(act)
+            if isinstance(val, str) and val:
+                bindings[act] = val
     return open_mode, hk_enabled, tuple((act, bindings[act]) for act in _eprefs.HOTKEY_ACTIONS)
 
 

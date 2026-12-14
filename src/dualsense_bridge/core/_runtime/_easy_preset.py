@@ -165,9 +165,9 @@ class EasyPresetController:
         """Reset Simple-mode controller state to defaults without altering Pro haptics/deck."""
         with self._lock:
             self._state = EasyModeState()
-            self._prev_eco_throttle = None
-            self._prev_pg_enabled = None
-            self._restored_preset = None
+            self._prev_eco_throttle = self._prev_pg_enabled = self._restored_preset = None
+            self._pending_l2 = self._pending_r2 = self._pending_auto_adapt = None
+            self._playground_active = self._playground_expires_at = self._rumble_expires_at = None
     def restore_local_state(self, state: EasyModeState) -> None:
         """Restore exact prior Simple-mode controller state during backup rollback."""
         with self._lock:

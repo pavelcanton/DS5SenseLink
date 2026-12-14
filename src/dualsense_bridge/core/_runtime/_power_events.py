@@ -440,29 +440,37 @@ def disarm_engine_for_suspend(engine: Any) -> bool:
     return False
 
 
+_SYSTEM_PAUSE_REASONS: frozenset[str] = frozenset(
+    {"device_reconnecting", "system_suspend", "dock_sleep"}
+)
+_YIELD_PAUSE_REASONS: frozenset[str] = frozenset(
+    {"manual_pause", "native_usb_yield", "native_bt_yield", "direct_hid_mod_yield"}
+)
+
+
 def apply_engine_suspend(engine: Any) -> None:
     """Disarm DualSense triggers (0x05), latch suspend, and pause Live Haptics on PC Sleep."""
     lh = getattr(engine, "_live_haptics", None)
     pol = getattr(engine, "_policy", None)
     fw2 = getattr(engine, "_fw2", None)
-    if lh is not None:
-        with contextlib.suppress(Exception):
-            st = lh.get_status()
-            if st.running and not st.paused:
-                lh.set_paused(True, reason=_resolve_suspend_pause_reason(pol, fw2))
     flush_lock = getattr(engine, "_flush_lock", None)
     lock_ctx = flush_lock if flush_lock is not None else contextlib.nullcontext()
-    disarm_fn = getattr(engine, "disarm_for_suspend", None)
-    if callable(disarm_fn):
+    pol_lock = getattr(pol, "lock", None)
+    with (pol_lock if pol_lock is not None else contextlib.nullcontext()):
         if hasattr(engine, "_suspended"):
             with lock_ctx:
                 engine._suspended = True
+        if lh is not None:
+            with contextlib.suppress(Exception):
+                st = lh.get_status()
+                if st.running and not st.paused:
+                    lh.set_paused(True, reason=_resolve_suspend_pause_reason(pol, fw2))
+    disarm_fn = getattr(engine, "disarm_for_suspend", None)
+    if callable(disarm_fn):
         with contextlib.suppress(OSError, RuntimeError):
             disarm_fn()
         return
     with lock_ctx:
-        if hasattr(engine, "_suspended"):
-            engine._suspended = True
         tx = getattr(engine, "_transport", None)
         if tx is None or not getattr(tx, "is_connected", False):
             return
@@ -484,23 +492,16 @@ def apply_engine_resume(engine: Any) -> None:
     """Clear suspend latch & trigger debounced PnP hotplug & WASAPI resync after PC resume."""
     flush_lock = getattr(engine, "_flush_lock", None)
     lock_ctx = flush_lock if flush_lock is not None else contextlib.nullcontext()
-    if hasattr(engine, "_suspended"):
-        with lock_ctx:
-            engine._suspended = False
-    with contextlib.suppress(Exception):
-        engine._last_discovery_monotonic = 0.0
-    chains = getattr(engine, "_auto_chains", None)
-    if chains is not None:
-        with contextlib.suppress(Exception):
-            chains._hotplug_wakeup.set()
-            chains._hijack_wakeup.set()
+    pol = getattr(engine, "_policy", None)
+    fw2 = getattr(engine, "_fw2", None)
+    pol_lock = getattr(pol, "lock", None)
     lh = getattr(engine, "_live_haptics", None)
-    if lh is not None:
-        with contextlib.suppress(Exception):
-            pol = getattr(engine, "_policy", None)
-            fw2 = getattr(engine, "_fw2", None)
-            pol_lock = getattr(pol, "lock", None)
-            with (pol_lock if pol_lock is not None else contextlib.nullcontext()):
+    with (pol_lock if pol_lock is not None else contextlib.nullcontext()):
+        if hasattr(engine, "_suspended"):
+            with lock_ctx:
+                engine._suspended = False
+        if lh is not None:
+            with contextlib.suppress(Exception):
                 is_yield = bool(pol is not None and getattr(pol, "yield_active", False))
                 is_manual = bool(pol is not None and getattr(pol, "manual_pause", False))
                 is_dock = bool(fw2 is not None and getattr(fw2, "dock_sleep_active", False))
@@ -514,6 +515,13 @@ def apply_engine_resume(engine: Any) -> None:
                     and not is_dock
                 ):
                     lh.set_paused(False)
+    with contextlib.suppress(Exception):
+        engine._last_discovery_monotonic = 0.0
+    chains = getattr(engine, "_auto_chains", None)
+    if chains is not None:
+        with contextlib.suppress(Exception):
+            chains._hotplug_wakeup.set()
+            chains._hijack_wakeup.set()
     notify_fn = getattr(engine, "_notify_live_haptics_transport", None)
     if callable(notify_fn):
         with contextlib.suppress(Exception):
@@ -826,16 +834,44 @@ def _finalize_live_haptics_pause(
 ) -> Any:
     cur = live_haptics.get_status() if hasattr(live_haptics, "get_status") else st
     eff_st = cur if getattr(cur, "running", False) or not getattr(st, "running", False) else st
-    is_reconn = str(getattr(eff_st, "pause_reason", "")) == "device_reconnecting"
+    cur_reason = str(getattr(eff_st, "pause_reason", ""))
     if now_yield:
-        return (
-            live_haptics.set_paused(True, reason=yield_reason or "native_usb_yield")
-            if (not eff_st.paused or is_reconn) else eff_st
-        )
-    return (
-        live_haptics.set_paused(False, reason="")
-        if (eff_st.paused and not is_reconn) else eff_st
+        want = yield_reason or "native_usb_yield"
+        if not eff_st.paused or cur_reason in _SYSTEM_PAUSE_REASONS:
+            return live_haptics.set_paused(True, reason=want)
+        return eff_st
+    if eff_st.paused and cur_reason not in _SYSTEM_PAUSE_REASONS:
+        return live_haptics.set_paused(False, reason="")
+    return eff_st
+
+
+def _reconcile_live_haptics_pause_locked(engine: Any, st: Any) -> Any:
+    lh = engine._live_haptics
+    cur = lh.get_status() if hasattr(lh, "get_status") else st
+    eff = cur if getattr(cur, "running", False) or not getattr(st, "running", False) else st
+    if not getattr(eff, "running", False):
+        return eff
+    pol, fw2 = engine._policy, getattr(engine, "_fw2", None)
+    cur_reason = str(getattr(eff, "pause_reason", ""))
+    if pol.yield_active or getattr(pol, "manual_pause", False):
+        default_r = "manual_pause" if getattr(pol, "manual_pause", False) else "native_usb_yield"
+        want = str(pol.yield_reason or default_r)
+        return lh.set_paused(True, reason=want) if (not eff.paused or cur_reason != want) else eff
+    if getattr(engine, "_suspended", False):
+        if not eff.paused or cur_reason != "system_suspend":
+            return lh.set_paused(True, reason="system_suspend")
+        return eff
+    if fw2 is not None and getattr(fw2, "dock_sleep_active", False):
+        if not eff.paused or cur_reason != "dock_sleep":
+            return lh.set_paused(True, reason="dock_sleep")
+        return eff
+    stale_sys = (
+        (cur_reason == "system_suspend" and hasattr(engine, "_suspended"))
+        or (cur_reason == "dock_sleep" and fw2 is not None and hasattr(fw2, "dock_sleep_active"))
     )
+    if eff.paused and (cur_reason in _YIELD_PAUSE_REASONS or cur_reason == "" or stale_sys):
+        return lh.set_paused(False, reason="")
+    return eff
 
 
 def start_live_haptics_flow(
@@ -899,11 +935,7 @@ def start_engine_live_haptics_unlocked(engine: Any, sink_mode: Any, *, _auto: bo
         headphones_connected=hp,
     )
     with engine._policy.lock:
-        want_reason = str(engine._policy.yield_reason or "")
-        if engine._policy.yield_active and st.running and (
-            not st.paused or str(getattr(st, "pause_reason", "")) != want_reason
-        ):
-            st = engine._live_haptics.set_paused(True, reason=want_reason)
+        st = _reconcile_live_haptics_pause_locked(engine, st)
     if not _auto and (chains := getattr(engine, "_auto_chains", None)) is not None:
         chains.notify_manual_haptics(running=bool(st.running))
     return st

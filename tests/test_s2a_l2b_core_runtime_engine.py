@@ -557,6 +557,114 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
         _fg.atomic_write_text = orig_write
     assert easy_writes <= 1
 
+    # (6) Case-folding contract: replace 'CustomMixed' -> 'custommixed' succeeds;
+    #     merge case-collision & exact-case dangling default_profile_id fail in dry_run & apply
+    eng_cf, _ = _make_engine(tmp_path / "b6_cf")
+    svc_cf = _cb.ConfigBackupService(eng_cf)
+    eng_cf.save_custom_profile(ProfileConfigModel(id="CustomMixed", name="Mixed Case"))
+    low_prof = ProfileConfigModel(id="custommixed", name="Lower Case").model_dump(mode="json")
+    merge_coll = {"schema_version": 1, "kind": _cb.BACKUP_KIND, "profiles": [low_prof]}
+    with pytest.raises(ValueError, match="Case-colliding"):
+        svc_cf.import_bundle(merge_coll, mode="merge", dry_run=True)
+    with pytest.raises(ValueError, match="Case-colliding"):
+        svc_cf.import_bundle(merge_coll, mode="merge", dry_run=False)
+    rep_cf = svc_cf.import_bundle(merge_coll, mode="replace", dry_run=True)
+    assert rep_cf["diff"]["profiles"]["added"] == ["custommixed"]
+    assert rep_cf["diff"]["profiles"]["removed"] == ["CustomMixed"]
+    assert svc_cf.import_bundle(merge_coll, mode="replace", dry_run=False)["applied"] is True
+    assert eng_cf.get_profile("custommixed").name == "Lower Case"
+    with pytest.raises(ValueError, match="does not exist"):
+        svc_cf.import_bundle(
+            {
+                "schema_version": 1,
+                "kind": _cb.BACKUP_KIND,
+                "pro_settings": {"default_profile_id": "FPS_SHOOTER"},
+            },
+            mode="merge",
+            dry_run=True,
+        )
+
+    # (7) export_bundle -> import_bundle (replace & merge) with persisted easy_mode preset='auto'
+    #     preserves Pro settings and active GAME_PROFILE DSP + _haptics_baseline
+    eng_rt, _ = _make_engine(tmp_path / "b7_rt")
+    svc_rt = _cb.ConfigBackupService(eng_rt)
+    eng_rt.get_easy_prefs_store().save_easy_mode(
+        preset="auto", trigger_strength_pct=80, haptics_strength_pct=80, auto_adapt=True
+    )
+    eng_rt.configure_haptics(haptics_gain=2.5)
+    eng_rt.set_auto_profile_enabled(False)
+    rt_bundle = svc_rt.export_bundle()
+    assert rt_bundle["easy_prefs"]["easy_mode"]["preset"] == "auto"
+    assert rt_bundle["pro_settings"]["haptics"]["haptics_gain"] == pytest.approx(2.5)
+    assert rt_bundle["pro_settings"]["connection_policy"]["auto_profile_enabled"] is False
+    svc_rt.import_bundle(rt_bundle, mode="replace", dry_run=False)
+    assert eng_rt.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(2.5)
+    assert eng_rt._policy.auto_profile_enabled is False
+
+    # Same round-trip with active GAME_PROFILE must keep GAME_PROFILE DSP & baseline intact
+    eng_rt.set_auto_profile_enabled(True)
+    eng_rt.save_custom_profile(
+        ProfileConfigModel(
+            id="fps_shooter",
+            name="RT FPS",
+            haptics_dsp={"haptics_gain": 2.15},
+            led_mode="battery",
+            trigger_detents={"enabled": True},
+        )
+    )
+    gm_rt = GameMetadata(
+        game_id="rt_fps", title="RT FPS", exe_names=("rt_fps.exe",),
+        profile_id="fps_shooter", native_dualsense_usb=False, native_dualsense_bt=False,
+        notes="", steam_app_id=None,
+    )
+    eng_rt._policy.sync_foreground_game("rt_fps.exe", gm_rt, connection_mode="usb", now=1.0)
+    _po.sync_effective_profile_overrides(eng_rt)
+    rt_gp_bundle = svc_rt.export_bundle()
+    for imp_mode in ("replace", "merge"):
+        svc_rt.import_bundle(rt_gp_bundle, mode=imp_mode, dry_run=False)
+        assert eng_rt._arbiter.resolve().active_source == "GAME_PROFILE"
+        assert eng_rt.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(
+            2.15
+        )
+        assert eng_rt._haptics_baseline is not None
+        assert eng_rt._haptics_baseline.haptics_gain == pytest.approx(2.5)
+        assert eng_rt._fw2.get_led_effects_status()["config"]["mode"] == "battery"
+        assert eng_rt._fw3.get_trigger_detents_status()["config"]["enabled"] is True
+
+    # (8) Active game exit racing _apply_profiles() must NOT resurrect zombie GAME_PROFILE layer
+    eng_ag, _ = _make_engine(tmp_path / "b8_ag")
+    svc_ag = _cb.ConfigBackupService(eng_ag)
+    eng_ag.save_custom_profile(ProfileConfigModel(id="game_p", name="Game P"))
+    gm_ag = GameMetadata(
+        game_id="z_game", title="Z Game", exe_names=("z_game.exe",),
+        profile_id="game_p", native_dualsense_usb=False, native_dualsense_bt=False,
+        notes="", steam_app_id=None,
+    )
+    eng_ag._policy.sync_foreground_game("z_game.exe", gm_ag, connection_mode="usb", now=1.0)
+    assert eng_ag._arbiter.resolve().active_source == "GAME_PROFILE"
+    orig_save_prof = eng_ag.save_custom_profile
+
+    def _save_and_exit_game(prof: ProfileConfigModel) -> ProfileConfigModel:
+        res = orig_save_prof(prof)
+        eng_ag._policy.sync_foreground_game("explorer.exe", None, connection_mode="usb", now=10.0)
+        return res
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(eng_ag, "save_custom_profile", _save_and_exit_game)
+        svc_ag.import_bundle(
+            {
+                "schema_version": 1,
+                "kind": _cb.BACKUP_KIND,
+                "profiles": [
+                    ProfileConfigModel(id="game_p", name="Game P Updated").model_dump(mode="json")
+                ],
+            },
+            mode="merge",
+            dry_run=False,
+        )
+    assert eng_ag._policy.active_game is None
+    assert eng_ag._arbiter.resolve().active_source == "DEFAULT"
+
 
 # =====================================================================
 # BUG-035: EasyPresetController playground state & rehydrate_from_prefs
@@ -1468,6 +1576,55 @@ def test_concurrency_029_engine_audio_disconnected_start_and_queued_channel_canc
         assert st_mp.pause_reason == "manual_pause"
     finally:
         real_w2.stop()
+
+    # Engine-level concurrent un-yield during start_live_haptics must NOT wedge paused
+    eng_uy, _ = _make_engine(tmp_path / "c29_uy")
+    eng_uy._policy.set_manual_pause(True, connection_mode="mock")
+    orig_is_yielding = eng_uy._policy.is_yielding
+    uy_calls = [0]
+
+    def _racy_is_yielding() -> bool:
+        uy_calls[0] += 1
+        val = orig_is_yielding()
+        if uy_calls[0] == 3:
+            # Simulate concurrent set_manual_pause(False) right after now_yield=True is read
+            eng_uy._policy.set_manual_pause(False, connection_mode="mock")
+        return val
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(eng_uy._policy, "is_yielding", _racy_is_yielding)
+            st_uy = _pe.start_engine_live_haptics_unlocked(eng_uy, "mock")
+        assert eng_uy._policy.yield_active is False
+        assert st_uy.running is True
+        assert st_uy.paused is False
+        assert st_uy.pause_reason == ""
+    finally:
+        eng_uy._live_haptics.stop()
+
+    # Pre-existing system_suspend & dock_sleep must remain paused across start_live_haptics
+    eng_sus, _ = _make_engine(tmp_path / "c29_sus")
+    try:
+        _pe.apply_engine_suspend(eng_sus)
+        assert eng_sus._suspended is True
+        st_sus = _pe.start_engine_live_haptics_unlocked(eng_sus, "mock")
+        assert st_sus.running is True
+        assert st_sus.paused is True
+        assert st_sus.pause_reason == "system_suspend"
+        _pe.apply_engine_resume(eng_sus)
+        assert eng_sus._live_haptics.get_status().paused is False
+    finally:
+        eng_sus._live_haptics.stop()
+
+    eng_dock, _ = _make_engine(tmp_path / "c29_dock")
+    try:
+        eng_dock._fw2._dock_sleep._active = True
+        st_dock = _pe.start_engine_live_haptics_unlocked(eng_dock, "mock")
+        assert st_dock.running is True
+        assert st_dock.paused is True
+        assert st_dock.pause_reason == "dock_sleep"
+    finally:
+        eng_dock._live_haptics.stop()
 
     # M10B-12: queued run_channel_test aborts when cancel_active_burst() arrives while waiting
     coord2 = _ea.EngineAudioCoordinator()
