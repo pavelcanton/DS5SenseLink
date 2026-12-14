@@ -856,7 +856,7 @@ class TestDsuMotionServerLiveUdp:
 
             class _ClientProto(asyncio.DatagramProtocol):
                 def __init__(self) -> None:
-                    self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+                    self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
 
                 def datagram_received(self, data: bytes, _addr: Any) -> None:
                     self.queue.put_nowait(data)

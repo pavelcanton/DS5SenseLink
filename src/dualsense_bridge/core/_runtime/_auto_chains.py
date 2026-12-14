@@ -15,6 +15,7 @@ from typing import Any
 from dualsense_bridge.audio import _session_probe as _sp
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
 from dualsense_bridge.audio import wasapi_com as _wcom
+from dualsense_bridge.core._runtime import _easy_preset as _ep
 from dualsense_bridge.core._runtime import _power_events as _pe
 from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core._runtime._easy_prefs import (
@@ -22,13 +23,14 @@ from dualsense_bridge.core._runtime._easy_prefs import (
     EasyPrefsStore,
     _sanitize_id,
 )
-from dualsense_bridge.core._runtime._easy_preset import EasyPresetController
-from dualsense_bridge.core.win32_tray import get_autostart_enabled, set_autostart_enabled
 from dualsense_bridge.doctor import conflicts as _dc
 from dualsense_bridge.paths import default_catalogs_dir, default_profiles_dir
 from dualsense_bridge.transport._win32_enum import DeviceArrivalWatcher
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import enumerate_dualsense_hid_devices
+
+EasyPresetController = _ep.EasyPresetController
+get_autostart_enabled, set_autostart_enabled = _ep.get_autostart_enabled, _ep.set_autostart_enabled
 
 logger = logging.getLogger(__name__)
 _IDLE_PAUSE_S, _CONFLICT_DEBOUNCE_S, _SESS_INTERVAL_S, _T3_INTERVAL_S = 15.0, 10.0, 2.0, 8.0

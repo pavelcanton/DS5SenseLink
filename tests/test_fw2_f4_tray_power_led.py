@@ -94,7 +94,7 @@ class _FakeUser32:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.menu_items: list[tuple[int, int, str | None]] = []
-        self.msg_queue: queue.Queue[tuple[int, int, int] | None] = queue.Queue()
+        self.msg_queue: queue.Queue[tuple[int, int, int] | None] = queue.Queue(maxsize=64)
         self.wndproc: Any = None
         self.registered_class: str | None = None
         self.next_menu_cmd: int = 0

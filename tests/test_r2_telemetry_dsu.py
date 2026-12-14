@@ -801,6 +801,7 @@ def test_r2_telemetry_manager_lifecycle_cancel_orphan_task_and_socket_leak_oracl
                 await gate.wait()
             except asyncio.CancelledError:
                 await asyncio.sleep(0.2)
+                raise
 
         stubborn_task = asyncio.create_task(_stubborn())
         mgr._task = stubborn_task
@@ -1513,7 +1514,7 @@ def test_w2_fix03_dsu_localhost_ipv4_bind_and_pre_ready_datagram_gate(
             assert raw_sock is not None and raw_sock.family == socket.AF_INET
 
             # Real IPv4 loopback client handshake succeeds deterministically
-            got: asyncio.Queue[bytes] = asyncio.Queue()
+            got: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
 
             class _Rx(asyncio.DatagramProtocol):
                 def datagram_received(self, data: bytes, _addr: Any) -> None:
@@ -2034,7 +2035,7 @@ def test_w2_r2_b1_foreign_loop_sync_close_wait_and_immediate_rebind() -> None:
         async def _takeover_and_verify_udp() -> None:
             assert await srv.start() == port
             assert srv.get_status()["running"] is True
-            got: asyncio.Queue[bytes] = asyncio.Queue()
+            got: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
 
             class _Rx(asyncio.DatagramProtocol):
                 def datagram_received(self, data: bytes, _addr: Any) -> None:

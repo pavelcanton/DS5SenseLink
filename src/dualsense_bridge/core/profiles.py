@@ -502,7 +502,7 @@ class ResolvedArbitration:
 
 def _merge_led_and_audio_fields(
     base: OutputCommand, override: OutputCommand, *, explicit_led_brightness: bool | None = None
-) -> dict[str, object]:
+) -> dict[str, Any]:
     b, o = base, override
     leds_set = o.player_leds is not None
     use_bright = (
@@ -577,7 +577,7 @@ def merge_output_commands(
         preserve_audio_haptics=(
             override.preserve_audio_haptics if override.preserve_audio_haptics is not None
             else base.preserve_audio_haptics),
-        allow_unofficial_triggers=eff_allow, **extras)  # type: ignore[arg-type]
+        allow_unofficial_triggers=eff_allow, **extras)
 def _enforce_official_audio_triggers(command: OutputCommand) -> None:
     if command.left_trigger is not None:
         command.left_trigger.encode(allow_unofficial=False)

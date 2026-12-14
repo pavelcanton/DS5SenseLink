@@ -659,6 +659,7 @@ def test_r2_cancel_task_safely_and_flusher_cancel_all_propagate_caller_cancel() 
             except asyncio.CancelledError:
                 in_handler.set()
                 await release_child.wait()
+                raise
 
         child = asyncio.create_task(_stubborn())
         await asyncio.sleep(0)

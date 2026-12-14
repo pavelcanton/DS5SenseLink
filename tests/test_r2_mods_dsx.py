@@ -308,6 +308,7 @@ def test_r2_stop_caller_cancellation_and_cross_loop_worker_safety(
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 await release1.wait()
+                raise
 
         worker = asyncio.create_task(_stubborn_worker())
         await started1.wait()
@@ -336,6 +337,7 @@ def test_r2_stop_caller_cancellation_and_cross_loop_worker_safety(
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 await release2.wait()
+                raise
 
         worker2 = asyncio.create_task(_stubborn_worker2())
         await started2.wait()

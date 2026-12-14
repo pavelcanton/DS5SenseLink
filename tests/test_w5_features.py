@@ -1424,7 +1424,7 @@ def test_feat05_low_battery_tactile_heartbeat_and_validation(tmp_path: pathlib.P
     assert _ev(4, now=5.0) is None  # debounced
     assert _ev(8, "charging", now=6.0, usb=True) is None  # charging resets latches
     assert _ev(10, now=7.0) == 10
-    assert _ev(15, now=8.0) is None  # hysteresis climb >= 15 resets tier 10
+    assert _ev(25, now=8.0) is None  # hysteresis climb >= 20 resets tier 10 (BUG-052)
     assert _ev(10, now=9.0) == 10
 
     pg.update_config({"low_battery_heartbeat_enabled": False})
