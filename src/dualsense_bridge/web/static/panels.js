@@ -7,10 +7,11 @@
   const RDR2_PRESET_IDS = ["oldkrab_rdr2_dualsense", "ultimate_asi_loader", "awalol_ds5dongle"];
   const selectedMods = new Set(), modHealthMap = new Map();
   let cachedModHubData = null, lastDsxEventsKey = "", dsxRunning = false, dsxPort = 6969, lastConfirmedDsxTtl = "5";
-  let activeProfileId = "default", lastSyncedProfileId = "", modFacet = "all", knownProfileIds = new Set(), stagedModIds = new Set();
+  let activeProfileId = "default", lastSyncedProfileId = "", modFacet = "all";
+  let knownProfileIds = new Set(), stagedModIds = new Set(), gamesAnnTimer = null, modsAnnTimer = null;
   const plFrames = (n) => (window.DSB_RU && typeof window.DSB_RU.plRu === "function" ? window.DSB_RU.plRu(n, "кадр", "кадра", "кадров") : `${n} кадров`);
-  const askConfirm = (title, body, okLabel = "Подтвердить") => {
-    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function") return window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger: true });
+  const askConfirm = (title, body, okLabel = "Подтвердить", warningText = "") => {
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function") return window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger: true, warningText });
     if (window.DSB && typeof window.DSB.showAlert === "function") window.DSB.showAlert("Окно подтверждения недоступно — действие отменено для безопасности.", "error");
     return Promise.resolve(false);
   };
@@ -111,8 +112,7 @@
         amplitude_b: Number($("trig-ampb").value), period: Number($("trig-period").value), zones: parsedZones,
       } };
       await window.DSB.apiJson("/api/triggers", "POST", payload);
-      window.DSB.setLocalTriggerPreview(null);
-      window.DSB.showAlert(`Триггер ${payload.side.toUpperCase()} обновлён (${payload.trigger.mode}).`);
+      window.DSB.setLocalTriggerPreview(null); window.DSB.showAlert(`Триггер ${payload.side.toUpperCase()} обновлён (${payload.trigger.mode}).`);
     }));
     on("btn-off-triggers", "click", safeAction("btn-off-triggers", async () => {
       const results = await Promise.allSettled([
@@ -158,8 +158,7 @@
     dsxRunning = Boolean(stats.running);
     if (stats.port) dsxPort = Number(stats.port) || 6969;
     const isSticky = Boolean(stats.sticky_ttl || stats.ttl_seconds === 0);
-    const badgeTxt = dsxRunning ? (isSticky ? `UDP :${dsxPort} · Sticky` : `UDP :${dsxPort} активен`) : "UDP выкл";
-    window.DSB.setText($("dsx-status-badge"), badgeTxt);
+    window.DSB.setText($("dsx-status-badge"), dsxRunning ? (isSticky ? `UDP :${dsxPort} · Sticky` : `UDP :${dsxPort} активен`) : "UDP выкл");
     window.DSB.setClass($("dsx-status-badge"), dsxRunning ? "badge badge-ok" : "badge badge-info");
     const ttlSel = $("dsx-ttl-select");
     if (ttlSel && stats.ttl_seconds !== undefined && stats.ttl_seconds !== null) {
@@ -170,7 +169,7 @@
         let customOpt = ttlSel.querySelector ? ttlSel.querySelector('option[data-custom-ttl="1"]') : null;
         if (!Array.from(ttlSel.options).some((o) => o.value === key && o !== customOpt)) {
           if (!customOpt) { customOpt = mk("option", "", ""); customOpt.setAttribute("data-custom-ttl", "1"); ttlSel.append(customOpt); }
-          customOpt.value = key; customOpt.textContent = `${key} с (CLI)`;
+          if (customOpt.value !== key || !customOpt.textContent) { customOpt.value = key; customOpt.textContent = `${key} с (CLI)`; }
         } else if (customOpt) customOpt.remove();
         if (document.activeElement !== ttlSel) ttlSel.value = key;
       }
@@ -267,19 +266,18 @@
     window.DSB.setText($("m-tel-flags"), flags.length ? flags.join(" · ") : "Норма");
   }
   // --- PROFILES & 87 GAMES ---
-  function renderGamesList() {
+  function renderGamesList(announce = false) {
     const query = ($("games-search").value || "").trim().toLowerCase();
     const modeFilter = $("games-mode-filter").value;
     const gList = $("games-list");
     gList.replaceChildren();
-    const filtered = (window.DSB.games || []).filter((g) => {
-      if (modeFilter && g.passthrough_mode !== modeFilter) return false;
-      if (!query) return true;
-      return String(g.title || "").toLowerCase().includes(query)
-        || String(g.category || "").toLowerCase().includes(query)
-        || (g.exe_names || []).some((e) => String(e || "").toLowerCase().includes(query));
-    });
+    const filtered = (window.DSB.games || []).filter((g) => (!modeFilter || g.passthrough_mode === modeFilter)
+      && (!query || String(g.title || "").toLowerCase().includes(query) || String(g.category || "").toLowerCase().includes(query) || (g.exe_names || []).some((e) => String(e || "").toLowerCase().includes(query))));
     $("games-count-badge").textContent = String(filtered.length);
+    if (announce && window.DSB && typeof window.DSB.announceLive === "function") {
+      clearTimeout(gamesAnnTimer);
+      gamesAnnTimer = setTimeout(() => window.DSB.announceLive(`Найдено игр: ${filtered.length}`), 300);
+    }
     if (!filtered.length) { gList.append(mk("p", "hint", "Игры по заданному фильтру не найдены.")); return; }
     filtered.forEach((g) => {
       const modeMap = {
@@ -295,7 +293,12 @@
       if (g.source === "user") {
         actions.append(makeBadge("Своя", "badge-accent"));
         const del = makeBtn("Удалить", "btn-danger btn-xs");
-        del.addEventListener("click", safeAction(del, () => window.DSB.deleteUserGame(g.id)));
+        del.setAttribute("aria-label", `Удалить — ${g.title}`);
+        del.addEventListener("click", safeAction(del, async () => {
+          const ok = await window.DSB.deleteUserGame(g.id);
+          if (ok === false) return false;
+          const next = gList.querySelector("button") || $("games-search"); if (next) next.focus();
+        }));
         actions.append(del);
       }
       gList.append(mk("div", "list-item", "", [
@@ -410,9 +413,10 @@
         const label = g.install_label || g.install_dir || g.title || gid || "Установленная игра";
         const useBtn = makeBtn("Выбрать в Mod Hub", "btn-secondary btn-xs", () => {
           if (gameSel && gid) gameSel.value = gid;
-          if (g.install_dir && $("install-target-dir")) $("install-target-dir").value = g.install_dir;
+          if ($("install-target-dir")) $("install-target-dir").value = g.install_dir || "";
           window.DSB.showAlert(`Игра «${g.title || label}» выбрана целью в Mod Hub.`);
         });
+        useBtn.setAttribute("aria-label", `Выбрать в Mod Hub — ${g.title || gid}`);
         const head = mk("div", "list-item-head", "", [mk("strong", "", `${g.title || gid} [${String(g.launcher || "").toUpperCase()}]`), useBtn]);
         box.append(mk("div", "list-item", "", [head, mk("p", "", `Папка игры: ${label}`)]));
       });
@@ -426,40 +430,38 @@
   function ensureModFacetBar() {
     const list = $("mods-catalog-list");
     if (!list || !list.parentElement || $("mods-facet-bar")) return;
-    const facets = [["all", "Все"], ["recommended", "⭐ Рекомендуем"], ["github_release", "GitHub"], ["nexusmods", "Nexus"],
-      ["direct_hid_yield", "Direct-HID"], ["story_only", "Только сюжет"], ["staged", "Скачанные"]];
+    const facets = [
+      ["all", "Все"], ["recommended", "⭐ Рекомендуем"], ["github_release", "GitHub"], ["nexusmods", "Nexus"],
+      ["direct_hid_yield", "Direct-HID"], ["story_only", "Только сюжет"], ["staged", "Скачанные"],
+    ];
     const bar = document.createElement("div");
     Object.assign(bar, { id: "mods-facet-bar", className: "facet-bar btn-row wrap mb-sm" });
-    bar.setAttribute("role", "group"); bar.setAttribute("aria-label", "Быстрые фильтры модов");
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Быстрые фильтры модов");
     facets.forEach(([key, lbl]) => {
-      const b = makeBtn(lbl, key === modFacet ? "btn-primary btn-xs" : "btn-ghost btn-xs", () => {
+      const b = makeBtn(lbl, key === modFacet ? "btn-primary btn-xs facet-chip" : "btn-ghost btn-xs facet-chip", () => {
         modFacet = key;
         Array.from(bar.children).forEach((c) => {
           const onF = c.dataset.facet === modFacet;
-          c.className = onF ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs"; c.setAttribute("aria-pressed", onF ? "true" : "false");
+          c.className = onF ? "btn btn-primary btn-xs facet-chip" : "btn btn-ghost btn-xs facet-chip";
+          c.setAttribute("aria-pressed", onF ? "true" : "false");
         });
-        renderModCatalogList();
+        renderModCatalogList(true);
       });
-      b.dataset.facet = key; b.setAttribute("aria-pressed", key === modFacet ? "true" : "false"); bar.append(b);
+      b.dataset.facet = key;
+      b.setAttribute("aria-pressed", key === modFacet ? "true" : "false");
+      bar.append(b);
     });
     list.parentElement.insertBefore(bar, list);
   }
   function getFilteredMods() {
     const tierFilter = ($("mods-tier-filter") && $("mods-tier-filter").value) || "";
     const query = (($("mods-search") && $("mods-search").value) || "").trim().toLowerCase();
-    return (window.DSB.mods || []).filter((m) => {
-      if (tierFilter && m.tier !== tierFilter) return false;
-      if (modFacet === "recommended" && !m.recommended) return false;
-      if (modFacet === "github_release" && m.tier !== "github_release") return false;
-      if (modFacet === "nexusmods" && m.tier !== "nexusmods") return false;
-      if (modFacet === "direct_hid_yield" && m.bridge_mode !== "direct_hid_yield") return false;
-      if (modFacet === "story_only" && !isStoryOnlyMod(m)) return false;
-      if (modFacet === "staged" && !stagedModIds.has(m.id)) return false;
-      if (!query) return true;
-      return String(m.name || "").toLowerCase().includes(query)
-        || String(m.id || "").toLowerCase().includes(query)
-        || String(m.notes || "").toLowerCase().includes(query);
+    const filtered = (window.DSB.mods || []).filter((m) => {
+      if ((tierFilter && m.tier !== tierFilter) || (modFacet === "recommended" && !m.recommended) || (modFacet === "github_release" && m.tier !== "github_release") || (modFacet === "nexusmods" && m.tier !== "nexusmods") || (modFacet === "direct_hid_yield" && m.bridge_mode !== "direct_hid_yield") || (modFacet === "story_only" && !isStoryOnlyMod(m)) || (modFacet === "staged" && !stagedModIds.has(m.id))) return false;
+      return !query || String(m.name || "").toLowerCase().includes(query) || String(m.id || "").toLowerCase().includes(query) || String(m.notes || "").toLowerCase().includes(query);
     });
+    return filtered;
   }
   function updateSelectedBadge() {
     const allMods = window.DSB.mods || [];
@@ -507,12 +509,13 @@
     if (m.source === "user") {
       badges.append(makeBadge("Свой мод", "badge-accent"));
       const del = makeBtn("Удалить", "btn-danger btn-xs");
+      del.setAttribute("aria-label", `Удалить — ${m.name}`);
       del.addEventListener("click", safeAction(del, () => window.DSB.deleteUserMod(m.id)));
       badges.append(del);
     }
     return mk("div", "list-item", "", [head, badges, mk("p", "", m.notes)]);
   }
-  function renderModCatalogList() {
+  function renderModCatalogList(announce = false) {
     ensureModFacetBar();
     const list = $("mods-catalog-list");
     list.replaceChildren();
@@ -520,6 +523,10 @@
     if (!filtered.length) list.append(mk("p", "hint", "Моды по выбранному фильтру не найдены."));
     else filtered.forEach((m) => list.append(buildModCard(m)));
     updateSelectedBadge();
+    if (announce && window.DSB && typeof window.DSB.announceLive === "function") {
+      clearTimeout(modsAnnTimer);
+      modsAnnTimer = setTimeout(() => window.DSB.announceLive(`Показано модов: ${filtered.length}`), 300);
+    }
   }
   function renderStagedMods(staged) {
     stagedModIds = new Set((staged || []).map((s) => s.mod_id));
@@ -561,11 +568,11 @@
         .filter((m) => installedIds.has(m.id) && m.id !== ins.mod_id && Array.isArray(m.requires) && m.requires.includes(ins.mod_id))
         .map((m) => m.name || m.id);
       const btn = makeBtn("Откатить", "btn-danger btn-xs");
+      btn.setAttribute("aria-label", `Откатить — ${ins.mod_id}`);
       btn.addEventListener("click", safeAction(btn, async () => {
         const depWarn = depsUsing.length
-          ? `\n\n⚠ Внимание: этот загрузчик требуется установленным модам: ${depsUsing.join(", ")}. После удаления они перестанут работать!`
-          : "";
-        if (!(await askConfirm("Откатить мод?", `Откатить мод «${ins.mod_id}» и восстановить резервные копии?${depWarn}`, "Откатить"))) return;
+          ? `⚠ Внимание: этот загрузчик требуется установленным модам: ${depsUsing.join(", ")}. После удаления они перестанут работать!` : "";
+        if (!(await askConfirm("Откатить мод?", `Откатить мод «${ins.mod_id}» и восстановить резервные копии?`, "Откатить", depWarn))) return false;
         const res = await window.DSB.apiJson("/api/mods/uninstall", "POST", { mod_id: ins.mod_id });
         window.DSB.showAlert(`Откат ${ins.mod_id}: удалено ${res.removed_files ?? 0}, восстановлено ${res.restored_files ?? 0}.`);
         await loadModHub(true);
@@ -574,13 +581,17 @@
       const target = ins.target_label || ins.target_dir || ins.game_id || "папка игры";
       const fileCount = ins.file_count !== undefined ? ins.file_count : (ins.created_files || []).length;
       const bkCount = ins.backed_up_files ? ins.backed_up_files.length : (ins.backup_count ?? 0);
-      const healthBadges = []; let recoveryNote = null;
+      const healthBadges = [];
+      let recoveryNote = null;
       if (h) {
-        if (h.healthy && h.backup_intact !== false) healthBadges.push(makeBadge("✓ Файлы целы", "badge-ok"));
-        else if (h.backup_intact === false) {
+        if (h.healthy && h.backup_intact !== false) {
+          healthBadges.push(makeBadge("✓ Файлы целы", "badge-ok"));
+        } else if (h.backup_intact === false) {
           healthBadges.push(makeBadge("⚠ Бэкап повреждён", "badge-error"));
           recoveryNote = mk("p", "danger-note", "Резервная копия повреждена — выполните проверку целостности файлов игры в Steam или Epic Games перед входом в Online.");
-        } else if (Number(h.missing_files_count || 0) > 0) healthBadges.push(makeBadge(`⚠ Пропало файлов: ${h.missing_files_count}`, "badge-warn"));
+        } else if (Number(h.missing_files_count || 0) > 0) {
+          healthBadges.push(makeBadge(`⚠ Пропало файлов: ${h.missing_files_count}`, "badge-warn"));
+        }
       }
       instBox.append(mk("div", "list-item", "", [
         mk("div", "list-item-head", "", [mk("strong", "", `Установлен: ${ins.mod_id}`), mk("div", "header-actions", "", [...healthBadges, btn])]),
@@ -643,11 +654,13 @@
       const res = await window.DSB.apiJson("/api/telemetry/simulate", "POST", { source: $("tel-sim-source").value, is_race_on: false });
       renderTelemetrySnapshot(res.status); window.DSB.showAlert("Отправлен IsRaceOn=0: триггеры автоматически сброшены.");
     }));
-    on("games-search", "input", renderGamesList); on("games-mode-filter", "change", renderGamesList); on("btn-scan-games", "click", safeAction("btn-scan-games", scanInstalledGames));
+    on("games-search", "input", () => renderGamesList(true)); on("games-mode-filter", "change", () => renderGamesList(true));
+    on("btn-scan-games", "click", safeAction("btn-scan-games", scanInstalledGames));
   }
   function wireModHubControls() {
-    on("mods-tier-filter", "change", () => { if (cachedModHubData) renderModCatalogList(); });
-    on("mods-search", "input", () => { if (cachedModHubData) renderModCatalogList(); });
+    on("mods-tier-filter", "change", () => { if (cachedModHubData) renderModCatalogList(true); });
+    on("mods-search", "input", () => { if (cachedModHubData) renderModCatalogList(true); });
+    on("install-game-id", "change", () => { if ($("install-target-dir")) $("install-target-dir").value = ""; });
     on("btn-mods-refresh", "click", safeAction("btn-mods-refresh", () => loadModHub(true)));
     on("btn-mods-select-rdr2", "click", () => {
       const validIds = new Set((window.DSB.mods || []).map((m) => m.id));
@@ -703,22 +716,30 @@
       const targetDir = (($("install-target-dir") && $("install-target-dir").value) || "").trim();
       if (!modId || (!gameId && !targetDir)) throw new Error("Выберите подготовленный .zip мод и игру (или укажите папку вручную).");
       const meta = (window.DSB.mods || []).find((m) => m.id === modId) || null;
-      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmModInstallWithPreview === "function") {
-        if (!(await window.DSB_WIDGETS.confirmModInstallWithPreview({ modId, modName: (meta && meta.name) || modId, gameId, targetDir, storyOnly: isStoryOnlyMod(meta) }))) return;
+      if (!window.DSB_WIDGETS || typeof window.DSB_WIDGETS.confirmModInstallWithPreview !== "function") {
+        window.DSB.showAlert("Окно предпросмотра установки недоступно — установка отменена для безопасности.", "error");
+        return false;
       }
+      const ok = await window.DSB_WIDGETS.confirmModInstallWithPreview({
+        modId, modName: (meta && meta.name) || modId, gameId, targetDir, storyOnly: isStoryOnlyMod(meta),
+      });
+      if (!ok) return false;
       const body = { mod_id: modId };
-      if (gameId) body.game_id = gameId;
       if (targetDir) body.target_dir = targetDir;
+      else if (gameId) body.game_id = gameId;
       const res = await window.DSB.apiJson("/api/mods/install", "POST", body);
       const cnt = res.file_count !== undefined ? res.file_count : (res.created_files || []).length;
-      window.DSB.showAlert(`Мод ${res.mod_id} установлен в ${res.target_label || res.game_id || "игру"} (файлов: ${cnt}).`);
-      await loadModHub(true); window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
+      const tgt = res.target_label || res.game_id || "игру";
+      window.DSB.showAlert(`Мод ${res.mod_id} установлен в ${tgt} (файлов: ${cnt}).`);
+      await loadModHub(true);
+      window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
     }));
   }
   function wireDsxDoctorAndGuideControls() {
     const sendDsx = (btnId, packet) => safeAction(btnId, async () => {
       const res = await window.DSB.apiJson("/api/dsx/test", "POST", packet);
-      $("dsx-reply-out").textContent = JSON.stringify(res, null, 2); renderDsxStats(res.stats);
+      $("dsx-reply-out").textContent = JSON.stringify(res, null, 2);
+      renderDsxStats(res.stats);
     });
     on("btn-dsx-weapon", "click", sendDsx("btn-dsx-weapon", { instructions: [{ type: 1, parameters: [0, 2, 16, 2, 5, 7] }] }));
     on("btn-dsx-rgb", "click", sendDsx("btn-dsx-rgb", { instructions: [{ type: 2, parameters: [0, 168, 85, 247] }] }));
@@ -751,10 +772,11 @@
   window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "profiles") syncActiveProfileHighlight(activeProfileId, true); });
   window.addEventListener("dsb:mods-updated", (evt) => { if (!evt || !evt.detail || evt.detail.source !== "pro") loadModHub(true).catch(() => {}); });
   window.addEventListener("DOMContentLoaded", async () => {
+    const prevKeepDisabled = window.DSB.shouldKeepDisabled;
     Object.assign(window.DSB, {
       renderTelemetrySnapshot, renderDsxStats, enforceTriggerBounds,
       reloadProfilesAndGames: loadProfilesAndGames, reloadModHub: loadModHub, reloadBuyersGuide: loadBuyersGuide,
-      shouldKeepDisabled: (btn) => Boolean(btn && DSX_BTN_IDS.has(btn.id) && !dsxRunning),
+      shouldKeepDisabled: (btn) => Boolean((typeof prevKeepDisabled === "function" && prevKeepDisabled(btn)) || (btn && DSX_BTN_IDS.has(btn.id) && !dsxRunning)),
     });
     wireTriggerLabControls(); wireRecorderControls(); wireTelemetryAndGamesControls(); wireModHubControls(); wireDsxDoctorAndGuideControls();
     const results = await Promise.allSettled([loadProfilesAndGames(), loadModHub(), loadBuyersGuide(), loadDoctor()]);

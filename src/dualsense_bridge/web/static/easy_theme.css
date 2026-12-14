@@ -13,7 +13,8 @@ html[data-ui-mode="simple"] #pill-ws.pill-ok { display: none; }
 html[data-ui-mode="simple"] #easy-root { display: block; }
 html[data-ui-mode="pro"] #easy-root,
 html[data-ui-mode="pro"] #easy-conflict-drawer,
-html[data-ui-mode="pro"] #easy-help-drawer { display: none; }
+html[data-ui-mode="pro"] #easy-btn-help,
+html[data-ui-mode="simple"] #pro-btn-help { display: none; }
 #easy-root { display: none; }
 
 /* 2. Theme Tokens: Dark Default & Light PS5 Minimal (WCAG 2.2 AA >= 4.5:1 text, >= 3.0:1 UI) */
@@ -26,7 +27,7 @@ html[data-theme="dark"] {
   --easy-tile-active-fg: #f8fafc;
   --easy-tile-active-bd: #56ccf2;
   --easy-seg-bg: #0b1324;
-  --easy-seg-active-bg: #0058c9;
+  --easy-seg-active-bg: #0062db;
   --easy-seg-active-fg: #ffffff;
   --easy-drop-bg: rgba(15, 23, 42, 0.72);
   --easy-drop-active-bg: rgba(0, 96, 214, 0.2);
@@ -78,7 +79,7 @@ html[data-theme="light"] {
   --easy-drop-active-bg: #dceafe;
   --easy-svg-bg: #e8eef6;
   --easy-pill-ok-bg: #d1fae5; --easy-pill-ok-fg: #065f46; --easy-pill-ok-bd: #059669;
-  --easy-pill-warn-bg: #fef3c7; --easy-pill-warn-fg: #78350f; --easy-pill-warn-bd: #d97706;
+  --easy-pill-warn-bg: #fef3c7; --easy-pill-warn-fg: #78350f; --easy-pill-warn-bd: #b45309;
   --easy-pill-err-bg: #fee2e2; --easy-pill-err-fg: #991b1b; --easy-pill-err-bd: #dc2626;
   --easy-pill-accent-bg: #dbeafe; --easy-pill-accent-fg: #074475; --easy-pill-accent-bd: #2563eb;
 }
@@ -122,7 +123,7 @@ html[data-theme="light"] :where(.btn-secondary:not([data-state="done"])) {
   background: #eaf0f8; color: #0f172a; border-color: var(--border-control); box-shadow: none;
 }
 html[data-theme="light"] :where(.btn:hover:not(:disabled):not([data-state="done"]):not(.btn-primary):not(.btn-danger):not(.btn-ghost):not(.btn-danger-outline)) {
-  background: #dce6f4; border-color: #0056c8; filter: none;
+  background: #dce6f4; border-color: #0056c8; filter: none; box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
 }
 html[data-theme="light"] .btn-primary:not([data-state="done"]):not(:disabled) {
   background-color: var(--primary);
@@ -138,10 +139,26 @@ html[data-theme="dark"] .btn-primary:not([data-state="done"]):not(:disabled) {
   background-color: var(--primary);
   background-image: linear-gradient(180deg, var(--primary-hi) 0%, var(--primary) 100%);
 }
+html[data-theme="dark"] #btn-recipe-save:not([data-state="done"]):not(:disabled),
+html[data-theme="light"] #btn-recipe-save:not([data-state="done"]):not(:disabled) {
+  color: #ffffff; background-color: #047857;
+  background-image: linear-gradient(180deg, #047857 0%, #065f46 100%);
+  border-color: #065f46;
+}
+html[data-theme="dark"] #btn-recipe-save:hover:not(:disabled):not([data-state="done"]),
+html[data-theme="light"] #btn-recipe-save:hover:not(:disabled):not([data-state="done"]) {
+  background-color: #065f46; background-image: linear-gradient(180deg, #065f46 0%, #064e3b 100%);
+  filter: none;
+}
 html[data-theme="dark"] .btn-danger:not([data-state="done"]):not(:disabled) {
-  background-color: #b91c1c;
-  background-image: linear-gradient(180deg, #dc2626 0%, #991b1b 100%);
-  color: #ffffff; border-color: #ef4444;
+  background-color: #991b1b;
+  background-image: linear-gradient(180deg, #b91c1c 0%, #991b1b 100%);
+  color: #ffffff; border-color: #f87171;
+}
+html[data-theme="dark"] .btn-danger:hover:not(:disabled):not([data-state="done"]) {
+  background-color: #7f1d1d;
+  background-image: linear-gradient(180deg, #991b1b 0%, #7f1d1d 100%);
+  border-color: #fca5a5; filter: none;
 }
 html[data-theme="light"] .btn-danger:not([data-state="done"]):not(:disabled) {
   background-color: #991b1b;
@@ -200,6 +217,14 @@ html[data-theme="light"] input[type="number"],
 html[data-theme="light"] input[type="color"],
 html[data-theme="light"] select,
 html[data-theme="light"] textarea { background-color: #ffffff; color: #0f172a; border-color: var(--border-control); }
+html[data-theme="light"] input.fw2-input-invalid,
+html[data-theme="light"] .fw2-input-invalid,
+html[data-theme="light"] input:user-invalid,
+html[data-theme="light"] select:user-invalid,
+html[data-theme="light"] textarea:user-invalid {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.25);
+}
 html[data-theme="light"] select {
   background-image:
     linear-gradient(45deg, transparent 50%, #3b4d66 50%),
@@ -236,6 +261,10 @@ html[data-theme="light"] input[type="range"]::-moz-range-progress { background: 
 html[data-theme="light"] input[type="range"]::-webkit-slider-thumb {
   background: radial-gradient(circle at 35% 35%, #ffffff 0%, #0056c8 62%, #004bb5 100%);
   border: 2px solid #ffffff; box-shadow: 0 0 0 2px #004bb5, 0 2px 5px rgba(15, 23, 42, 0.25);
+}
+html[data-theme="light"] input[type="range"]:hover::-webkit-slider-thumb,
+html[data-theme="light"] input[type="range"]:active::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px rgba(0, 86, 200, 0.28), 0 2px 6px rgba(15, 23, 42, 0.28);
 }
 html[data-theme="light"] input[type="range"]::-moz-range-thumb {
   background: radial-gradient(circle at 35% 35%, #ffffff 0%, #0056c8 62%, #004bb5 100%);
@@ -325,8 +354,11 @@ html[data-theme="light"] .ds-shell-body, html[data-theme="light"] .ds-pad-body {
 html[data-theme="light"] .ds-trig-pill { fill: #ffffff; stroke: #64748b; }
 html[data-theme="light"] .ds-trig-lbl { fill: #0f172a; }
 html[data-theme="light"] .ds-trig-track { fill: #dbe4f0; stroke: #64748b; }
-html[data-theme="light"] .ds-bumper, html[data-theme="light"] .ds-dpad-base { fill: #e2e8f0; stroke: #475569; }
-html[data-theme="light"] .ds-face-btn { fill: #1e293b; }
+html[data-theme="light"] .ds-bumper:not(.btn-pressed),
+html[data-theme="light"] .ds-dpad-base:not(.btn-pressed) { fill: #e2e8f0; stroke: #475569; }
+html[data-theme="light"] .ds-face-btn:not(.btn-pressed) { fill: #1e293b; }
+html[data-theme="light"] .led-on { fill: #0056c8; stroke: #0a2d66; stroke-width: 0.6; }
+html[data-theme="light"] .ds-pled:not(.led-on) { fill: #94a3b8; }
 html[data-theme="light"] progress:indeterminate::-webkit-progress-bar {
   background-image: repeating-linear-gradient(-45deg, rgba(0, 86, 200, 0.22) 0 7px, #e3ebf5 7px 14px);
 }
@@ -374,7 +406,7 @@ html[data-theme="light"] .fw3-pled-dot[data-on="true"] {
 html[data-theme="light"] .fw3-wt-log {
   background: #f6f9fd; border-color: var(--border-control); scrollbar-color: #64748b #f6f9fd;
 }
-html[data-theme="light"] .fw3-wt-item { background: #ffffff; border-color: #94a3b8; }
+html[data-theme="light"] .fw3-wt-item { background: #ffffff; border-color: #647896; }
 html[data-theme="light"] .fw3-wt-seq { color: #074475; }
 html[data-theme="light"] .fw3-wt-summary { color: #0f172a; }
 html[data-theme="light"] .fw3-wt-ch { background: #eaf0f8; border-color: #64748b; color: #0f172a; }
@@ -385,7 +417,7 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
 
 /* 3. Topbar Mode Switcher, Theme Toggle & Quiet Conflict Pill */
 .easy-topbar-controls {
-  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0.42rem; flex-shrink: 0;
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0.42rem; flex-shrink: 1; max-width: 100%;
 }
 .easy-seg-group {
   display: inline-flex; align-items: center; padding: 2px; border-radius: 999px;
@@ -448,6 +480,10 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
 .easy-waiting-box h3 {
   margin: 0; border: none; padding: 0; text-transform: none; letter-spacing: 0; font-size: 0.94rem; color: var(--text);
 }
+.easy-dongle-wrap {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.5rem; margin-top: 0.7rem;
+}
+.easy-dongle-wrap > details.easy-dongle-box { flex: 1 1 220px; margin-top: 0; }
 .easy-dongle-box {
   background: var(--easy-surface-deep, #070c18); border: 1px solid var(--border);
   border-radius: 10px; padding: 0.58rem 0.82rem; margin-top: 0.7rem;
@@ -508,7 +544,7 @@ details.easy-dongle-box:not([open]) > .easy-dongle-body { display: none; }
   display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem;
   margin-top: 0.75rem; padding-top: 0.65rem; border-top: 1px solid var(--border);
 }
-.easy-recipe-actions { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 0.4rem; flex-shrink: 0; }
+.easy-recipe-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .easy-recipe-bar input[type="text"] { flex: 1 1 180px; min-width: 0; }
 .easy-couch-panel {
   margin-top: 0.7rem; padding: 0.85rem 0.95rem; border-radius: 12px;
@@ -618,6 +654,8 @@ details.easy-dongle-box:not([open]) > .easy-dongle-body { display: none; }
   font-size: 0.74rem; font-weight: 600; line-height: 1.3; max-width: 100%; overflow-wrap: anywhere;
   border: 1px solid var(--border-control); background: var(--easy-surface-2, #162138); color: var(--text);
 }
+button.easy-dep-chip { min-height: 28px; cursor: pointer; font-family: inherit; }
+button.easy-dep-chip:hover { border-color: var(--accent); filter: brightness(1.08); }
 .easy-dep-ok { background: var(--easy-pill-ok-bg); color: var(--easy-pill-ok-fg); border-color: var(--easy-pill-ok-bd); }
 .easy-dep-missing { background: var(--easy-pill-warn-bg); color: var(--easy-pill-warn-fg); border-color: var(--easy-pill-warn-bd); }
 .easy-dep-note { background: var(--easy-pill-accent-bg); color: var(--easy-pill-accent-fg); border-color: var(--easy-pill-accent-bd); }
@@ -653,7 +691,7 @@ html[data-theme="light"] #pro-btn-enable-mock:hover:not(:disabled) { background:
   .easy-trig-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
-  #easy-root { padding: 0.65rem 0.6rem 3.5rem; }
+  #easy-root { padding: 0; }
   .easy-card { padding: 0.78rem 0.72rem; min-width: 0; max-width: 100%; }
   .easy-topbar-controls, #easy-topbar-controls, .easy-seg-group { flex-wrap: wrap; flex-shrink: 1; max-width: 100%; }
   .easy-game-grid { grid-template-columns: 1fr; }
@@ -684,6 +722,10 @@ html[data-theme="light"] #pro-btn-enable-mock:hover:not(:disabled) { background:
     background-color: Highlight; color: HighlightText;
     border: 2px solid Highlight; outline: 2px solid CanvasText; outline-offset: 1px;
     forced-color-adjust: none;
+  }
+  .easy-seg-btn[aria-pressed="true"]:focus-visible,
+  .easy-tile[aria-pressed="true"]:focus-visible {
+    outline: 3px dashed Highlight; outline-offset: 3px;
   }
   .gp-focus { outline: 3px solid Highlight !important; box-shadow: none !important; }
   html[data-theme="light"] input[type="range"] { -webkit-appearance: auto; appearance: auto; background: none; accent-color: Highlight; }

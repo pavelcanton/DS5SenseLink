@@ -12,12 +12,12 @@
   const BT_WARN_FALLBACK = "Несколько Bluetooth DualSense делят полосу BT 0x32 (3 кГц): возможны задержки и потери пакетов. Предпочитайте USB-C или оставьте BT-хаптику на P1.";
   const WT_EMPTY_OFF = "Событий нет. Включите F8-Wiretap для записи арбитража, HID-Diff и DSX UDP.";
   const WT_EMPTY_ON = "Событий по выбранному фильтру пока нет.";
-  const makeGuard = () => ({ dirty: false, editGen: 0, inFlight: 0, last: null });
+  const makeGuard = () => ({ dirty: false, editGen: 0, inFlight: 0, last: null, latestRes: null });
   const mpGuard = makeGuard(), plGuard = makeGuard(), t2Guard = makeGuard(), detGuard = makeGuard(), wtToggleGuard = makeGuard(), adsGuard = makeGuard();
   let mpActiveSlot = 0, mpSlotNodes = [], lastProfilesKey = "", pendingProfiles = null;
   let plSupported = false, plLastProcesses = [], pendingProcState = null;
   let wtEnabled = false, wtBufferedCount = 0, wtLatestSeq = 0, wtLastFetchedSeq = -1, wtLastFetchedChannel = "all";
-  let wtFetchInFlight = false, wtFetchPending = false, wtFetchGen = 0, wtErrCount = 0, wtLastFetchAt = 0, wtCooldownTimer = null;
+  let wtFetchInFlight = false, wtFetchPending = false, wtClearInFlight = false, wtFetchGen = 0, wtErrCount = 0, wtLastFetchAt = 0, wtCooldownTimer = null;
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
   const isValidNum = (v) => typeof v === "number" ? Number.isFinite(v) : (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)));
   const intOr = (v, def = 0) => (isValidNum(v) ? Math.round(Number(v)) : def);
@@ -59,14 +59,19 @@
   async function guardedPost(guard, url, payload, onApply, getFallback, okMsg) {
     const gen = guard.editGen; guard.inFlight += 1; let res = null;
     try { res = await window.DSB.apiJson(url, "POST", payload);
-      if (guard.editGen === gen) guard.dirty = false;
+      if (guard.editGen === gen) { guard.dirty = false; guard.latestRes = res; }
     } catch (err) {
-      if (guard.editGen === gen) guard.dirty = false; guard.inFlight = Math.max(0, guard.inFlight - 1);
+      if (guard.editGen === gen) { guard.dirty = false; guard.latestRes = null; } guard.inFlight = Math.max(0, guard.inFlight - 1);
       const fb = guard.last || getFallback(); if (guard.inFlight === 0 && guard.editGen === gen && fb) onApply(fb, true);
       throw err;
     }
-    guard.inFlight = Math.max(0, guard.inFlight - 1); if (guard.editGen !== gen) return res;
-    onApply(res, guard.inFlight === 0); if (okMsg) window.DSB.showAlert(okMsg);
+    guard.inFlight = Math.max(0, guard.inFlight - 1);
+    if (guard.editGen !== gen) {
+      if (guard.inFlight === 0 && !guard.dirty && guard.latestRes) { const lr = guard.latestRes; guard.latestRes = null; onApply(lr, true); }
+      return res;
+    }
+    if (guard.inFlight === 0) guard.latestRes = null;
+    onApply(res, true); if (okMsg) window.DSB.showAlert(okMsg);
     return res;
   }
   // --- T3: MULTI-CONTROLLER SLOT DECK (P1-P4) ---
@@ -92,7 +97,7 @@
     const rawSt = unwrap(raw, "multi_pad"); if (!rawSt || typeof rawSt !== "object") return;
     const isStandby = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot);
     const st = (isStandby && typeof window.DSB.maskStandbySnapshot === "function") ? window.DSB.maskStandbySnapshot({ multi_pad: rawSt }).multi_pad : rawSt;
-    mpGuard.last = st;
+    if (forceSync || mpGuard.inFlight === 0) mpGuard.last = st;
     const maxSlots = Math.max(1, Math.min(4, intOr(st.max_slots, 4))), freezeActive = !forceSync && mpGuard.inFlight > 0;
     const activeSlot = freezeActive ? mpActiveSlot : Math.max(0, Math.min(maxSlots - 1, intOr(st.active_slot, 0))); mpActiveSlot = activeSlot;
     const slots = Array.isArray(st.slots) ? st.slots : [];
@@ -235,18 +240,13 @@
   }
   function buildProcAndT2Card() {
     const initTip = "Определение поддержки Windows 11 Build 20348+…";
-    const selProc = makeSelect("fw3-pl-proc", [["", "Вся система (системный звук)"]], { "aria-describedby": "fw3-pl-hint", title: initTip });
-    selProc.disabled = true;
+    const selProc = makeSelect("fw3-pl-proc", [["", "Вся система (системный звук)"]], { "aria-describedby": "fw3-pl-hint", title: initTip }); selProc.disabled = true;
     selProc.addEventListener("blur", () => { if (pendingProcState) { const s = pendingProcState; pendingProcState = null; populateProcessOptions(s.procs, s.preferredPid, s.preferredExe); } });
-    const chkTree = el("input", { id: "fw3-pl-tree", type: "checkbox", title: initTip, "aria-describedby": "fw3-pl-hint" });
-    chkTree.checked = true; chkTree.disabled = true;
-    const chkAuto = el("input", { id: "fw3-pl-autofollow", type: "checkbox", title: initTip });
-    chkAuto.disabled = true;
+    const chkTree = el("input", { id: "fw3-pl-tree", type: "checkbox", title: initTip, "aria-describedby": "fw3-pl-hint" }); chkTree.checked = true; chkTree.disabled = true;
+    const chkAuto = el("input", { id: "fw3-pl-autofollow", type: "checkbox", title: initTip }); chkAuto.disabled = true;
     const btnRefresh = el("button", { id: "btn-fw3-pl-refresh", type: "button", className: "btn btn-secondary btn-xs", textContent: "Обновить список" });
-    const btnApplyPl = el("button", { id: "btn-fw3-pl-apply", type: "button", className: "btn btn-primary btn-xs", title: initTip, "aria-describedby": "fw3-pl-hint", textContent: "Применить источник" });
-    btnApplyPl.disabled = true;
-    const selT2 = makeSelect("fw3-t2-mode", T2_MODES);
-    const btnT2Save = el("button", { id: "btn-fw3-t2-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить DSP T2" });
+    const btnApplyPl = el("button", { id: "btn-fw3-pl-apply", type: "button", className: "btn btn-primary btn-xs", title: initTip, "aria-describedby": "fw3-pl-hint", textContent: "Применить источник" }); btnApplyPl.disabled = true;
+    const selT2 = makeSelect("fw3-t2-mode", T2_MODES), btnT2Save = el("button", { id: "btn-fw3-t2-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить DSP T2" });
     const t2Grid = el("div", { className: "form-grid" }, [
       el("label", { for: "fw3-t2-mode", className: "field-wide" }, [document.createTextNode("Режим обработки аудио-хаптики"), selT2]),
       makeSlider("fw3-t2-duck", "lbl-fw3-t2-duck", "Подавление диалогов (Center-Duck)", 0, 1, 0.65, "0.05"),
@@ -293,10 +293,8 @@
   }
   // --- T4: TRIGGER-SYNC VCM MICRO-DETENTS ---
   function renderDetents(raw, forceSync = false) {
-    const st = unwrap(raw, "trigger_detents");
-    if (!st || typeof st !== "object") return;
-    detGuard.last = st;
-    const cfg = st.config || {}, enabled = Boolean(st.enabled !== undefined ? st.enabled : cfg.enabled);
+    const st = unwrap(raw, "trigger_detents"); if (!st || typeof st !== "object") return;
+    detGuard.last = st; const cfg = st.config || {}, enabled = Boolean(st.enabled !== undefined ? st.enabled : cfg.enabled);
     setBadge("fw3-det-state-badge", enabled ? "Активен" : "Выкл (Opt-in)", enabled ? "badge badge-ok" : "badge badge-info");
     window.DSB.setText($("fw3-det-l2-clicks"), intOr(st.left_clicks, 0)); window.DSB.setText($("fw3-det-r2-clicks"), intOr(st.right_clicks, 0));
     if (!forceSync && (detGuard.dirty || detGuard.inFlight > 0)) return;
@@ -309,8 +307,7 @@
   }
   function buildDetentsCard() {
     const chkEnabled = el("input", { id: "fw3-det-enabled", type: "checkbox" }), selPreset = makeSelect("fw3-det-preset", DETENT_PRESETS);
-    const chkRelease = el("input", { id: "fw3-det-release", type: "checkbox" });
-    const chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
+    const chkRelease = el("input", { id: "fw3-det-release", type: "checkbox" }), chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
     wireAdsToggle(chkAds);
     const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить щелчки" });
     const grid = el("div", { className: "form-grid" }, [
@@ -346,17 +343,19 @@
     ]);
   }
   // --- F8-WIRETAP: LIVE ARBITRATION / HID-DIFF / DSX-PACKET INSPECTOR ---
-  const isDsxTabVisible = () => { const t = $("tab-dsx"); return !t || !t.hidden; };
+  const isDsxTabVisible = () => {
+    if (document.hidden) return false;
+    const de = document.documentElement; if (de && de.dataset && de.dataset.uiMode === "simple") return false;
+    const t = $("tab-dsx"); return !t || (!t.hidden && t.offsetParent !== null);
+  };
   const wtCh = () => ($("fw3-wt-channel") && $("fw3-wt-channel").value) || "all";
   function renderWiretapEvents(events) {
-    const box = $("fw3-wt-log");
-    if (!box) return;
+    const box = $("fw3-wt-log"); if (!box) return;
     const valid = Array.isArray(events) ? events.filter((ev) => ev && typeof ev === "object") : [];
     if (!valid.length) {
       const msg = wtEnabled ? WT_EMPTY_ON : WT_EMPTY_OFF;
       if (box.childNodes.length === 1 && box.firstChild && box.firstChild.className === "fw3-wt-empty" && box.firstChild.textContent === msg) return;
-      box.replaceChildren(el("p", { className: "fw3-wt-empty", textContent: msg }));
-      return;
+      box.replaceChildren(el("p", { className: "fw3-wt-empty", textContent: msg })); return;
     }
     box.replaceChildren(...valid.slice().reverse().map((ev) => {
       const ch = WT_VALID_CH.has(ev.channel) ? ev.channel : "arbitration";
@@ -409,6 +408,7 @@
     }
   }
   function scheduleWiretapFetch(force = false) {
+    if (wtClearInFlight) return;
     if (force) wtErrCount = 0;
     if (!force && (!wtEnabled || !isDsxTabVisible() || (wtLatestSeq === wtLastFetchedSeq && wtCh() === wtLastFetchedChannel))) return;
     if (wtFetchInFlight) { wtFetchPending = true; return; }
@@ -423,8 +423,9 @@
   function renderWiretapStatus(raw, forceSync = false, skipAutoFetch = false) {
     const st = unwrap(raw, "wiretap");
     if (!st || typeof st !== "object") return;
-    wtToggleGuard.last = st; wtEnabled = Boolean(st.enabled);
+    if (forceSync || wtToggleGuard.inFlight === 0) { wtToggleGuard.last = st; wtEnabled = Boolean(st.enabled); }
     const buf = intOr(st.buffered_count ?? st.captured_count, 0), seq = intOr(st.latest_seq ?? st.seq, 0);
+    if (wtClearInFlight && !forceSync) return;
     wtBufferedCount = buf; wtLatestSeq = seq;
     window.DSB.setText($("fw3-wt-buf"), buf); window.DSB.setText($("fw3-wt-seq"), seq); window.DSB.setText($("fw3-wt-drop"), intOr(st.dropped_total, 0));
     if (forceSync || wtToggleGuard.inFlight === 0) syncCheckbox("fw3-wt-enabled", wtEnabled, forceSync ? null : document.activeElement);
@@ -441,7 +442,11 @@
       try {
         const res = await window.DSB.apiJson("/api/wiretap/config", "POST", { enabled: nextVal });
         wtToggleGuard.inFlight = Math.max(0, wtToggleGuard.inFlight - 1);
-        renderWiretapStatus(res, wtToggleGuard.inFlight === 0 && wtToggleGuard.editGen === gen, true);
+        if (wtToggleGuard.editGen !== gen) {
+          if (wtToggleGuard.inFlight === 0 && wtToggleGuard.last) renderWiretapStatus(wtToggleGuard.last, true, true);
+          return;
+        }
+        renderWiretapStatus(res, true, true);
         if (nextVal && isDsxTabVisible()) scheduleWiretapFetch(true);
         window.DSB.showAlert(`F8-Wiretap ${nextVal ? "включён" : "выключен"}.`);
       } catch (err) {
@@ -456,13 +461,20 @@
       wtErrCount = 0; fetchWiretapEvents().catch((e) => window.DSB.showAlert(e.message || String(e), "error"));
     });
     btnRefresh.addEventListener("click", window.DSB.safeButtonAction(btnRefresh, () => { wtErrCount = 0; return fetchWiretapEvents(); }));
-    btnClear.addEventListener("click", window.DSB.safeButtonAction(btnClear, async () => {
-      wtFetchGen += 1; wtErrCount = 0;
+    const runWtClear = window.DSB.safeButtonAction(btnClear, async () => {
+      wtClearInFlight = true; wtFetchGen += 1; wtErrCount = 0;
       if (wtCooldownTimer !== null) { clearTimeout(wtCooldownTimer); wtCooldownTimer = null; }
-      renderWiretapStatus(await window.DSB.apiJson("/api/wiretap/clear", "POST", {}), false, true);
-      wtBufferedCount = 0; wtLastFetchedSeq = wtLatestSeq; renderWiretapEvents([]);
-      window.DSB.showAlert("Буфер событий F8-Wiretap очищен.");
-    }));
+      try {
+        const res = await window.DSB.apiJson("/api/wiretap/clear", "POST", {});
+        wtFetchGen += 1; wtClearInFlight = false;
+        renderWiretapStatus(res, true, true);
+        wtBufferedCount = 0; wtLastFetchedSeq = wtLatestSeq; renderWiretapEvents([]);
+        window.DSB.showAlert("Буфер событий F8-Wiretap очищен.");
+      } finally { wtClearInFlight = false; }
+    });
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.armInlineConfirm === "function") {
+      window.DSB_WIDGETS.armInlineConfirm(btnClear, { confirmText: "Точно очистить?", onConfirm: runWtClear });
+    } else { btnClear.addEventListener("click", runWtClear); }
     return el("article", { id: "fw3-wiretap-card", className: "card fw3-card mt-1" }, [
       cardHead("Инспектор пакетов F8-Wiretap (арбитраж, HID и DSX)", [
         el("span", { className: "badge badge-ok", textContent: "Только чтение · Zero-PII" }),
@@ -486,26 +498,20 @@
   function wireAdsToggle(chkAds) {
     if (!chkAds) return;
     chkAds.addEventListener("change", async () => {
-      const desired = Boolean(chkAds.checked);
-      const gen = ++adsGuard.editGen;
-      adsGuard.inFlight += 1;
+      const desired = Boolean(chkAds.checked), gen = ++adsGuard.editGen; adsGuard.inFlight += 1;
       try {
         const res = await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: desired });
         if (adsGuard.editGen !== gen) return;
-        const rt = unwrap(res, "reactive_triggers");
-        if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled;
+        const rt = unwrap(res, "reactive_triggers"); if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled;
         window.DSB.showAlert(`ADS L2→R2 ${chkAds.checked ? "включён" : "выключен"}.`);
       } catch (err) {
         if (adsGuard.editGen === gen) chkAds.checked = !desired;
         window.DSB.showAlert(err.message || String(err), "error");
-      } finally {
-        adsGuard.inFlight = Math.max(0, adsGuard.inFlight - 1);
-      }
+      } finally { adsGuard.inFlight = Math.max(0, adsGuard.inFlight - 1); }
     });
   }
   function handleSnapshot(evt) {
-    const snap = evt && evt.detail;
-    if (!snap) return;
+    const snap = evt && evt.detail; if (!snap) return;
     if (Array.isArray(snap.profiles) && snap.profiles.length) populateProfileOptions(snap.profiles);
     if (snap.multi_pad) renderMultiPad(snap.multi_pad);
     if (snap.process_loopback) renderProcessLoopback(snap.process_loopback);
@@ -514,10 +520,7 @@
     if (snap.reactive_triggers && adsGuard.inFlight === 0) syncCheckbox("fw3-ads-enabled", snap.reactive_triggers.enabled === true, document.activeElement);
     if (snap.wiretap) renderWiretapStatus(snap.wiretap);
   }
-  window.DSB_PRO_LAB = {
-    update: (snap) => handleSnapshot({ detail: snap }),
-    guardedPost,
-  };
+  window.DSB_PRO_LAB = { update: (snap) => handleSnapshot({ detail: snap }), guardedPost };
   const mountCard = (hostId, cardId, card) => { const h = $(hostId); if (!h) return; const ex = $(cardId); if (ex) ex.replaceWith(card); else h.append(card); };
   function bootProLab() {
     if (!window.DSB) return;
@@ -530,9 +533,7 @@
       if (!row) { row = el("div", { id: "fw3-audio-row", className: "grid-2 mt-1" }); audioTab.append(row); }
       row.replaceChildren(buildProcAndT2Card(), buildDetentsCard());
       if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(row);
-    } else {
-      wireAdsToggle($("fw3-ads-enabled"));
-    }
+    } else wireAdsToggle($("fw3-ads-enabled"));
     mountCard("tab-dsx", "fw3-wiretap-card", buildWiretapCard());
     if (audioTab || $("tab-overview") || $("tab-dsx")) {
       if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) populateProfileOptions(window.DSB.profiles);
@@ -547,9 +548,9 @@
     }
     window.addEventListener("dsb:profiles-loaded", (evt) => populateProfileOptions((evt && evt.detail) || window.DSB.profiles));
     window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "dsx") scheduleWiretapFetch(false); });
+    if (typeof document.addEventListener === "function") document.addEventListener("visibilitychange", () => { if (isDsxTabVisible()) scheduleWiretapFetch(false); });
     window.addEventListener("dsb:snapshot", handleSnapshot);
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   }
-  if (document.readyState === "interactive" || document.readyState === "complete") bootProLab();
-  else window.addEventListener("DOMContentLoaded", bootProLab);
+  if (document.readyState === "interactive" || document.readyState === "complete") bootProLab(); else window.addEventListener("DOMContentLoaded", bootProLab);
 })();

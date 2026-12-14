@@ -5,33 +5,13 @@ const LOOPBACK_MODE_LABELS = {
   process_loopback: "Захват процесса",
   system_loopback_fallback: "Системный звук",
 };
-const MOCK_THROTTLE_MS = 45;
-const WS_BASE_BACKOFF_MS = 500;
-const WS_MAX_BACKOFF_MS = 15000;
-const ALERT_INFO_TTL_MS = 4500;
-let csrfTokenPromise = null;
-let alertAutoTimer = null;
-let alertPaused = false;
-let alertCurrentKind = "info";
-let profilesReqCache = null;
-let modCatalogReqCache = null;
-let wsReconnectTimer = null;
-let wsReconnectAttempt = 0;
-let wsHasConnectedOnce = false;
-let wsTelemetryEpoch = 0;
-let lastConnected = null;
-let lastConnMode = null;
-let lastIsMock = true;
-let policyInFlight = 0;
-let policyGen = 0;
-let mockInFlight = false;
-let mockPending = false;
-let mockThrottleTimer = null;
-let lastMockSentAt = 0;
-let lastCurveKey = "";
-let lastAppliedCurves = { left: Array(10).fill(0), right: Array(10).fill(0) };
-let lastLiveTriggers = { l2: 0, r2: 0 };
-let localTriggerPreview = null;
+const MOCK_THROTTLE_MS = 45, WS_BASE_BACKOFF_MS = 500, WS_MAX_BACKOFF_MS = 15000, ALERT_INFO_TTL_MS = 4500;
+let csrfTokenPromise = null, alertAutoTimer = null, alertPaused = false, alertCurrentKind = "info";
+let profilesReqCache = null, modCatalogReqCache = null, wsReconnectTimer = null, wsReconnectAttempt = 0, wsHasConnectedOnce = false, wsTelemetryEpoch = 0;
+let lastConnected = null, lastConnMode = null, lastIsMock = true, lastManualPause = false, lastLiveHapRunning = false, lastBatAnnounceKey = "";
+let policyInFlight = 0, policyGen = 0, mockInFlight = false, mockPending = false, mockThrottleTimer = null, lastMockSentAt = 0;
+let lastCurveKey = "", lastAppliedCurves = { left: Array(10).fill(0), right: Array(10).fill(0) }, lastLiveTriggers = { l2: 0, r2: 0 }, localTriggerPreview = null;
+const toastItems = [];
 function finiteNum(val, fallback = 0) {
   if (val === null || val === undefined || val === "" || typeof val === "boolean") return fallback;
   const n = Number(val);
@@ -39,26 +19,53 @@ function finiteNum(val, fallback = 0) {
 }
 const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
 const isSimpleUiMode = () => Boolean(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple");
+const i18nTxt = (raw) => (window.DSB_I18N && typeof window.DSB_I18N.getLang === "function" && window.DSB_I18N.getLang() === "en" && typeof window.DSB_I18N.t === "function" ? window.DSB_I18N.t(raw) : raw);
 function setText(el, value) {
   if (!el) return;
-  const next = String(value);
+  const raw = String(value);
+  el._dsbRawText = raw;
+  const next = i18nTxt(raw);
   if (el.textContent !== next) el.textContent = next;
 }
-function setClass(el, cls) {
-  if (el && el.className !== cls) el.className = cls;
-}
+function setClass(el, cls) { if (el && el.className !== cls) el.className = cls; }
 function setAttr(el, name, value) {
   if (!el) return;
-  const next = String(value);
+  const raw = String(value);
+  const next = (name === "aria-label" || name === "title" || name === "placeholder") ? i18nTxt(raw) : raw;
   if (el.getAttribute(name) !== next) el.setAttribute(name, next);
 }
-function clearAlertTimer() {
-  if (alertAutoTimer !== null) { clearTimeout(alertAutoTimer); alertAutoTimer = null; }
+function announceLive(message, level = "polite") {
+  const txt = i18nTxt(String(message || "").trim());
+  const node = $(level === "assertive" ? "dsb-live-assertive" : "dsb-live-polite");
+  if (!node || !txt) return;
+  if (node.textContent === txt) {
+    node.textContent = "";
+    const push = () => { node.textContent = txt; };
+    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(push); else push();
+  } else node.textContent = txt;
 }
-function scheduleAlertAutoDismiss() {
+function clearAlertTimer() { if (alertAutoTimer !== null) { clearTimeout(alertAutoTimer); alertAutoTimer = null; } }
+function scheduleAlertAutoDismiss(ttl = ALERT_INFO_TTL_MS) {
   clearAlertTimer();
   if (alertCurrentKind !== "info" || alertPaused) return;
-  alertAutoTimer = setTimeout(() => { alertAutoTimer = null; dismissAlert(); }, ALERT_INFO_TTL_MS);
+  alertAutoTimer = setTimeout(() => { alertAutoTimer = null; dismissAlert(); }, ttl);
+}
+function renderToastStack() {
+  const host = $("dsb-toast-stack");
+  if (!host || typeof document.createElement !== "function") return;
+  host.replaceChildren();
+  toastItems.slice(-3).forEach((item) => {
+    const row = document.createElement("div");
+    row.className = `dsb-toast-item ${item.kind === "error" ? "alert-error" : item.kind === "warn" ? "alert-warn" : ""}`.trim();
+    const sp = document.createElement("span"); sp.textContent = i18nTxt(item.text); row.append(sp);
+    if (item.onUndo) {
+      const ub = document.createElement("button");
+      Object.assign(ub, { type: "button", className: "btn btn-secondary btn-xs dsb-toast-undo", textContent: i18nTxt(item.undoLabel || "Отменить") });
+      ub.addEventListener("click", async () => { const fn = item.onUndo; item.onUndo = null; const idx = toastItems.indexOf(item); if (idx >= 0) toastItems.splice(idx, 1); renderToastStack(); try { await fn(); } catch (e) { showAlert(e.message || String(e), "error"); } });
+      row.append(ub);
+    }
+    host.append(row);
+  });
 }
 function dismissAlert() {
   clearAlertTimer();
@@ -67,174 +74,127 @@ function dismissAlert() {
   const hadFocus = typeof el.contains === "function" && el.contains(document.activeElement);
   el.classList.add("hidden");
   setText($("banner-alert-text"), "");
+  const oldUndo = el.querySelector && el.querySelector(".dsb-toast-undo");
+  if (oldUndo) oldUndo.remove();
   if (!hadFocus) return;
   const tabEl = typeof document.querySelector === "function" ? document.querySelector('[role="tab"][aria-selected="true"]') : null;
   const tgt = (tabEl && tabEl.offsetParent !== null) ? tabEl : ($("easy-mode-simple") && $("easy-mode-simple").offsetParent !== null ? $("easy-mode-simple") : $("main-content"));
   if (tgt && typeof tgt.focus === "function") tgt.focus();
 }
-function showAlert(message, kind = "info") {
+function showAlert(message, kind = "info", opts = null) {
   const el = $("banner-alert");
-  if (!el) return;
   const txt = kind === "error" && window.DSB_RU && typeof window.DSB_RU.translateError === "function"
     ? window.DSB_RU.translateError(message) : String(message || "");
+  announceLive(txt, kind === "error" ? "assertive" : "polite");
+  if (!el) return;
   alertCurrentKind = kind;
   const cls = `alert ${kind === "error" ? "alert-error" : kind === "warn" ? "alert-warn" : ""}`.trim();
   setClass(el, cls);
-  setAttr(el, "role", kind === "error" ? "alert" : "status");
-  setAttr(el, "aria-live", kind === "error" ? "assertive" : "polite");
+  setAttr(el, "data-alert-kind", kind);
   setText($("banner-alert-text") || el, txt);
-  if (kind === "info") scheduleAlertAutoDismiss(); else clearAlertTimer();
+  const oldUndo = el.querySelector && el.querySelector(".dsb-toast-undo");
+  if (oldUndo) oldUndo.remove();
+  const hasUndo = opts && typeof opts.onUndo === "function";
+  if (hasUndo && typeof document.createElement === "function") {
+    const uBtn = document.createElement("button");
+    Object.assign(uBtn, { type: "button", className: "btn btn-secondary btn-xs dsb-toast-undo", textContent: i18nTxt(opts.undoLabel || "Отменить") });
+    uBtn.addEventListener("click", async () => { dismissAlert(); try { await opts.onUndo(); } catch (e) { showAlert(e.message || String(e), "error"); } });
+    const closeB = $("btn-dismiss-alert");
+    if (closeB && closeB.parentNode === el) el.insertBefore(uBtn, closeB); else el.append(uBtn);
+  }
+  const entry = { text: txt, kind, onUndo: hasUndo ? opts.onUndo : null, undoLabel: opts && opts.undoLabel };
+  toastItems.push(entry); while (toastItems.length > 3) toastItems.shift();
+  renderToastStack();
+  const ttl = (opts && opts.ttlMs) || (hasUndo ? 5500 : ALERT_INFO_TTL_MS);
+  if (kind === "info") {
+    scheduleAlertAutoDismiss(ttl);
+    setTimeout(() => { const i = toastItems.indexOf(entry); if (i >= 0) { toastItems.splice(i, 1); renderToastStack(); } }, ttl);
+  } else clearAlertTimer();
 }
 async function parseJsonResponse(resp) {
   const ct = (resp.headers.get("content-type") || "").toLowerCase();
   if (!ct.includes("application/json")) {
     const text = (await resp.text()).trim();
-    if (!resp.ok) {
-      throw new Error(text ? `HTTP ${resp.status}: ${text.slice(0, 140)}` : `HTTP ${resp.status}`);
-    }
-    throw new Error(`Unexpected non-JSON response (HTTP ${resp.status})`);
+    throw new Error(!resp.ok ? (text ? `HTTP ${resp.status}: ${text.slice(0, 140)}` : `HTTP ${resp.status}`) : `Unexpected non-JSON response (HTTP ${resp.status})`);
   }
   let payload = null;
-  try {
-    payload = await resp.json();
-  } catch (_err) {
-    throw new Error(`Invalid JSON response (HTTP ${resp.status})`);
-  }
+  try { payload = await resp.json(); } catch (_err) { throw new Error(`Invalid JSON response (HTTP ${resp.status})`); }
   if (!resp.ok || !payload || !payload.ok) {
-    const rawErr = (payload && payload.error) || `HTTP ${resp.status}`;
-    const errCode = (payload && payload.error_code) || "";
-    const msg = window.DSB_RU && typeof window.DSB_RU.translateError === "function"
-      ? window.DSB_RU.translateError(rawErr, errCode) : rawErr;
-    const err = new Error(msg);
-    err.errorCode = errCode;
-    err.status = resp.status;
-    throw err;
+    const rawErr = (payload && payload.error) || `HTTP ${resp.status}`, errCode = (payload && payload.error_code) || "";
+    const msg = window.DSB_RU && typeof window.DSB_RU.translateError === "function" ? window.DSB_RU.translateError(rawErr, errCode) : rawErr;
+    const err = new Error(msg); err.errorCode = errCode; err.status = resp.status; throw err;
   }
   return payload;
 }
-const LOCAL_FETCH_TIMEOUT_MS = 12000;
-const EXTERNAL_FETCH_TIMEOUT_MS = 55000;
-function fetchTimeoutForUrl(url) {
-  const s = String(url || "");
-  if (/\/api\/(catalog\/sync|mods\/(download|smart-install|install|install-bundle|upload-zip))/.test(s)) {
-    return EXTERNAL_FETCH_TIMEOUT_MS;
-  }
-  return LOCAL_FETCH_TIMEOUT_MS;
-}
+const LOCAL_FETCH_TIMEOUT_MS = 12000, EXTERNAL_FETCH_TIMEOUT_MS = 55000;
+const fetchTimeoutForUrl = (url) => (/\/api\/(catalog\/sync|mods\/(download|smart-install|install|install-bundle|upload-zip))/.test(String(url || "")) ? EXTERNAL_FETCH_TIMEOUT_MS : LOCAL_FETCH_TIMEOUT_MS);
 async function fetchWithTimeout(url, options = {}, timeoutMs = null) {
   const limit = timeoutMs || fetchTimeoutForUrl(url);
   if (typeof AbortController !== "function") return fetch(url, options);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), limit);
-  try {
-    return await fetch(url, { ...options, signal: ctrl.signal });
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      const te = new Error("Превышено время ожидания ответа сервера.");
-      te.errorCode = "UPSTREAM_TIMEOUT";
-      throw te;
-    }
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), limit);
+  try { return await fetch(url, { ...options, signal: ctrl.signal }); } catch (err) {
+    if (err && err.name === "AbortError") { const te = new Error("Превышено время ожидания ответа сервера."); te.errorCode = "UPSTREAM_TIMEOUT"; throw te; }
     throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+  } finally { clearTimeout(timer); }
 }
 async function ensureCsrfToken() {
   if (window.DSB.csrfToken) return window.DSB.csrfToken;
   if (!csrfTokenPromise) {
-    const p = fetchWithTimeout("/api/state", {}, LOCAL_FETCH_TIMEOUT_MS)
-      .then((resp) => parseJsonResponse(resp))
-      .then((payload) => {
-        if (payload.data && payload.data.csrf_token) {
-          window.DSB.csrfToken = payload.data.csrf_token;
-        }
-        return window.DSB.csrfToken || "";
-      })
-      .finally(() => {
-        if (csrfTokenPromise === p) csrfTokenPromise = null;
-      });
+    const p = fetchWithTimeout("/api/state", {}, LOCAL_FETCH_TIMEOUT_MS).then((r) => parseJsonResponse(r)).then((pl) => {
+      if (pl.data && pl.data.csrf_token) window.DSB.csrfToken = pl.data.csrf_token;
+      return window.DSB.csrfToken || "";
+    }).finally(() => { if (csrfTokenPromise === p) csrfTokenPromise = null; });
     csrfTokenPromise = p;
   }
   return csrfTokenPromise;
 }
 async function fetchWithCsrf(url, buildOptions) {
-  const attempt = async () => {
-    const token = await ensureCsrfToken();
-    return fetchWithTimeout(url, buildOptions(token));
-  };
+  const attempt = async () => fetchWithTimeout(url, buildOptions(await ensureCsrfToken()));
   let resp = await attempt();
-  if (resp.status === 403) {
-    const cloneText = (await resp.clone().text()).toLowerCase();
-    if (cloneText.includes("csrf")) {
-      window.DSB.csrfToken = null;
-      resp = await attempt();
-    }
-  }
+  if (resp.status === 403 && (await resp.clone().text()).toLowerCase().includes("csrf")) { window.DSB.csrfToken = null; resp = await attempt(); }
   return parseJsonResponse(resp);
 }
 async function apiJson(url, method = "GET", body = null) {
   if (method === "GET") {
-    const resp = await fetchWithTimeout(url, { method });
-    const payload = await parseJsonResponse(resp);
-    if (url === "/api/state" && payload.data && payload.data.csrf_token) {
-      window.DSB.csrfToken = payload.data.csrf_token;
-    }
+    const payload = await parseJsonResponse(await fetchWithTimeout(url, { method }));
+    if (url === "/api/state" && payload.data && payload.data.csrf_token) window.DSB.csrfToken = payload.data.csrf_token;
     return payload.data;
   }
   const serialized = JSON.stringify(body === null ? {} : body);
-  const payload = await fetchWithCsrf(url, (token) => {
-    const headers = { "Content-Type": "application/json" };
-    if (token) headers["X-CSRF-Token"] = token;
-    return { method, headers, body: serialized };
-  });
-  return payload.data;
+  return (await fetchWithCsrf(url, (token) => ({ method, headers: token ? { "Content-Type": "application/json", "X-CSRF-Token": token } : { "Content-Type": "application/json" }, body: serialized }))).data;
 }
 function getProfilesCached(force = false) {
-  if (force || !profilesReqCache) {
-    const p = window.DSB.apiJson("/api/profiles").finally(() => {
-      if (profilesReqCache === p) profilesReqCache = null;
-    });
-    profilesReqCache = p;
-  }
+  if (force || !profilesReqCache) { const p = window.DSB.apiJson("/api/profiles").finally(() => { if (profilesReqCache === p) profilesReqCache = null; }); profilesReqCache = p; }
   return profilesReqCache;
 }
 function getModCatalogCached(force = false) {
-  if (force || !modCatalogReqCache) {
-    const p = window.DSB.apiJson("/api/mods/catalog").finally(() => {
-      if (modCatalogReqCache === p) modCatalogReqCache = null;
-    });
-    modCatalogReqCache = p;
-  }
+  if (force || !modCatalogReqCache) { const p = window.DSB.apiJson("/api/mods/catalog").finally(() => { if (modCatalogReqCache === p) modCatalogReqCache = null; }); modCatalogReqCache = p; }
   return modCatalogReqCache;
 }
 function safeButtonAction(btnOrId, fn) {
   const btn = typeof btnOrId === "string" ? $(btnOrId) : btnOrId;
-  return async () => {
+  return async (...args) => {
     if (btn && btn.disabled) return;
     const prevBtn = window.DSB._lastActionBtn || null;
     if (btn) {
-      window.DSB._lastActionBtn = btn;
-      btn.disabled = true;
-      setAttr(btn, "aria-busy", "true");
-      setAttr(btn, "data-busy", "true");
+      if (btn._doneTimer) { clearTimeout(btn._doneTimer); btn._doneTimer = null; }
+      if (typeof btn.removeAttribute === "function") btn.removeAttribute("data-state");
+      window.DSB._lastActionBtn = btn; btn.disabled = true;
+      setAttr(btn, "aria-busy", "true"); setAttr(btn, "data-busy", "true");
     }
     let ok = false;
     try {
-      await fn();
-      ok = true;
+      const outcome = await fn(...args);
+      ok = outcome !== false;
     } catch (err) {
       const msg = window.DSB_RU && typeof window.DSB_RU.translateError === "function"
         ? window.DSB_RU.translateError(err) : (err.message || String(err));
       showAlert(msg, "error");
     } finally {
       if (btn) {
-        if (typeof btn.removeAttribute === "function") {
-          btn.removeAttribute("aria-busy");
-          btn.removeAttribute("data-busy");
-        }
-        const keepOff =
-          (btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock) ||
-          (typeof window.DSB.shouldKeepDisabled === "function" && Boolean(window.DSB.shouldKeepDisabled(btn)));
+        if (typeof btn.removeAttribute === "function") { btn.removeAttribute("aria-busy"); btn.removeAttribute("data-busy"); }
+        const keepOff = (btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock)
+          || (typeof window.DSB.shouldKeepDisabled === "function" && Boolean(window.DSB.shouldKeepDisabled(btn)));
         btn.disabled = keepOff;
         const pendingFocus = window.DSB._pendingFocusReturn === btn;
         if (pendingFocus) window.DSB._pendingFocusReturn = null;
@@ -242,10 +202,9 @@ function safeButtonAction(btnOrId, fn) {
         if (!keepOff && wantFocus && btn.isConnected !== false && btn.offsetParent !== null && typeof btn.focus === "function") btn.focus();
         if (ok && !keepOff) {
           setAttr(btn, "data-state", "done");
-          setTimeout(() => {
-            if (typeof btn.getAttribute === "function" && btn.getAttribute("data-state") === "done" && typeof btn.removeAttribute === "function") {
-              btn.removeAttribute("data-state");
-            }
+          btn._doneTimer = setTimeout(() => {
+            btn._doneTimer = null;
+            if (typeof btn.getAttribute === "function" && btn.getAttribute("data-state") === "done" && typeof btn.removeAttribute === "function") btn.removeAttribute("data-state");
           }, 900);
         }
       }
@@ -268,9 +227,10 @@ function hexToRgb(hex) {
 }
 function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview, force = false) {
   const canvas = $("curve-canvas");
-  if (!canvas || canvas.offsetParent === null || isSimpleUiMode()) return;
+  if (!canvas || isSimpleUiMode()) return;
   const trigPanel = $("tab-triggers");
   if (!force && trigPanel && trigPanel.hidden) return;
+  if (canvas._dsbCssW !== undefined ? canvas._dsbCssW <= 0 : canvas.offsetParent === null) return;
   const lPts = Array.isArray(leftCurve) && leftCurve.length === 10 ? leftCurve : Array(10).fill(0);
   const rPts = Array.isArray(rightCurve) && rightCurve.length === 10 ? rightCurve : Array(10).fill(0);
   const fc = typeof window.DSB.isForcedColors === "function" ? window.DSB.isForcedColors() : false;
@@ -296,34 +256,26 @@ function setLocalTriggerPreview(preview) {
 }
 window.DSB = {
   presets: {}, profiles: [], games: [], mods: [], csrfToken: null, lastSnapshot: null, ws: null,
-  setText, setClass, setAttr, showAlert, dismissAlert, parseJsonResponse, ensureCsrfToken,
+  setText, setClass, setAttr, showAlert, dismissAlert, announceLive, parseJsonResponse, ensureCsrfToken,
   fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
   getProfilesCached, getModCatalogCached,
-  renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null,
-  renderSnapshot,
+  renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null, renderSnapshot,
   rerenderProSnapshot: () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot); },
 };
 window.DSB_API = {
-  apiJson, fetchWithCsrf, ensureCsrfToken, parseJsonResponse, renderSnapshot, showAlert,
+  apiJson, fetchWithCsrf, ensureCsrfToken, parseJsonResponse, renderSnapshot, showAlert, safeButtonAction, announceLive,
   isWsOpen: () => Boolean(window.DSB.ws && window.DSB.ws.readyState === WebSocket.OPEN), getLastSnapshot: () => window.DSB.lastSnapshot };
 function renderSvgController(inp, out, connected, triggerFeedback) {
-  if (window.DSB_SVG && typeof window.DSB_SVG.updateDualSenseSvg === "function") {
-    window.DSB_SVG.updateDualSenseSvg("svg", inp, out, connected, { triggerFeedback });
-    return;
-  }
-  const svg = $("ds-svg");
-  if (svg) svg.classList.toggle("disconnected", !connected);
+  if (window.DSB_SVG && typeof window.DSB_SVG.updateDualSenseSvg === "function") { window.DSB_SVG.updateDualSenseSvg("svg", inp, out, connected, { triggerFeedback }); return; }
+  const svg = $("ds-svg"); if (svg) svg.classList.toggle("disconnected", !connected);
   setAttr($("svg-l2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.l2))) / 255) * 76));
   setAttr($("svg-r2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.r2))) / 255) * 76));
   const stick = (v) => Math.max(0, Math.min(255, finiteNum(v, 128)));
-  setAttr($("svg-ls-dot"), "cx", 155 + Math.round((stick(inp.lx) - 128) / 8));
-  setAttr($("svg-ls-dot"), "cy", 160 + Math.round((stick(inp.ly) - 128) / 8));
-  setAttr($("svg-rs-dot"), "cx", 285 + Math.round((stick(inp.rx) - 128) / 8));
-  setAttr($("svg-rs-dot"), "cy", 160 + Math.round((stick(inp.ry) - 128) / 8));
+  setAttr($("svg-ls-dot"), "cx", 155 + Math.round((stick(inp.lx) - 128) / 8)); setAttr($("svg-ls-dot"), "cy", 160 + Math.round((stick(inp.ly) - 128) / 8));
+  setAttr($("svg-rs-dot"), "cx", 285 + Math.round((stick(inp.rx) - 128) / 8)); setAttr($("svg-rs-dot"), "cy", 160 + Math.round((stick(inp.ry) - 128) / 8));
   const rgb = Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3 ? out.lightbar_rgb : [0, 112, 243];
   const hexColor = rgbToHex(rgb[0], rgb[1], rgb[2]);
-  setAttr($("svg-lightbar-l"), "stroke", hexColor);
-  setAttr($("svg-lightbar-r"), "stroke", hexColor);
+  setAttr($("svg-lightbar-l"), "stroke", hexColor); setAttr($("svg-lightbar-r"), "stroke", hexColor);
   const t0 = inp.touch_0;
   if (t0 && t0.active) {
     setAttr($("svg-touch-0"), "cx", 156 + Math.round((Math.min(1919, Math.max(0, finiteNum(t0.x))) / 1919) * 128));
@@ -332,57 +284,41 @@ function renderSvgController(inp, out, connected, triggerFeedback) {
   } else setAttr($("svg-touch-0"), "opacity", "0");
 }
 function renderLiveHapticsStatus(live, standbyNoHw = false) {
-  const badge = $("live-hap-badge");
-  const errEl = $("live-hap-error");
-  if (live.pause_reason === "device_reconnecting" || live.reconnecting) {
-    setText(badge, "Переподключение"); setClass(badge, "badge badge-warn");
-  } else if (live.paused) {
-    setText(badge, `Пауза (${live.pause_reason || "yield"})`); setClass(badge, "badge badge-warn");
-  } else if (live.running) {
+  const badge = $("live-hap-badge"), errEl = $("live-hap-error");
+  if (live.pause_reason === "device_reconnecting" || live.reconnecting) { setText(badge, "Переподключение"); setClass(badge, "badge badge-warn"); }
+  else if (live.paused) { setText(badge, `Пауза (${live.pause_reason || "yield"})`); setClass(badge, "badge badge-warn"); }
+  else if (live.running) {
     const sm = standbyNoHw && String(live.sink_mode || "").toLowerCase() === "mock" ? "ожидание DualSense" : (live.sink_mode || "active");
     setText(badge, `LIVE: ${sm}`); setClass(badge, standbyNoHw ? "badge badge-warn" : "badge badge-ok");
-  } else if (live.last_error) {
-    setText(badge, "Ошибка"); setClass(badge, "badge badge-error");
-  } else {
-    setText(badge, "Остановлен"); setClass(badge, "badge badge-info");
-  }
+  } else if (live.last_error) { setText(badge, "Ошибка"); setClass(badge, "badge badge-error"); }
+  else { setText(badge, "Остановлен"); setClass(badge, "badge badge-info"); }
   if (!errEl) return;
   if (live.last_error) { setText(errEl, live.last_error); errEl.classList.remove("hidden"); }
   else if (!errEl.classList.contains("hidden")) { setText(errEl, ""); errEl.classList.add("hidden"); }
 }
 function renderAudioSnapshot(audio, standbyNoHw = false) {
-  const lb = audio.loopback || {};
-  const lbMode = lb.mode || "unknown";
-  const lbEl = $("loopback-badge");
-  setText(lbEl, LOOPBACK_MODE_LABELS[lbMode] || lbMode);
-  setAttr(lbEl, "title", lbMode);
-  setAttr(lbEl, "data-mode", lbMode);
+  const lb = audio.loopback || {}, lbMode = lb.mode || "unknown", lbEl = $("loopback-badge");
+  setText(lbEl, LOOPBACK_MODE_LABELS[lbMode] || lbMode); setAttr(lbEl, "title", lbMode); setAttr(lbEl, "data-mode", lbMode);
   const warnEl = $("loopback-warning");
-  if (warnEl) {
-    if (lb.warning) {
-      setText(warnEl, lb.warning);
-      warnEl.classList.remove("hidden");
-    } else if (!warnEl.classList.contains("hidden")) {
-      warnEl.classList.add("hidden");
-    }
-  }
+  if (warnEl) { if (lb.warning) { setText(warnEl, lb.warning); warnEl.classList.remove("hidden"); } else if (!warnEl.classList.contains("hidden")) warnEl.classList.add("hidden"); }
   const vcm = Array.isArray(audio.vcm_rms) ? audio.vcm_rms : [0, 0];
-  setText($("m-vcm-l"), finiteNum(vcm[0]).toFixed(3));
-  setText($("m-vcm-r"), finiteNum(vcm[1]).toFixed(3));
+  setText($("m-vcm-l"), finiteNum(vcm[0]).toFixed(3)); setText($("m-vcm-r"), finiteNum(vcm[1]).toFixed(3));
   if (audio.last_bt_tlv_0x12_hex) setText($("bt-tlv-hex"), audio.last_bt_tlv_0x12_hex);
   const live = audio.live_haptics || {};
   renderLiveHapticsStatus(live, standbyNoHw);
-  const rmsL = Math.max(0, finiteNum(live.rms_left));
-  const rmsR = Math.max(0, finiteNum(live.rms_right));
-  setText($("m-live-l"), rmsL.toFixed(3));
-  setText($("m-live-r"), rmsR.toFixed(3));
-  const cL = Math.min(1, rmsL);
-  const cR = Math.min(1, rmsR);
-  const mL = $("meter-vcm-l"), mR = $("meter-vcm-r");
-  if (mL && mL.value !== cL) mL.value = cL;
-  if (mR && mR.value !== cR) mR.value = cR;
+  const rmsL = Math.max(0, finiteNum(live.rms_left)), rmsR = Math.max(0, finiteNum(live.rms_right));
+  setText($("m-live-l"), rmsL.toFixed(3)); setText($("m-live-r"), rmsR.toFixed(3));
+  const mL = $("meter-vcm-l"), mR = $("meter-vcm-r"), cL = Math.min(1, rmsL), cR = Math.min(1, rmsR);
+  if (mL && mL.value !== cL) mL.value = cL; if (mR && mR.value !== cR) mR.value = cR;
   setText($("m-live-frames"), live.frames_processed || 0);
   setText($("m-live-bt"), live.bt_packets_sent || 0);
+  lastLiveHapRunning = Boolean(live.running);
+  const ovHapBtn = $("btn-overview-live-haptics");
+  if (ovHapBtn) {
+    setAttr(ovHapBtn, "aria-pressed", String(lastLiveHapRunning));
+    setText(ovHapBtn, lastLiveHapRunning ? "🎵 Хаптика: Вкл" : "🎵 Хаптика: Выкл");
+    setClass(ovHapBtn, lastLiveHapRunning ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs");
+  }
   if (!isSimpleUiMode() && window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushVcmSample === "function") {
     window.DSB_WIDGETS.pushVcmSample(rmsL, rmsR, audio.last_bt_tlv_0x12_hex || "");
   }
@@ -396,13 +332,15 @@ function renderAudioSnapshot(audio, standbyNoHw = false) {
 }
 function renderBatteryPill(inp, connected) {
   const pill = $("pill-battery");
-  if (!connected) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); return; }
+  if (!connected) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); lastBatAnnounceKey = ""; return; }
   const pct = finiteNum(inp.battery_percent, NaN), st = inp.battery_status || "discharging";
-  if (st === "error") { setText(pill, "Батарея: ошибка"); setClass(pill, "pill pill-error"); }
+  let aKey = "", aMsg = "";
+  if (st === "error") { setText(pill, "Батарея: ошибка"); setClass(pill, "pill pill-error"); aKey = "error"; aMsg = "Ошибка чтения батареи DualSense."; }
   else if (st === "unknown" || !Number.isFinite(pct)) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); }
-  else if (st === "charging") { setText(pill, `Батарея: ${Math.round(pct)}% ⚡`); setClass(pill, "pill pill-accent"); }
-  else if (st === "full") { setText(pill, `Батарея: ${Math.round(pct)}% (полная)`); setClass(pill, "pill pill-ok"); }
-  else { setText(pill, `Батарея: ${Math.round(pct)}%`); setClass(pill, pct <= 15 ? "pill pill-warn" : "pill pill-ok"); }
+  else if (st === "charging") { setText(pill, `Батарея: ${Math.round(pct)}% ⚡`); setClass(pill, "pill pill-accent"); aKey = "charging"; aMsg = `DualSense заряжается (${Math.round(pct)}%).`; }
+  else if (st === "full") { setText(pill, `Батарея: ${Math.round(pct)}% (полная)`); setClass(pill, "pill pill-ok"); aKey = "full"; aMsg = "Батарея DualSense заряжена на 100%."; }
+  else { setText(pill, `Батарея: ${Math.round(pct)}%`); setClass(pill, pct <= 15 ? "pill pill-warn" : "pill pill-ok"); if (pct <= 15) { aKey = "low"; aMsg = `Низкий заряд DualSense: ${Math.round(pct)}%.`; } else aKey = "ok"; }
+  if (aKey && aKey !== lastBatAnnounceKey) { if (lastBatAnnounceKey && aMsg) announceLive(aMsg, "polite"); lastBatAnnounceKey = aKey; }
 }
 function renderDeviceMeta(dev, snap = null) {
   const box = $("device-hw-meta");
@@ -413,7 +351,8 @@ function renderDeviceMeta(dev, snap = null) {
   if (brev && brev.bdm_revision) parts.push(`Ревизия: ${brev.bdm_revision}`);
   if (dongle && dongle.detected) {
     const fw = dongle.firmware_version ? ` v${dongle.firmware_version}` : "";
-    const rssi = Number.isFinite(Number(dongle.rssi_dbm)) ? ` · ${dongle.rssi_dbm} dBm` : "";
+    const rssiVal = finiteNum(dongle.rssi_dbm, NaN);
+    const rssi = Number.isFinite(rssiVal) ? ` · ${rssiVal} dBm` : "";
     parts.push(`DS5Dongle${fw}${rssi}`);
   }
   if (dev.mac_address) parts.push(`MAC: ${dev.mac_address}`);
@@ -463,18 +402,21 @@ function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standb
     applyOutBtn.disabled = !connected && !isMock;
   }
   const yieldPill = $("pill-yield"), yieldBadge = $("conn-yield-badge");
+  const isPaused = Boolean(manualPause || arb.manual_pause);
+  lastManualPause = isPaused;
+  if (yieldPill) setAttr(yieldPill, "aria-pressed", String(isPaused));
   if (!connected) {
-    setText(yieldPill, standbyNoHw ? "Мост: Ожидание" : "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn");
+    setText(yieldPill, standbyNoHw ? "Мост: Ожидание" : "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn pill-btn");
     setText(yieldBadge, standbyNoHw ? "Ожидание" : "Отключён"); setClass(yieldBadge, "badge badge-warn");
-  } else if (manualPause || arb.manual_pause) {
-    setText(yieldPill, "Мост: Пауза"); setClass(yieldPill, "pill pill-warn");
+  } else if (isPaused) {
+    setText(yieldPill, "Мост: Пауза"); setClass(yieldPill, "pill pill-warn pill-btn");
     setText(yieldBadge, "Пауза (вручную)"); setClass(yieldBadge, "badge badge-warn");
   } else if (arb.yield_active) {
     const lbl = `Уступка: ${arb.yield_reason || "native"}`;
-    setText(yieldPill, lbl); setClass(yieldPill, "pill pill-warn");
+    setText(yieldPill, lbl); setClass(yieldPill, "pill pill-warn pill-btn");
     setText(yieldBadge, lbl); setClass(yieldBadge, "badge badge-warn");
   } else {
-    setText(yieldPill, "Мост: Активен"); setClass(yieldPill, "pill pill-ok");
+    setText(yieldPill, "Мост: Активен"); setClass(yieldPill, "pill pill-ok pill-btn");
     setText(yieldBadge, `Активный мост (${connMode.toUpperCase()})`); setClass(yieldBadge, "badge badge-ok");
   }
 }
@@ -612,7 +554,7 @@ function wireTabNavigation() {
       panel.classList.toggle("active", active);
       panel.hidden = !active;
     });
-    dismissAlert();
+    if (alertCurrentKind === "info") dismissAlert();
     if (target === "triggers") {
       drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview, true);
     }
@@ -684,11 +626,39 @@ function wireConnectionAndOutputControls() {
     showAlert("Rumble остановлен.");
   }));
   on("btn-clear-manual", "click", safeButtonAction("btn-clear-manual", async () => {
+    const prevOut = window.DSB.lastSnapshot && window.DSB.lastSnapshot.output ? { ...window.DSB.lastSnapshot.output } : null;
     await apiJson("/api/output", "POST", { clear_override: true });
     if (typeof window.DSB.clearDirtyControls === "function") window.DSB.clearDirtyControls("output");
     const fresh = await apiJson("/api/state").catch(() => null);
     if (fresh) { renderSnapshot(fresh); if (typeof window.DSB.syncOutputControls === "function") window.DSB.syncOutputControls(fresh.output || {}); }
-    showAlert("Manual-переопределения очищены.");
+    showAlert("Manual-переопределения очищены.", "info", prevOut ? {
+      undoLabel: "Отменить",
+      onUndo: async () => {
+        await apiJson("/api/output", "POST", { lightbar_rgb: prevOut.lightbar_rgb || [0, 112, 243], motor_left: prevOut.rumble_left || 0, motor_right: prevOut.rumble_right || 0, player_leds: prevOut.player_leds ?? 1, mute_led: prevOut.mute_led ?? 0 });
+        showAlert("Ручной слой восстановлен.");
+      },
+    } : null);
+  }));
+  on("pill-yield", "click", safeButtonAction("pill-yield", async () => {
+    const nextPaused = !lastManualPause;
+    const res = await apiJson("/api/bridge/pause", "POST", { paused: nextPaused });
+    lastManualPause = Boolean(res && typeof res.paused === "boolean" ? res.paused : nextPaused);
+    if (res && res.state) renderSnapshot(res.state);
+    else if (window.DSB.lastSnapshot) renderSnapshot({ ...window.DSB.lastSnapshot, manual_pause: lastManualPause });
+    showAlert(lastManualPause ? "Мост поставлен на паузу." : "Работа моста возобновлена.");
+  }));
+  on("btn-panic-stop", "click", safeButtonAction("btn-panic-stop", async () => {
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.runPanicReset === "function") await window.DSB_WIDGETS.runPanicReset();
+  }));
+  on("btn-overview-live-haptics", "click", safeButtonAction("btn-overview-live-haptics", async () => {
+    if (lastLiveHapRunning) {
+      await apiJson("/api/audio/live/stop", "POST", {});
+      lastLiveHapRunning = false; showAlert("Live Audio-to-Haptics остановлен.");
+    } else {
+      await apiJson("/api/audio/live/start", "POST", { sink_mode: "auto" });
+      lastLiveHapRunning = true; showAlert("Live Audio-to-Haptics запущен.");
+    }
+    if (window.DSB.lastSnapshot) renderSnapshot({ ...window.DSB.lastSnapshot, audio: { ...(window.DSB.lastSnapshot.audio || {}), live_haptics: { ...((window.DSB.lastSnapshot.audio && window.DSB.lastSnapshot.audio.live_haptics) || {}), running: lastLiveHapRunning } } });
   }));
   ["mock-l2", "mock-r2", "mock-lx", "mock-ly"].forEach((id) => on(id, "input", scheduleMockSend));
 }
@@ -755,14 +725,18 @@ function wireCoreControls() {
     const a = $("banner-alert");
     if (a && !a.classList.contains("hidden")) dismissAlert();
   });
-  on("btn-obs-hud-quick", "click", () => {
-    const t = $("tab-btn-guide"); if (t) t.click();
-    setTimeout(() => { const b = $("obs-url-builder"); if (b && typeof b.scrollIntoView === "function") b.scrollIntoView({ block: "nearest" }); }, 60);
-  });
-  on("btn-health-lab-quick", "click", () => {
-    const t = $("tab-btn-doctor"); if (t) t.click();
-    setTimeout(() => { const c = $("fw2-health-card"); if (c && typeof c.scrollIntoView === "function") c.scrollIntoView({ block: "nearest" }); }, 60);
-  });
+  const focusQuickTarget = (tabId, cardId) => {
+    const t = $(tabId); if (t) t.click();
+    const tgt = $(cardId) || $(tabId);
+    if (tgt) {
+      const head = (tgt.querySelector && tgt.querySelector("h2, h3, button, select, input")) || tgt;
+      if (!head.hasAttribute("tabindex") && !/^(BUTTON|INPUT|SELECT|A|TEXTAREA)$/.test(head.tagName)) head.setAttribute("tabindex", "-1");
+      if (typeof head.focus === "function") head.focus();
+      if (typeof tgt.scrollIntoView === "function") tgt.scrollIntoView({ block: "nearest" });
+    }
+  };
+  on("btn-obs-hud-quick", "click", () => focusQuickTarget("tab-btn-guide", "obs-url-builder"));
+  on("btn-health-lab-quick", "click", () => focusQuickTarget("tab-btn-doctor", "fw2-health-card"));
   [
     ["inp-rumble-l", "lbl-rumble-l"], ["inp-rumble-r", "lbl-rumble-r"], ["inp-pled", "lbl-pled"],
     ["mock-l2", "lbl-mock-l2"], ["mock-r2", "lbl-mock-r2"], ["mock-lx", "lbl-mock-lx"],
@@ -780,6 +754,7 @@ function wireCoreControls() {
     if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
   window.addEventListener("dsb:theme-change", () => { lastCurveKey = ""; drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview); });
+  window.addEventListener("dsb:lang-change", () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot); });
   window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro" && window.DSB.lastSnapshot) { lastCurveKey = ""; renderSnapshot(window.DSB.lastSnapshot); } });
   window.addEventListener("dsb:profiles-loaded", () => { if (window.DSB_WIDGETS && window.DSB.lastSnapshot && window.DSB.lastSnapshot.arbitration) window.DSB_WIDGETS.renderYieldGamesList(window.DSB.lastSnapshot.arbitration, true); });
 }

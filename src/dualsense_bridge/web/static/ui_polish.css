@@ -69,7 +69,8 @@
   }
   .btn[data-state="done"] {
     border-color: #34d399;
-    background: linear-gradient(180deg, #065f46 0%, #064e3b 100%);
+    background-color: #065f46;
+    background-image: linear-gradient(180deg, #065f46 0%, #064e3b 100%);
     color: #ffffff;
   }
 
@@ -111,6 +112,7 @@
     font-size: var(--fs-base);
     color: var(--muted);
     line-height: 1.5;
+    white-space: pre-line;
     overflow-wrap: anywhere;
   }
   .dsb-dialog-actions {
@@ -175,20 +177,30 @@
     border-color: #7c3aed;
     color: #4c1d95;
   }
-  [data-confirm-armed="true"] {
-    background-color: #991b1b;
-    background-image: linear-gradient(180deg, #b91c1c 0%, #991b1b 100%);
-    color: #ffffff;
-    border-color: #fca5a5;
-    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45);
+  .dsb-toast-stack {
+    position: fixed;
+    bottom: 4.75rem;
+    right: 1rem;
+    z-index: 44;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    max-width: min(520px, calc(100vw - 2rem));
   }
-  html[data-theme="light"] [data-confirm-armed="true"] {
-    background-color: #991b1b;
-    background-image: none;
-    color: #ffffff;
-    border-color: #7f1d1d;
-    box-shadow: 0 0 0 2px rgba(185, 28, 28, 0.35);
+  .dsb-toast-item {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    margin-bottom: 0;
+    box-shadow: 0 10px 26px rgba(2, 6, 23, 0.65);
   }
+  .dsb-toast-undo { flex-shrink: 0; }
+  .pill-btn {
+    cursor: pointer;
+    font-family: inherit;
+    transition: border-color 0.14s ease, filter 0.14s ease;
+  }
+  .pill-btn:hover { border-color: var(--accent); filter: brightness(1.08); }
   .health-reset-bar {
     margin-top: 0.75rem;
     padding-top: 0.6rem;
@@ -359,32 +371,49 @@
   html[data-theme="light"] {
     --focus-halo: rgba(255, 255, 255, 0.96);
   }
-  html[data-theme="light"] .btn-ghost:not([data-state="done"]):not(:disabled) {
+  html[data-theme="light"] .btn-ghost:not([data-state="done"]):not(:disabled):not([data-confirm-armed="true"]) {
     background: transparent;
     color: #004bb5;
     border-color: transparent;
     box-shadow: none;
   }
-  html[data-theme="light"] .btn-ghost:hover:not(:disabled):not([data-state="done"]) {
+  html[data-theme="light"] .btn-ghost:hover:not(:disabled):not([data-state="done"]):not([data-confirm-armed="true"]) {
     background: #dceafe;
     border-color: #2563eb;
     filter: none;
   }
-  html[data-theme="light"] .btn-danger-outline:not([data-state="done"]):not(:disabled) {
+  html[data-theme="light"] .btn-danger-outline:not([data-state="done"]):not(:disabled):not([data-confirm-armed="true"]) {
     background: #fef2f2;
     color: #991b1b;
     border-color: #dc2626;
     box-shadow: none;
   }
-  html[data-theme="light"] .btn-danger-outline:hover:not(:disabled):not([data-state="done"]) {
+  html[data-theme="light"] .btn-danger-outline:hover:not(:disabled):not([data-state="done"]):not([data-confirm-armed="true"]) {
     background: #fee2e2;
     border-color: #991b1b;
     filter: none;
   }
   html[data-theme="light"] .btn[data-state="done"] {
-    background: linear-gradient(180deg, #047857 0%, #065f46 100%);
+    background-color: #065f46;
+    background-image: linear-gradient(180deg, #047857 0%, #065f46 100%);
     border-color: #065f46;
     color: #ffffff;
+  }
+  [data-confirm-armed="true"],
+  .btn[data-confirm-armed="true"]:not(:disabled):not([data-state="done"]) {
+    background-color: #991b1b;
+    background-image: linear-gradient(180deg, #b91c1c 0%, #991b1b 100%);
+    color: #ffffff;
+    border-color: #fca5a5;
+    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45);
+  }
+  html[data-theme="light"] [data-confirm-armed="true"],
+  html[data-theme="light"] .btn[data-confirm-armed="true"]:not(:disabled):not([data-state="done"]) {
+    background-color: #991b1b;
+    background-image: linear-gradient(180deg, #b91c1c 0%, #7f1d1d 100%);
+    color: #ffffff;
+    border-color: #7f1d1d;
+    box-shadow: 0 0 0 2px rgba(185, 28, 28, 0.35);
   }
   html[data-theme="light"] .dsb-dialog {
     background: #ffffff;
@@ -470,13 +499,6 @@
     font-weight: 700;
     letter-spacing: 0.03em;
     white-space: nowrap;
-  }
-  #obs-url-builder .form-grid {
-    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
-  }
-  #custom-game-drawer .form-grid,
-  #custom-mod-drawer .form-grid {
-    grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
   }
   #profiles-list .list-item-head,
   #tab-overview .card-header {

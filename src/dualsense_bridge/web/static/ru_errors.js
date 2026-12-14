@@ -102,16 +102,8 @@
     USB_AFTER_BT_AUDIO_LOCKED: { title: "USB-аудио DualSense заблокировано после Bluetooth", summary: "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.", recommendation: "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows." },
     DUALSENSE_HAPTICS_ENDPOINT_HEALTH: { title: "Канал HD-вибрации DualSense приглушён в Windows", summary: "Громкость аудиоустройства Wireless Controller (DualSense) снижена или отключена (Mute), из-за чего HD-вибрация не ощущается.", recommendation: "Нажмите «Поднять громкость DualSense» или выставьте 100% на устройстве Wireless Controller в звуке Windows." },
     HID_OPEN_BLOCKED: { title: "Доступ к DualSense занят другой программой", summary: "Другое приложение (например, DS4Windows, DSX, reWASD, Steam или HidHide) удерживает монопольный доступ к контроллеру.", recommendation: "Закройте сторонние менеджеры геймпада или добавьте DS5SenseLink.exe в белый список HidHide, затем переподключите DualSense." },
-    HIDHIDE_ACTIVE_HINT: {
-      title: "Установлен драйвер HidHide (скрытие контроллеров)",
-      summary: "DualSense сейчас не обнаружен, но в Windows установлена служба HidHide — она может скрывать контроллер от DS5SenseLink.",
-      recommendation: "Добавьте DS5SenseLink.exe в белый список HidHide или временно отключите скрытие геймпада.",
-    },
-    VIRTUAL_AUDIO_MIXER: {
-      title: "Обнаружен виртуальный аудиомикшер (Voicemeeter / Sonar)",
-      summary: "Активный виртуальный аудиомикшер может сводить 4-канальное USB-аудио DualSense в стерео.",
-      recommendation: "Исключите 4-канальное устройство Wireless Controller (DualSense) из маршрутизации Voicemeeter или SteelSeries Sonar.",
-    },
+    HIDHIDE_ACTIVE_HINT: { title: "Установлен драйвер HidHide (скрытие контроллеров)", summary: "DualSense сейчас не обнаружен, но в Windows установлена служба HidHide — она может скрывать контроллер от DS5SenseLink.", recommendation: "Добавьте DS5SenseLink.exe в белый список HidHide или временно отключите скрытие геймпада." },
+    VIRTUAL_AUDIO_MIXER: { title: "Обнаружен виртуальный аудиомикшер (Voicemeeter / Sonar)", summary: "Активный виртуальный аудиомикшер может сводить 4-канальное USB-аудио DualSense в стерео.", recommendation: "Исключите 4-канальное устройство Wireless Controller (DualSense) из маршрутизации Voicemeeter или SteelSeries Sonar." },
   };
   const CONFLICT_EN = {
     USB_AFTER_BT_AUDIO_LOCKED: { title: "DualSense USB Audio Locked After Bluetooth", summary: "DualSense is connected via USB-C, but the 4-channel audio endpoint did not appear.", recommendation: "Hold the PS button for 10 seconds until the controller turns off, then reconnect USB-C and check Wireless Controller in Windows Sound." },
@@ -191,34 +183,35 @@
   const LEVEL_RU = { ok: "ОК", info: "ИНФО", warn: "ВНИМАНИЕ", error: "ОШИБКА" };
 
   const hasCyrillic = (str) => /[А-Яа-яЁё]/.test(String(str || ""));
+  const own = (obj, k) => (obj && Object.prototype.hasOwnProperty.call(obj, k) ? obj[k] : undefined);
   const formatProfileName = (p) => {
     const id = typeof p === "string" ? p : String((p && p.id) || "");
     const raw = typeof p === "object" && p && p.name ? String(p.name) : id;
-    return PROFILE_RU[id] && !hasCyrillic(raw) ? PROFILE_RU[id][0] : raw;
+    const hit = own(PROFILE_RU, id);
+    return hit && !hasCyrillic(raw) ? hit[0] : raw;
   };
   const formatProfileDesc = (p) => {
     const id = String((p && p.id) || ""), raw = String((p && p.description) || "");
-    return PROFILE_RU[id] && !hasCyrillic(raw) ? PROFILE_RU[id][1] : raw;
+    const hit = own(PROFILE_RU, id);
+    return hit && !hasCyrillic(raw) ? hit[1] : raw;
   };
-  const formatPresetLabel = (key, mode) => `${PRESET_RU[key] || key} (${TRIG_MODE_RU[mode] || mode || ""})`;
-  const formatTrigMode = (mode) => TRIG_MODE_RU[String(mode || "").toLowerCase()] || String(mode || "");
-  const formatSource = (src) => SOURCE_RU[String(src || "").toUpperCase()] || String(src || "");
-  const formatVerdict = (v) => VERDICT_RU[String(v || "").toLowerCase()] || String(v || "").toUpperCase();
-  const formatDoctorLevel = (lvl) => LEVEL_RU[String(lvl || "").toLowerCase()] || String(lvl || "").toUpperCase();
+  const formatPresetLabel = (key, mode) => `${own(PRESET_RU, key) || key} (${own(TRIG_MODE_RU, mode) || mode || ""})`;
+  const formatTrigMode = (mode) => own(TRIG_MODE_RU, String(mode || "").toLowerCase()) || String(mode || "");
+  const formatSource = (src) => own(SOURCE_RU, String(src || "").toUpperCase()) || String(src || "");
+  const formatVerdict = (v) => own(VERDICT_RU, String(v || "").toLowerCase()) || String(v || "").toUpperCase();
+  const formatDoctorLevel = (lvl) => own(LEVEL_RU, String(lvl || "").toLowerCase()) || String(lvl || "").toUpperCase();
 
   function translateReason(code, fallback = "") {
     const key = String(code || "").trim();
     if (!key) return fallback;
-    if (REASON_RU[key]) return REASON_RU[key];
-    const low = key.toLowerCase();
-    if (REASON_RU[low]) return REASON_RU[low];
-    if (DONGLE_WARN_RU[key]) return DONGLE_WARN_RU[key];
+    const hit = own(REASON_RU, key) || own(REASON_RU, key.toLowerCase()) || own(DONGLE_WARN_RU, key);
+    if (hit) return hit;
     if (hasCyrillic(key)) return key;
     return fallback || "Операция временно недоступна.";
   }
   const translateDongleWarning = (code) => {
     const key = String(code || "").trim();
-    return DONGLE_WARN_RU[key] || (hasCyrillic(key) ? key : "Предупреждение адаптера DS5Dongle.");
+    return own(DONGLE_WARN_RU, key) || (hasCyrillic(key) ? key : "Предупреждение адаптера DS5Dongle.");
   };
 
   const GENERIC_ERROR_CODES = new Set([
@@ -227,16 +220,17 @@
   ]);
   function translateError(errOrMsg, errorCode = "") {
     const code = String(errorCode || (errOrMsg && errOrMsg.errorCode) || "").trim();
-    if (code && ERROR_CODE_RU[code] && !GENERIC_ERROR_CODES.has(code)) return ERROR_CODE_RU[code];
+    const codeHit = code ? own(ERROR_CODE_RU, code) : undefined;
+    if (codeHit && !GENERIC_ERROR_CODES.has(code)) return codeHit;
     const raw = typeof errOrMsg === "string" ? errOrMsg.trim() : String((errOrMsg && errOrMsg.message) || errOrMsg || "").trim();
-    if (!raw) return (code && ERROR_CODE_RU[code]) || "Произошла неизвестная ошибка. Повторите попытку.";
-    if (ERROR_CODE_RU[raw]) return ERROR_CODE_RU[raw];
-    if (REASON_RU[raw]) return REASON_RU[raw];
+    if (!raw) return codeHit || "Произошла неизвестная ошибка. Повторите попытку.";
+    const rawHit = own(ERROR_CODE_RU, raw) || own(REASON_RU, raw);
+    if (rawHit) return rawHit;
     if (hasCyrillic(raw)) return raw;
     for (let i = 0; i < PATTERN_RU.length; i += 1) {
       if (PATTERN_RU[i][0].test(raw)) return PATTERN_RU[i][1];
     }
-    if (code && ERROR_CODE_RU[code]) return ERROR_CODE_RU[code];
+    if (codeHit) return codeHit;
     const m = raw.match(/^HTTP\s+(\d{3})\b/i);
     if (m) {
       const st = Number(m[1]);
@@ -250,14 +244,14 @@
   }
 
   function translateConflict(item) {
-    if (!item || typeof item !== "object") return { title: currentLang === "en" ? "Warning" : "Предупреждение", summary: "", recommendation: "" };
-    const code = String(item.code || "").trim();
-    if (currentLang === "en" && CONFLICT_EN[code]) return { ...item, ...CONFLICT_EN[code] };
-    const mapped = CONFLICT_RU[code] || null;
+    if (!item || typeof item !== "object") return { title: currentLang === "en" ? "Warning" : "Предупреждение", summary: "", recommendation: "", hint: "" };
+    const code = String(item.code || "").trim(), mappedEn = currentLang === "en" ? own(CONFLICT_EN, code) : null;
+    if (mappedEn) return { ...item, ...mappedEn, hint: mappedEn.recommendation || mappedEn.summary };
+    const mapped = own(CONFLICT_RU, code) || null;
     const title = item.title && hasCyrillic(item.title) ? String(item.title) : ((mapped && mapped.title) || String(item.title || code || "Предупреждение"));
     const summary = item.summary && hasCyrillic(item.summary) ? String(item.summary) : ((mapped && mapped.summary) || String(item.summary || ""));
     const recommendation = item.recommendation && hasCyrillic(item.recommendation) ? String(item.recommendation) : ((mapped && mapped.recommendation) || String(item.recommendation || ""));
-    return { ...item, title, summary, recommendation };
+    return { ...item, title, summary, recommendation, hint: recommendation || summary };
   }
 
   const BDM_VERDICT = {
@@ -284,7 +278,7 @@
     return "Укажите модель (CFI-ZCT2W / BDM-050), FCC ID (AK8CFIZCT1B/2) или серийный номер (напр. G523…)";
   }
 
-  function formatGrade(grade) { return GRADE_RU[String(grade || "").trim().toLowerCase()] || "Недостаточно данных"; }
+  function formatGrade(grade) { return own(GRADE_RU, String(grade || "").trim().toLowerCase()) || "Недостаточно данных"; }
   function formatGradeBadge(grade) {
     const g = String(grade || "").trim().toLowerCase();
     const cls = g === "excellent" || g === "good" ? "badge-ok"
@@ -308,15 +302,15 @@
     ["Когда нужен режим «🛠️ Pro»?", "Простой режим закрывает большинство задач автоматически. Переключайтесь в «🛠️ Pro», если хотите вручную рисовать графики курков, настраивать аудио-эквалайзер, гоночную телеметрию или глубокую диагностику ПК."],
   ];
   const PRO_TAB_TOOLTIPS = {
-    "tab-btn-overview": "Состояние геймпада, живая схема кнопок, подсветка, заряд и правила авто-уступки играм",
-    "tab-btn-triggers": "Ручная настройка сопротивления курков L2/R2 на графике, рисование кривых и запись",
-    "tab-btn-audio": "Преобразование звука игры в HD-вибрацию DualSense, эквалайзер и фильтр микрофона",
-    "tab-btn-telemetry": "Прямая телеметрия автосимуляторов (Forza, F1, Assetto Corsa, BeamNG): педали и тахометр",
-    "tab-btn-profiles": "Каталог игр, привязка профилей к .exe и выбор авто-уступки для каждой игры",
-    "tab-btn-mods": "Расширенный менеджер модов DualSense: скачивание, проверка SHA-256, установка и откат",
-    "tab-btn-dsx": "Локальный мост для модов формата DSX (UDP 6969) и журнал входящих пакетов",
-    "tab-btn-guide": "Советы по выбору кабеля USB-C, адаптера DS5Dongle и совместимости DualSense на ПК",
-    "tab-btn-doctor": "Диагностика ПК, проверка конфликтов Steam и звука, тест дрейфа стиков",
+    "tab-btn-overview": "Состояние геймпада, живая схема кнопок, подсветка, заряд и правила авто-уступки играм (Alt+1)",
+    "tab-btn-triggers": "Ручная настройка сопротивления курков L2/R2 на графике, рисование кривых и запись (Alt+2)",
+    "tab-btn-audio": "Преобразование звука игры в HD-вибрацию DualSense, эквалайзер и фильтр микрофона (Alt+3)",
+    "tab-btn-telemetry": "Прямая телеметрия автосимуляторов (Forza, F1, Assetto Corsa, BeamNG): педали и тахометр (Alt+4)",
+    "tab-btn-profiles": "Каталог игр, привязка профилей к .exe и выбор авто-уступки для каждой игры (Alt+5)",
+    "tab-btn-mods": "Расширенный менеджер модов DualSense: скачивание, проверка SHA-256, установка и откат (Alt+6)",
+    "tab-btn-dsx": "Локальный мост для модов формата DSX (UDP 6969) и журнал входящих пакетов (Alt+7)",
+    "tab-btn-guide": "Советы по выбору кабеля USB-C, адаптера DS5Dongle и совместимости DualSense на ПК (Alt+8)",
+    "tab-btn-doctor": "Диагностика ПК, проверка конфликтов Steam и звука, тест дрейфа стиков (Alt+9)",
   };
   const HEALTH_ADVICE_RU = [
     ["High RF/USB packet drop rate", "Замечены высокие потери пакетов RF/USB; перейдите на USB-C или расположите контроллер ближе к Bluetooth-адаптеру / DS5Dongle в прямой видимости."],
@@ -332,8 +326,7 @@
   // --- DEEP RU <-> EN I18N ENGINE (ZERO-RELOAD, STRICT CSP, LOSSLESS WEAKMAP) ---
   let currentLang = "ru", hasQueryLang = false;
   try {
-    const qLang = typeof URLSearchParams === "function"
-      ? new URLSearchParams((window.location && window.location.search) || "").get("lang") : null;
+    const qLang = typeof URLSearchParams === "function" ? new URLSearchParams((window.location && window.location.search) || "").get("lang") : null;
     if (VALID_LANGS.has(qLang)) { currentLang = qLang; hasQueryLang = true; }
   } catch (_e) { /* ignore query */ }
   if (!hasQueryLang) {
@@ -427,11 +420,6 @@
     "Сервер гироскопа CemuHook / DSU UDP (:26760)": "CemuHook / DSU Motion UDP Server (:26760)", "Запустить сервер DSU": "Start DSU Server", "Остановить": "Stop",
     "Остановлен": "Stopped", "Порт UDP": "UDP Port", "Активных клиентов": "Active Clients", "Отправлено пак.": "Packets Sent", "Отброшено (ошибка CRC)": "Dropped (Bad CRC)",
     "Активировать": "Activate", "Клонировать": "Clone", "Активен": "Active", "Встроенный": "Built-in", "Изменён": "Modified", "Свой": "Custom",
-    "Таймаут удержания DSX (TTL)": "DSX Lease Timeout (TTL)", "5 с (по умолчанию)": "5 s (default)", "15 с": "15 s", "60 с": "60 s", "Sticky (до выхода из игры)": "Sticky (until game exit)",
-    "⚙ Открыть звук Windows": "⚙ Open Windows Sound", "DSX UDP TTL: Sticky (удерживается до выхода из игры или сброса).": "DSX UDP TTL: Sticky (held until game exit or reset).",
-    "USB-аудио DualSense заблокировано после Bluetooth": "DualSense USB Audio Locked After Bluetooth", "Доступ к DualSense занят другой программой": "DualSense HID Access Blocked by Another App", "Установлен драйвер HidHide (скрытие контроллеров)": "HidHide Driver Installed (Controller Cloaking)",
-    "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.": "After switching from Bluetooth to USB-C, the 4-channel DualSense audio endpoint did not appear.",
-    "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows.": "Hold the PS button for 10 seconds until the controller turns off, then reconnect USB-C and verify Wireless Controller in Windows Sound.",
     "Родной DualSense (USB)": "Native DualSense (USB)", "Прямой HID-мод": "Direct-HID Mod", "Гироскоп DSU": "DSU Motion", "Автопрофиль": "Auto-Profile",
     "Проверен": "Verified", "Сообщество": "Community", "Официальный NexusMods": "Nexus Compliant", "Релиз GitHub ↗": "GitHub Release ↗",
     "Открыть NexusMods ↗": "Open NexusMods ↗", "Запрос статуса (Тип 11)": "Ping Status (Type 11)", "Сброс (Тип 7)": "Reset (Type 7)",
@@ -588,40 +576,54 @@
     "Настройки окна приложения и горячих клавиш сохранены.": "App window & hotkey settings saved.",
     "Настройки окна и хоткеев сброшены по умолчанию.": "App window & hotkey settings reset to defaults.",
     "Экстренный сброс: курки (0x05) и вибрация отключены.": "Panic reset: triggers (0x05) and rumble disabled.",
+    "Список базы игр": "Game database list", "Отменить": "Undo", "⏸ Пауза моста": "⏸ Pause Bridge", "▶ Продолжить": "▶ Resume",
+    "🎵 Живая хаптика: Выкл": "🎵 Live Haptics: Off", "🎵 Живая хаптика: Вкл": "🎵 Live Haptics: On", "🎵 Хаптика: Выкл": "🎵 Haptics: Off", "🎵 Хаптика: Вкл": "🎵 Haptics: On",
+    "❓ Справка": "❓ Help", "📦 Скачать пакет диагностики": "📦 Download Support Bundle", "⌨️ Горячие клавиши и быстрые команды": "⌨️ Keyboard & Global Hotkeys",
+    "Ожидание геймпада": "Waiting for controller", "Подключён (USB-C)": "Connected (USB-C)", "Подключён (Bluetooth)": "Connected (Bluetooth)", "Подключён (DS5Dongle)": "Connected (DS5Dongle)", "Демо-режим (Mock)": "Demo Mode (Mock)",
+    "Сопротивление": "Resistance", "Упор": "Stop", "Рабочий стол": "Desktop", "🔋 ошибка": "🔋 error", "Комбинации с геймпада (Couch Mode)": "Gamepad Shortcuts (Couch Mode)",
+    "Включить комбинации (Mute + D-Pad / Touchpad / Options)": "Enable combos (Mute + D-Pad / Touchpad / Options)", "Управлять этим окном с геймпада (D-Pad, ✕, ○, L1/R1)": "Navigate this window with gamepad (D-Pad, ✕, ○, L1/R1)",
+    "Комбинации с кнопкой Mute работают поверх любой игры, навигация — только пока открыто это окно.": "Mute combos work over any game; UI navigation only while this window is open.",
+    "Переключить один из 5 режимов (Авто / Шутер / Гонки / Сюжет / Эко)": "Switch between 5 presets (Auto / FPS / Race / Story / Eco)", "Усилить или ослабить вибрацию": "Increase or decrease haptics",
+    "Включить или поставить на паузу вибрацию по звуку": "Toggle live audio-to-haptics", "Аккуратно отключить геймпад по Bluetooth": "Gracefully disconnect Bluetooth controller",
+    "Быстрая смена режима (для DualSense Edge)": "Quick preset cycle (DualSense Edge)", "Выбор кнопок в этом окне (только когда окно открыто на экране)": "Select buttons in this window (only while visible)",
+    "🛋️ Управление с дивана (выключено по умолчанию)": "🛋️ Couch Mode (off by default)", "Обе функции выключены по умолчанию, чтобы сочетания кнопок никогда не мешали в играх. Не имитирует клавиатуру или мышь.": "Both options are off by default so combos never interfere in games. Does not emulate keyboard or mouse.",
+    "Включить сочетания на геймпаде (кнопка Mute + крестовина / Edge Fn)": "Enable gamepad combos (Mute + D-Pad / Edge Fn)", "Включить навигацию по окну геймпадом (только когда окно активно)": "Enable gamepad UI navigation (only while this window is focused)",
+    "Геймпад не подключён · Подключите DualSense — мост подхватит его сам": "Controller disconnected · Connect DualSense — bridge detects it automatically", "Пауза моста (Yield) · Курки отпущены вручную": "Bridge Paused (Yield) · Triggers released manually",
+    "Демо-режим · Двигайте ползунки ниже, чтобы проверить схему курков": "Demo Mode · Move sliders below to preview trigger curves", "Что такое «Авто-уступка игре» (Auto-Yield)?": "What is Auto-Yield?", "5 режимов и 2 ползунка": "5 presets & 2 sliders", "Кабель USB-C / DS5Dongle или Bluetooth?": "USB-C / DS5Dongle vs Bluetooth?",
+    "Моды, иконки и «Вспомогательные загрузчики»": "Mods, icons & helper loaders", "Когда нужен режим «🛠️ Pro»?": "When to use Pro mode?",
+    "Когда у игры есть встроенная поддержка DualSense или установлен прямой мод, мост сам временно уступает ей геймпад, чтобы не было двойных нажатий и конфликтов. После выхода из игры мост автоматически возвращается к работе.": "When a game has native DualSense support or a direct mod, the bridge yields automatically to avoid double inputs and resumes after exit.",
+    "«Авто» сам подстраивает ощущения под запущенную игру; «Шутер», «Гонки», «Сюжет» и «Эко» позволяют задать характер курков вручную. Ползунки меняют силу сопротивления и отдачи, а кнопка «⚡ Тест в руках» отправляет короткий безопасный импульс.": "Auto adapts feel to the active game; FPS, Race, Story, and Eco set trigger feel manually. Sliders tune strength and Test Feel sends a short pulse.",
+    "По кабелю USB-C или через адаптер DS5Dongle доступны HD-вибрация по звуку игры и родная поддержка DualSense в играх. По Bluetooth работают автопрофили и беспроводная вибрация.": "USB-C or DS5Dongle unlocks 4-ch HD audio haptics and native DualSense passthrough. Bluetooth supports auto-profiles and wireless haptics.",
+    "Для одной игры часто есть два дополняющих мода — например, адаптивные курки + иконки PlayStation (✕ ○ □ △); их удобно ставить вместе. «Вспомогательные загрузчики» нужны только отдельным модам. Перед входом в онлайн (GTA Online, Red Dead Online) всегда нажимайте «Откатить» в 1 клик.": "Games often pair adaptive triggers with PlayStation icons. Helper loaders are only needed by specific mods. Always click Rollback before entering Online modes.",
+    "Простой режим закрывает большинство задач автоматически. Переключайтесь в «🛠️ Pro», если хотите вручную рисовать графики курков, настраивать аудио-эквалайзер, гоночную телеметрию или глубокую диагностику ПК.": "Simple mode handles most tasks automatically. Switch to Pro for custom trigger curves, audio EQ, racing telemetry, and deep PC diagnostics.",
+    "Вкладки Pro: Alt+1..Alt+9 · Экстренный стоп: Alt+0 / Shift+Esc · Справка: ? · Закрыть окно: Esc": "Pro tabs: Alt+1..Alt+9 · Panic stop: Alt+0 / Shift+Esc · Help: ? · Close: Esc",
+    "Таймаут удержания DSX (TTL)": "DSX Lease Timeout (TTL)", "5 с (по умолчанию)": "5 s (default)", "15 с": "15 s", "60 с": "60 s", "Sticky (до выхода из игры)": "Sticky (until game exit)",
+    "⚙ Открыть звук Windows": "⚙ Open Windows Sound", "DSX UDP TTL: Sticky (удерживается до выхода из игры или сброса).": "DSX UDP TTL: Sticky (held until game exit or reset).",
+    "USB-аудио DualSense заблокировано после Bluetooth": "DualSense USB Audio Locked After Bluetooth", "Доступ к DualSense занят другой программой": "DualSense HID Access Blocked by Another App", "Установлен драйвер HidHide (скрытие контроллеров)": "HidHide Driver Installed (Controller Cloaking)",
+    "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.": "After switching from Bluetooth to USB-C, the 4-channel DualSense audio endpoint did not appear.",
+    "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows.": "Hold the PS button for 10 seconds until the controller turns off, then reconnect USB-C and verify Wireless Controller in Windows Sound.",
   };
 
   const EN_RX = [
     [/^WS:\s*подключено$/i, "WS: Connected"], [/^WS:\s*подключение…$/i, "WS: Connecting…"], [/^WS:\s*переподключение…$/i, "WS: Reconnecting…"],
-    [/^Связь:\s*(.+)$/i, "Link: $1"], [/^Мост:\s*Активен$/i, "Bridge: Active"], [/^Мост:\s*Пауза$/i, "Bridge: Paused"],
-    [/^Мост:\s*Ожидание$/i, "Bridge: Standby"], [/^Уступка:\s*(.+)$/i, "Yield: $1"],
-    [/^Слой:\s*По умолчанию$/i, "Source: Default"], [/^Слой:\s*Ручной(.*)$/i, "Source: Manual$1"],
-    [/^Слой:\s*Профиль игры(.*)$/i, "Source: Game Profile$1"], [/^Слой:\s*Мод DSX(.*)$/i, "Source: DSX Mod$1"],
-    [/^Слой:\s*Телеметрия(.*)$/i, "Source: Telemetry$1"], [/^Слой:\s*(.+)$/i, "Source: $1"],
-    [/^Батарея:\s*(.+)$/i, "Battery: $1"], [/^Режим:\s*Авто$/i, "Mode: Auto"], [/^Режим:\s*Шутер$/i, "Mode: FPS"],
-    [/^Режим:\s*Гонки$/i, "Mode: Race"], [/^Режим:\s*Сюжет$/i, "Mode: Story"], [/^Режим:\s*Эко$/i, "Mode: Eco"],
-    [/^Игр:\s*(\d+)$/i, "Games: $1"], [/^Процесс:\s*(.+)$/i, "Process: $1"], [/^Подключено:\s*(.+)$/i, "Connected: $1"],
-    [/^Простой:\s*(.+)$/i, "Idle: $1"], [/^Катушки курков:\s*Активны$/i, "Trigger Coils: Active"],
-    [/^Катушки курков:\s*Док-сон$/i, "Trigger Coils: Dock Sleep"], [/^Катушки курков:\s*(.+)$/i, "Trigger Coils: Disarmed"],
-    [/^Эко-режим:\s*Активен$/i, "Eco-Throttle: Active"], [/^Эко-режим:\s*Обычный$/i, "Eco-Throttle: Normal"],
-    [/^Автовыкл\.\s*BT:\s*Выкл$/i, "BT Auto-Off: Off"], [/^Автовыкл\.\s*BT:\s*(\d+)\s*мин$/i, "BT Auto-Off: $1 min"],
-    [/^Дрейф\s+([0-9.]+)%\s*·\s*Ош\.\s+([0-9.]+)%\s*·\s*Отскок\s+(\d+)$/i, "Drift $1% · Err $2% · Snap $3"],
-    [/^✓\s*Пройденные проверки\s*\((\d+)\)$/i, "✓ Passed checks ($1)"],
-    [/^Рекомендация:\s*(.+)$/i, "Recommendation: $1"],
-    [/^Активный мост\s*\((.+)\)$/i, "Active Bridge ($1)"], [/^Ожидание DualSense$/i, "Waiting for DualSense"],
-    [/^Профиль:\s*(.+)$/i, "Profile: $1"], [/^Телеметрия:\s*(.+)$/i, "Telemetry: $1"],
-    [/^Звук:\s*Вкл$/i, "Audio: On"], [/^Звук:\s*Выкл$/i, "Audio: Muted"], [/^Звук:\s*—$/i, "Audio: —"],
-    [/^Микрофон:\s*Вкл$/i, "Mic: On"], [/^Микрофон:\s*Выкл$/i, "Mic: Muted"], [/^Микрофон:\s*—$/i, "Mic: —"],
-    [/^Слот\s+(.+)$/i, "Slot $1"], [/^Стопор\s+(L2|R2):\s*(.+)$/i, "$1 Stop: $2"],
-    [/^Лепесток\s+(L|R)$/i, "Paddle-$1"], [/^DSU\s*:(\d+)\s*активен$/i, "DSU :$1 Active"],
-    [/^UDP\s*:(\d+)\s*активен$/i, "UDP :$1 Active"], [/^UDP\s*:(\d+)\s*·\s*Sticky$/i, "UDP :$1 · Sticky"], [/^UDP\s*выкл$/i, "UDP Disabled"],
+    [/^Игра:\s*(.+?)\s*·\s*Игра сама управляет DualSense(.*)$/i, "Game: $1 · Native DualSense$2"], [/^Игра:\s*Рабочий стол\s*·\s*Мост активен$/i, "Game: Desktop · Bridge active"], [/^Игра:\s*(.+?)\s*·\s*Мост активен$/i, "Game: $1 · Bridge active"],
+    [/^Игра:\s*(.+?)\s*·\s*Пауза(.*)$/i, "Game: $1 · Paused$2"], [/^Игра:\s*(.+?)\s*·\s*Уступка(.*)$/i, "Game: $1 · Yield$2"], [/^Ожидание:\s*(.+)$/i, "Standby: $1"], [/^L2:\s*Свободен$/i, "L2: Free"], [/^R2:\s*Свободен$/i, "R2: Free"],
+    [/^L2:\s*(.+)$/i, "L2: $1"], [/^R2:\s*(.+)$/i, "R2: $1"], [/^Вкладки Pro:\s*(.+)$/i, "Pro tabs: $1"], [/^Экстренный стоп:\s*(.+)$/i, "Emergency stop: $1"], [/^Справка:\s*(.+)$/i, "Help: $1"], [/^Глобальные \(Win32\):\s*(.+)$/i, "Global (Win32): $1"],
+    [/^Связь:\s*(.+)$/i, "Link: $1"], [/^Мост:\s*Активен$/i, "Bridge: Active"], [/^Мост:\s*Пауза$/i, "Bridge: Paused"], [/^Мост:\s*Ожидание$/i, "Bridge: Standby"], [/^Уступка:\s*(.+)$/i, "Yield: $1"],
+    [/^Слой:\s*По умолчанию$/i, "Source: Default"], [/^Слой:\s*Ручной(.*)$/i, "Source: Manual$1"], [/^Слой:\s*Профиль игры(.*)$/i, "Source: Game Profile$1"], [/^Слой:\s*Мод DSX(.*)$/i, "Source: DSX Mod$1"], [/^Слой:\s*Телеметрия(.*)$/i, "Source: Telemetry$1"], [/^Слой:\s*(.+)$/i, "Source: $1"],
+    [/^Батарея:\s*(.+)$/i, "Battery: $1"], [/^Режим:\s*Авто$/i, "Mode: Auto"], [/^Режим:\s*Шутер$/i, "Mode: FPS"], [/^Режим:\s*Гонки$/i, "Mode: Race"], [/^Режим:\s*Сюжет$/i, "Mode: Story"], [/^Режим:\s*Эко$/i, "Mode: Eco"],
+    [/^Игр:\s*(\d+)$/i, "Games: $1"], [/^Процесс:\s*(.+)$/i, "Process: $1"], [/^Подключено:\s*(.+)$/i, "Connected: $1"], [/^Простой:\s*(.+)$/i, "Idle: $1"], [/^Катушки курков:\s*Активны$/i, "Trigger Coils: Active"],
+    [/^Катушки курков:\s*Док-сон$/i, "Trigger Coils: Dock Sleep"], [/^Катушки курков:\s*(.+)$/i, "Trigger Coils: Disarmed"], [/^Эко-режим:\s*Активен$/i, "Eco-Throttle: Active"], [/^Эко-режим:\s*Обычный$/i, "Eco-Throttle: Normal"],
+    [/^Автовыкл\.\s*BT:\s*Выкл$/i, "BT Auto-Off: Off"], [/^Автовыкл\.\s*BT:\s*(\d+)\s*мин$/i, "BT Auto-Off: $1 min"], [/^Дрейф\s+([0-9.]+)%\s*·\s*Ош\.\s+([0-9.]+)%\s*·\s*Отскок\s+(\d+)$/i, "Drift $1% · Err $2% · Snap $3"],
+    [/^✓\s*Пройденные проверки\s*\((\d+)\)$/i, "✓ Passed checks ($1)"], [/^Рекомендация:\s*(.+)$/i, "Recommendation: $1"], [/^Активный мост\s*\((.+)\)$/i, "Active Bridge ($1)"], [/^Ожидание DualSense$/i, "Waiting for DualSense"],
+    [/^Профиль:\s*(.+)$/i, "Profile: $1"], [/^Телеметрия:\s*(.+)$/i, "Telemetry: $1"], [/^Звук:\s*Вкл$/i, "Audio: On"], [/^Звук:\s*Выкл$/i, "Audio: Muted"], [/^Звук:\s*—$/i, "Audio: —"],
+    [/^Микрофон:\s*Вкл$/i, "Mic: On"], [/^Микрофон:\s*Выкл$/i, "Mic: Muted"], [/^Микрофон:\s*—$/i, "Mic: —"], [/^Слот\s+(.+)$/i, "Slot $1"], [/^Стопор\s+(L2|R2):\s*(.+)$/i, "$1 Stop: $2"],
+    [/^Лепесток\s+(L|R)$/i, "Paddle-$1"], [/^DSU\s*:(\d+)\s*активен$/i, "DSU :$1 Active"], [/^UDP\s*:(\d+)\s*активен$/i, "UDP :$1 Active"], [/^UDP\s*:(\d+)\s*·\s*Sticky$/i, "UDP :$1 · Sticky"], [/^UDP\s*выкл$/i, "UDP Disabled"],
     [/^DSX UDP TTL обновлён:\s*(\S+)\s*с\.$/i, "DSX UDP TTL updated: $1 s."], [/^(\d+(?:\.\d+)?)\s*с\s*\(CLI\)$/i, "$1 s (CLI)"], [/^⚠\s*Внимание\s*\((\d+)\)$/i, "⚠ Attention ($1)"],
-    [/^Шумодав:\s*открыт$/i, "Gate: OPEN"], [/^Шумодав:\s*закрыт\s*\((.+)\)$/i, "Gate: Closed ($1)"],
-    [/^Проверено в\s+(\d{2}:\d{2}:\d{2})$/i, "Checked at $1"],
-    [/^([0-9–-]+)\s*ч\s*·\s*Рекомендуем$/i, "$1 h · Recommended"], [/^([0-9–-]+)\s*ч\s*·\s*Запасной$/i, "$1 h · Fallback"],
-    [/^([0-9–-]+)\s*ч\s*·\s*Допустимо$/i, "$1 h · Acceptable"], [/^([0-9–-]+)\s*ч\s*·\s*Избегать$/i, "$1 h · Avoid"],
-    [/^([0-9–-]+)\s*ч\s*·\s*С оговорками$/i, "$1 h · Tradeoff"],
-    [/^S\/N:\s*<скрыто>$/i, "S/N: <redacted>"], [/^([0-9.]+)\s*Гц$/i, "$1 Hz"],
-    [/^([0-9.]+)\s*\/\s*([0-9.]+)\s*\/\s*([0-9.]+)\s*мс$/i, "$1 / $2 / $3 ms"], [/^([0-9.]+)\s*мс$/i, "$1 ms"],
+    [/^Шумодав:\s*открыт$/i, "Gate: OPEN"], [/^Шумодав:\s*закрыт\s*\((.+)\)$/i, "Gate: Closed ($1)"], [/^Проверено в\s+(\d{2}:\d{2}:\d{2})$/i, "Checked at $1"],
+    [/^([0-9–-]+)\s*ч\s*·\s*Рекомендуем$/i, "$1 h · Recommended"], [/^([0-9–-]+)\s*ч\s*·\s*Запасной$/i, "$1 h · Fallback"], [/^([0-9–-]+)\s*ч\s*·\s*Допустимо$/i, "$1 h · Acceptable"], [/^([0-9–-]+)\s*ч\s*·\s*Избегать$/i, "$1 h · Avoid"],
+    [/^([0-9–-]+)\s*ч\s*·\s*С оговорками$/i, "$1 h · Tradeoff"], [/^S\/N:\s*<скрыто>$/i, "S/N: <redacted>"], [/^([0-9.]+)\s*Гц$/i, "$1 Hz"], [/^([0-9.]+)\s*\/\s*([0-9.]+)\s*\/\s*([0-9.]+)\s*мс$/i, "$1 / $2 / $3 ms"], [/^([0-9.]+)\s*мс$/i, "$1 ms"],
+    [/^Mute \+ Options \(1\.5с\)$/i, "Mute + Options (1.5s)"], [/^D-Pad \/ Стик · (.+)$/i, "D-Pad / Stick · $1"],
   ];
 
   function translateTextToEn(raw) {
@@ -695,94 +697,83 @@
 
   function applyDomLanguage(lang) {
     if (typeof document === "undefined" || !document.documentElement) return;
-    document.documentElement.setAttribute("data-lang", lang);
-    document.documentElement.setAttribute("lang", lang);
+    document.documentElement.setAttribute("data-lang", lang); document.documentElement.setAttribute("lang", lang);
     if (!origDocTitle && document.title) origDocTitle = document.title;
     if (lang === "en") document.title = translateTextToEn(origDocTitle || document.title);
     else if (origDocTitle) document.title = origDocTitle;
     if (document.body) applyNodeLang(document.body, lang);
     const btn = document.getElementById("dsb-lang-toggle");
     if (btn) {
-      btn.textContent = lang === "en" ? "🌐 EN" : "🌐 RU";
-      btn.setAttribute("aria-pressed", String(lang === "en"));
+      btn.textContent = lang === "en" ? "🌐 EN" : "🌐 RU"; btn.setAttribute("aria-pressed", String(lang === "en"));
       btn.setAttribute("aria-label", lang === "en" ? "Language: English — click to switch to Russian" : "Язык: Русский — нажмите для переключения на английский");
       btn.setAttribute("title", lang === "en" ? "Switch UI to Russian (RU)" : "Переключить интерфейс на английский (EN)");
     }
     const obsLang = document.getElementById("obs-b-lang");
-    if (obsLang && obsLang.value !== lang) {
-      obsLang.value = lang;
-      obsLang.dispatchEvent(new Event("change", { bubbles: true }));
-    }
+    if (obsLang && obsLang.value !== lang) { obsLang.value = lang; obsLang.dispatchEvent(new Event("change", { bubbles: true })); }
   }
 
   function syncObserver() {
     if (domObserver) { domObserver.disconnect(); domObserver = null; }
     if (currentLang !== "en" || typeof MutationObserver !== "function" || !document.body) return;
-    domObserver = new MutationObserver(() => {
-      if (rafPending || currentLang !== "en") return;
+    const pendingRoots = new Set();
+    domObserver = new MutationObserver((records) => {
+      if (currentLang !== "en") return;
+      for (let i = 0; i < records.length; i += 1) {
+        const r = records[i];
+        if (r.type === "characterData" && r.target && r.target.nodeType === 3 && !isSkippedEl(r.target.parentNode)) {
+          const cv = r.target.nodeValue || "";
+          if (hasCyrillic(cv)) { origTextMap.set(r.target, cv); const nv = translateTextToEn(cv); if (nv !== cv) r.target.nodeValue = nv; }
+        } else if (r.addedNodes && r.addedNodes.length) {
+          for (let j = 0; j < r.addedNodes.length; j += 1) {
+            const an = r.addedNodes[j];
+            if (an.nodeType === 3 && !isSkippedEl(an.parentNode) && hasCyrillic(an.nodeValue || "")) {
+              origTextMap.set(an, an.nodeValue); const nv = translateTextToEn(an.nodeValue); if (nv !== an.nodeValue) an.nodeValue = nv;
+            } else if (an.nodeType === 1 && !isSkippedEl(an) && hasCyrillic(an.textContent || "")) pendingRoots.add(an);
+          }
+        }
+      }
+      if (!pendingRoots.size || rafPending) return;
       rafPending = true;
-      const run = () => { rafPending = false; if (currentLang === "en" && document.body) applyNodeLang(document.body, "en"); };
-      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run);
-      else if (typeof setTimeout === "function") setTimeout(run, 16);
+      const run = () => { rafPending = false; if (currentLang !== "en") { pendingRoots.clear(); return; } pendingRoots.forEach((n) => { if (n.isConnected !== false) applyNodeLang(n, "en"); }); pendingRoots.clear(); };
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run); else if (typeof setTimeout === "function") setTimeout(run, 16);
     });
     domObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
   }
-
   function setLang(nextLang, persist = true) {
     if (!VALID_LANGS.has(nextLang)) return;
     currentLang = nextLang;
     if (persist) { try { window.localStorage.setItem(LS_LANG_KEY, nextLang); } catch (_e) { /* ignore */ } }
-    applyDomLanguage(nextLang);
-    syncObserver();
-    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
-      window.dispatchEvent(new CustomEvent("dsb:lang-change", { detail: { lang: nextLang } }));
-    }
+    applyDomLanguage(nextLang); syncObserver();
+    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") window.dispatchEvent(new CustomEvent("dsb:lang-change", { detail: { lang: nextLang } }));
   }
-
   function mountLangToggle() {
     if (typeof document === "undefined" || !document.body) return;
-    const host = (typeof document.getElementById === "function" && document.getElementById("easy-topbar-controls"))
-      || (typeof document.querySelector === "function" && document.querySelector(".topbar"));
+    const host = (typeof document.getElementById === "function" && document.getElementById("easy-topbar-controls")) || (typeof document.querySelector === "function" && document.querySelector(".topbar"));
     if (!host || typeof document.createElement !== "function") return;
     let btn = document.getElementById("dsb-lang-toggle");
     if (!btn) {
       btn = document.createElement("button");
       Object.assign(btn, { id: "dsb-lang-toggle", type: "button", className: "easy-icon-btn dsb-lang-btn" });
-      btn.setAttribute("data-no-i18n", "1");
-      btn.addEventListener("click", () => setLang(currentLang === "ru" ? "en" : "ru", true));
+      btn.setAttribute("data-no-i18n", "1"); btn.addEventListener("click", () => setLang(currentLang === "ru" ? "en" : "ru", true));
     }
     const themeBtn = document.getElementById("easy-theme-toggle");
     if (themeBtn && themeBtn.parentNode === host && typeof themeBtn.after === "function") themeBtn.after(btn);
     else if (btn.parentNode !== host && typeof host.append === "function") host.append(btn);
-    applyDomLanguage(currentLang);
-    syncObserver();
+    applyDomLanguage(currentLang); syncObserver();
   }
-
   if (typeof document !== "undefined" && document.documentElement) {
-    document.documentElement.setAttribute("data-lang", currentLang);
-    document.documentElement.setAttribute("lang", currentLang);
+    document.documentElement.setAttribute("data-lang", currentLang); document.documentElement.setAttribute("lang", currentLang);
     const bootUi = () => { mountLangToggle(); if (typeof setTimeout === "function") setTimeout(mountLangToggle, 50); };
-    if (document.readyState === "loading" && typeof document.addEventListener === "function") document.addEventListener("DOMContentLoaded", bootUi);
-    else bootUi();
+    if (document.readyState === "loading" && typeof document.addEventListener === "function") document.addEventListener("DOMContentLoaded", bootUi); else bootUi();
   }
   if (typeof window.addEventListener === "function") {
     window.addEventListener("dsb:ui-mode-change", () => mountLangToggle());
     window.addEventListener("dsb:tab-change", () => { if (currentLang === "en" && document.body) applyNodeLang(document.body, "en"); });
   }
-
-  window.DSB_I18N = {
-    getLang: () => currentLang,
-    setLang,
-    t: (txt) => (currentLang === "en" ? translateTextToEn(String(txt || "")) : String(txt || "")),
-    mountToggle: mountLangToggle,
-    applyNow: () => applyDomLanguage(currentLang),
-  };
-
+  window.DSB_I18N = { getLang: () => currentLang, setLang, t: (txt) => (currentLang === "en" ? translateTextToEn(String(txt || "")) : String(txt || "")), mountToggle: mountLangToggle, applyNow: () => applyDomLanguage(currentLang) };
   window.DSB_RU = {
-    plRu, translateError, translateReason, translateDongleWarning, translateConflict,
-    translateHealthAdvice, formatGrade, formatGradeBadge, decodeDualSenseSerial,
-    formatProfileName, formatProfileDesc, formatPresetLabel, formatTrigMode,
-    formatSource, formatVerdict, formatDoctorLevel,
+    plRu, translateError, translateReason, translateDongleWarning, translateConflict, translateHealthAdvice, formatGrade, formatGradeBadge, decodeDualSenseSerial,
+    formatProfileName, formatProfileDesc, formatPresetLabel, formatTrigMode, formatSource, formatVerdict, formatDoctorLevel,
     EASY_COUCH_CHORDS, EASY_HELP_ITEMS, PRO_TAB_TOOLTIPS, ERROR_CODE_RU, REASON_RU, DONGLE_WARN_RU,
   };
 })();

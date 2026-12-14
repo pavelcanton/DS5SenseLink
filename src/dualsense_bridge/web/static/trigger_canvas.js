@@ -127,8 +127,8 @@
   }
 
   function drawPainterCanvas(force = false) {
-    const canvas = $("painter-canvas");
-    if (!canvas || canvas.offsetParent === null) return;
+    const canvas = $("painter-canvas"), tp = $("tab-triggers");
+    if (!canvas || (tp && tp.hidden) || canvas._dsbCssW === 0) return;
     if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return;
     const fc = window.DSB && typeof window.DSB.isForcedColors === "function" ? window.DSB.isForcedColors() : false;
     const theme = (document.documentElement && document.documentElement.getAttribute("data-theme")) || "dark";

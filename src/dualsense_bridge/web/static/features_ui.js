@@ -500,20 +500,20 @@
 
     const meters = el("div", { className: "meter-stack" }, [
       el("label", { className: "slider-label" }, [
-        el("span", { className: "label-head" }, [el("span", { id: "a2t-lbl-peak", textContent: A2T_COPY.ru.peakLbl }), el("strong", { id: "a2t-val-peak", className: "slider-val", textContent: "0.000" })]),
+        el("span", { className: "label-head" }, [el("span", { id: "a2t-lbl-peak", textContent: copy.peakLbl }), el("strong", { id: "a2t-val-peak", className: "slider-val", textContent: "0.000" })]),
         el("progress", { id: "a2t-meter-peak", max: "1", value: "0" }),
         thrScaleSvg,
       ]),
       el("label", { className: "slider-label" }, [
-        el("span", { className: "label-head" }, [el("span", { id: "a2t-lbl-ema", textContent: A2T_COPY.ru.emaLbl }), el("strong", { id: "a2t-val-ema", className: "slider-val", textContent: "0.000" })]),
+        el("span", { className: "label-head" }, [el("span", { id: "a2t-lbl-ema", textContent: copy.emaLbl }), el("strong", { id: "a2t-val-ema", className: "slider-val", textContent: "0.000" })]),
         el("progress", { id: "a2t-meter-ema", max: "1", value: "0" }),
       ]),
     ]);
 
     const metrics = el("div", { className: "metrics-row" }, [
-      el("div", { className: "metric" }, [el("span", { id: "a2t-lbl-pulses", className: "metric-label", textContent: A2T_COPY.ru.pulsesLbl }), el("strong", { id: "a2t-pulses", textContent: "0" })]),
-      el("div", { className: "metric" }, [el("span", { id: "a2t-lbl-limited", className: "metric-label", textContent: A2T_COPY.ru.limitedLbl }), el("strong", { id: "a2t-limited", textContent: "0" })]),
-      el("div", { className: "metric" }, [el("span", { id: "a2t-lbl-maxhz", className: "metric-label", textContent: A2T_COPY.ru.maxHzLbl }), el("strong", { id: "a2t-max-hz", textContent: "10 Hz" })]),
+      el("div", { className: "metric" }, [el("span", { id: "a2t-lbl-pulses", className: "metric-label", textContent: copy.pulsesLbl }), el("strong", { id: "a2t-pulses", textContent: "0" })]),
+      el("div", { className: "metric" }, [el("span", { id: "a2t-lbl-limited", className: "metric-label", textContent: copy.limitedLbl }), el("strong", { id: "a2t-limited", textContent: "0" })]),
+      el("div", { className: "metric" }, [el("span", { id: "a2t-lbl-maxhz", className: "metric-label", textContent: copy.maxHzLbl }), el("strong", { id: "a2t-max-hz", textContent: `10 ${copy.hzUnit}` })]),
     ]);
 
     const markA2tDirty = () => {
@@ -530,20 +530,22 @@
       } catch (err) {
         if (a2tEditGen === gen) a2tDirty = false;
         a2tInFlight = Math.max(0, a2tInFlight - 1);
-        if (a2tInFlight === 0 && window.DSB.lastSnapshot && window.DSB.lastSnapshot.audio_trigger) {
+        if (a2tInFlight === 0 && a2tEditGen === gen && window.DSB.lastSnapshot && window.DSB.lastSnapshot.audio_trigger) {
           renderA2tStatus(window.DSB.lastSnapshot.audio_trigger, true);
         }
         throw err;
       }
       a2tInFlight = Math.max(0, a2tInFlight - 1);
-      renderA2tStatus(st);
-      const copy = A2T_COPY[a2tLang];
-      if (!silent) window.DSB.showAlert(`Audio-to-Trigger: ${st.config.enabled ? copy.stateOn : copy.stateOff} (${st.config.effect_style}).`);
+      if (a2tEditGen !== gen) return;
+      renderA2tStatus(st, true);
+      const c = A2T_COPY[a2tLang];
+      if (!silent) window.DSB.showAlert(`Audio-to-Trigger: ${st.config.enabled ? c.stateOn : c.stateOff} (${st.config.effect_style}).`);
     };
 
     langBtn.addEventListener("click", () => {
-      a2tLang = a2tLang === "ru" ? "en" : "ru";
-      applyA2tLang();
+      const next = a2tLang === "ru" ? "en" : "ru";
+      if (window.DSB_I18N && typeof window.DSB_I18N.setLang === "function") window.DSB_I18N.setLang(next);
+      else { a2tLang = next; applyA2tLang(); }
     });
     chk.addEventListener("change", async () => {
       if (chk.disabled) return;
@@ -572,23 +574,22 @@
       window.DSB.showAlert(
         st.triggered
           ? copy.kickFired(st.config.effect_style, String(st.config.target || "").toUpperCase(), Math.max(0, Math.round(safeNum(st.pulse_count, 0))))
-          : st.config.enabled
-            ? copy.kickSuppressed
-            : copy.kickDisabled,
+          : st.config.enabled ? copy.kickSuppressed : copy.kickDisabled,
         st.triggered ? "info" : "warn",
       );
+      if (!st.triggered) return false;
     }));
 
     return el("article", { id: "a2t-card", className: "card", lang: a2tLang }, [
       el("div", { className: "card-header" }, [
-        el("h2", { id: "a2t-title", textContent: A2T_COPY.ru.title }),
+        el("h2", { id: "a2t-title", textContent: copy.title }),
         el("div", { className: "header-actions" }, [
           el("span", { id: "a2t-active-badge", className: "badge badge-info", textContent: copy.badgeOff }),
           langBtn,
         ]),
       ]),
       el("div", { id: "a2t-badges", className: "badge-row mb-1" }),
-      el("p", { id: "a2t-hint", className: "hint", textContent: A2T_COPY.ru.hint }),
+      el("p", { id: "a2t-hint", className: "hint", textContent: copy.hint }),
       grid,
       el("div", { className: "btn-row wrap" }, [saveBtn, testBtn]),
       meters,
@@ -669,8 +670,9 @@
       textContent: copy.langBtn,
     });
     langBtn.addEventListener("click", () => {
-      companionLang = companionLang === "ru" ? "en" : "ru";
-      renderCompanionToolsCard(true);
+      const next = companionLang === "ru" ? "en" : "ru";
+      if (window.DSB_I18N && typeof window.DSB_I18N.setLang === "function") window.DSB_I18N.setLang(next);
+      else { companionLang = next; renderCompanionToolsCard(true); }
     });
 
     const newTabNote = companionLang === "ru" ? "откроется в новой вкладке" : "opens in a new tab";
