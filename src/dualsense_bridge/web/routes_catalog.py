@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import os
+import pathlib
+import stat
+import threading
 from typing import Annotated, Any
 
 import aiohttp
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError, model_validator
 
+import dualsense_bridge.core._scan_policy as _sp
+import dualsense_bridge.core.game_scanner as _gs
 from dualsense_bridge.core._runtime._easy_preset import PlaygroundSensation
-from dualsense_bridge.core.catalog_sync import CatalogManager
+from dualsense_bridge.core._runtime._fs_guard import _stat_is_symlink_or_reparse
+from dualsense_bridge.core.catalog_sync import _USER_SCAN_DIRS_FILE, CatalogManager
 from dualsense_bridge.core.game_detector import list_running_process_candidates
 from dualsense_bridge.core.profiles import ProfileConfigModel, sanitize_profile_id
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
@@ -533,9 +541,106 @@ async def _handle_easy_ignored_app_delete(request: web.Request) -> web.Response:
     return compat_ok_json(ignored_exes=list(remaining))
 
 
+_SCAN_CACHE_ENV_VARS: tuple[str, ...] = (
+    "DUALSENSE_DATA_DIR", "SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)",
+    "ProgramW6432", "ProgramData", "APPDATA", "USERPROFILE", "LOCALAPPDATA",
+)
+_ORIG_MGR_LIST_SCAN_DIRS = CatalogManager.list_user_scan_dirs
+_ORIG_LOAD_USER_SCAN_DIRS = _sp.load_user_scan_dirs
+_ORIG_VAL_SAFE_SCAN_DIR = _sp.validate_safe_scan_dir
+_ORIG_GS_IS_SYMLINK = _gs.is_symlink_or_reparse
+
+
+@dataclasses.dataclass
+class _ScanDirsCache:
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    mgr_id: int = -1
+    file_sig: tuple[int, int, int] | None = None
+    env_sig: tuple[str, ...] = ()
+    dirs: tuple[str, ...] = ()
+
+
+APP_SCAN_DIRS_CACHE_KEY: web.AppKey[_ScanDirsCache] = web.AppKey(
+    "easy_scan_dirs_cache", _ScanDirsCache
+)
+
+
+def _cached_dirs_still_valid(dirs: tuple[str, ...]) -> bool:
+    for raw_dir in dirs:
+        try:
+            st = os.lstat(raw_dir)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or _stat_is_symlink_or_reparse(st):
+            return False
+    return True
+
+
+def _scan_dirs_file_sig(scan_root: pathlib.Path) -> tuple[bool, tuple[int, int, int] | None]:
+    try:
+        st = os.lstat(scan_root / _USER_SCAN_DIRS_FILE)
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    if _stat_is_symlink_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+        return False, None
+    return True, (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+
+
+def _can_use_scan_dirs_cache(app: web.Application, mgr: CatalogManager) -> pathlib.Path | None:
+    if (
+        type(mgr) is not CatalogManager
+        or "list_user_scan_dirs" in vars(mgr)
+        or CatalogManager.list_user_scan_dirs is not _ORIG_MGR_LIST_SCAN_DIRS
+        or _sp.load_user_scan_dirs is not _ORIG_LOAD_USER_SCAN_DIRS
+        or _sp.validate_safe_scan_dir is not _ORIG_VAL_SAFE_SCAN_DIR
+        or _gs.is_symlink_or_reparse is not _ORIG_GS_IS_SYMLINK
+        or APP_SCAN_DIRS_CACHE_KEY not in app
+    ):
+        return None
+    scan_root = getattr(mgr, "_dir", None)
+    return scan_root if isinstance(scan_root, pathlib.Path) else None
+
+
+def get_cached_user_scan_dirs(app: web.Application, mgr: CatalogManager) -> list[str]:
+    """Return validated user scan dirs with lstat+mtime cache invalidated on any disk/env change."""
+    scan_root = _can_use_scan_dirs_cache(app, mgr)
+    if scan_root is None:
+        return mgr.list_user_scan_dirs()
+    sig_ok, file_sig = _scan_dirs_file_sig(scan_root)
+    if not sig_ok:
+        return mgr.list_user_scan_dirs()
+    env_sig = tuple(os.environ.get(var, "") for var in _SCAN_CACHE_ENV_VARS)
+    cache = app[APP_SCAN_DIRS_CACHE_KEY]
+    with cache.lock:
+        if (
+            cache.mgr_id == id(mgr)
+            and cache.file_sig == file_sig
+            and cache.env_sig == env_sig
+            and _cached_dirs_still_valid(cache.dirs)
+        ):
+            return list(cache.dirs)
+    dirs = mgr.list_user_scan_dirs()
+    with cache.lock:
+        cache.mgr_id, cache.file_sig = id(mgr), file_sig
+        cache.env_sig, cache.dirs = env_sig, tuple(dirs)
+    return dirs
+
+
+def invalidate_scan_dirs_cache(app: web.Application) -> None:
+    """Clear cached scan dirs after POST/DELETE mutations."""
+    cache = app.get(APP_SCAN_DIRS_CACHE_KEY)
+    if cache is None:
+        return
+    with cache.lock:
+        cache.mgr_id, cache.file_sig, cache.env_sig, cache.dirs = -1, None, (), ()
+
+
 def register_catalog_routes(app: web.Application, manager: CatalogManager) -> None:
     """Attach catalog sync, user CRUD, profile lifecycle, running procs & Mock/Pause/Easy routes."""
     app[APP_CATALOG_MANAGER_KEY] = manager
+    app[APP_SCAN_DIRS_CACHE_KEY] = _ScanDirsCache()
     app.router.add_get("/api/catalog/status", _handle_catalog_status)
     app.router.add_post("/api/catalog/sync", _handle_catalog_sync)
     app.router.add_post("/api/catalog/reset", _handle_catalog_reset)

@@ -33,8 +33,11 @@ _FORBIDDEN_PORT, _UNKNOWN_MIN_ELAPSED_S = 3240, 5.0
 _DONGLE_UF2_FILENAME = "ds5-bridge-v0.8.0.uf2"
 _DONGLE_UF2_URL = "https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0"
 _SCAN_DIR_ID_RE = re.compile(r"^dir_[0-9a-f]{16}\Z", re.ASCII)
-_SEMVER_RE = re.compile(r"^(\d+(?:\.\d+){0,3})$", re.ASCII)
+_SEMVER_RE = re.compile(
+    r"^(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z][0-9A-Za-z.\-]*))?(?:\+[0-9A-Za-z.\-]+)?$", re.ASCII)
 _REV_R_RE = re.compile(r"^r(\d+)$", re.ASCII | re.IGNORECASE)
+_PRE_CHUNK_RE = re.compile(r"\d+|[^\d]+", re.ASCII)
+_MAX_VERSION_TOKEN_LEN = 65_536
 _VALID_LEARN_MODES: frozenset[str] = frozenset({"fps", "race", "story", "native_usb", "ignore"})
 LEARN_MODE_SPECS: dict[str, tuple[str, str, bool, str]] = {
     "fps": ("fps_shooter", "profile", False, "Shooter"),
@@ -48,17 +51,14 @@ _PRESET_BY_PROFILE: dict[str, _ep.EasyPresetId] = {
     "melee_souls": "story", "rdr2_western": "story",
 }
 _PERKS_BY_MODE: dict[str, tuple[str, ...]] = {
-    "direct_hid_yield": (
-        "курки оружия", "нативная вибрация USB", "авто-уступка игре (без конфликтов)",
-    ),
+    "direct_hid_yield": ("курки оружия", "нативная вибрация USB",
+                         "авто-уступка игре (без конфликтов)"),
     "dsx_udp": ("адаптивные курки", "работает через встроенный мост"),
     "game_asset": ("иконки кнопок PlayStation",),
     "telemetry_companion": ("телеметрия тормоза и газа", "вибрация дороги"),
     "mod_loader": ("служебный загрузчик модов",),
     "companion": ("помощник для DualSense",),
 }
-
-
 def _is_safe_exe_basename(name: str) -> bool:
     from dualsense_bridge.core._runtime._fs_guard import is_safe_exe_basename
     return is_safe_exe_basename(name)
@@ -121,11 +121,10 @@ def _val_game_id(val: Any) -> str:
 def _val_mod_id(val: Any) -> str:
     return _mc.sanitize_mod_id(
         _hu.validate_safe_text(val, field_name="mod_id", min_len=1, max_len=64,
-                               require_non_blank=True)
-    )
+                               require_non_blank=True))
 def _val_scan_path(val: Any) -> str:
-    s = _hu.validate_safe_text(val, field_name="path", min_len=1, max_len=512,
-                               require_non_blank=True).strip()
+    s = _hu.validate_safe_text(
+        val, field_name="path", min_len=1, max_len=512, require_non_blank=True).strip()
     norm = s.replace("\\", "/")
     tail = s[2:] if len(s) >= 2 and s[0].isalpha() and s[1] == ":" else s
     if norm.startswith(("//", "/??/")) or ".." in norm.split("/") or ":" in tail or any(
@@ -140,8 +139,7 @@ def _val_scan_dir_id_opt(val: Any) -> str | None:
     return s
 def _val_title_opt(v: Any) -> str | None:
     return _hu.validate_safe_optional_text(
-        v, field_name="title", require_non_blank=True, max_len=120
-    )
+        v, field_name="title", require_non_blank=True, max_len=120)
 class _StrictModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     @model_validator(mode="before")
@@ -160,9 +158,9 @@ class EasyPresetRequest(_StrictModel):
         ap, aa = self.auto_profile_enabled, self.auto_adapt
         if ap is not None and aa is not None and ap != aa:
             raise ValueError("Conflicting auto_profile_enabled and auto_adapt values")
-        vals = (self.preset, self.trigger_strength, self.haptics_strength, ap, aa,
-                self.chords_enabled)
-        if all(v is None for v in vals):
+        if all(v is None for v in (
+            self.preset, self.trigger_strength, self.haptics_strength, ap, aa, self.chords_enabled
+        )):
             raise ValueError("At least one preset field must be provided")
         return self
 class LearnGameRequest(_StrictModel):
@@ -206,7 +204,6 @@ class SmartModInstallRequest(_StrictModel):
     game_id: Annotated[str, BeforeValidator(_val_game_id)]
     mod_id: Annotated[str, BeforeValidator(_val_mod_id)]
     update: _hu.StrictBool = False
-
 def scan_dir_id(raw_dir: str) -> str:
     norm = os.path.normcase(os.path.normpath(raw_dir)).rstrip("\\/")
     return "dir_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
@@ -238,27 +235,49 @@ def _smart_mod_sort_key(m: _mc.ModCatalogEntry) -> tuple[bool, bool, str]:
     return (m.role == "loader_dependency", not m.recommended, m.name.lower())
 def _mod_guide_fields(m: _mc.ModCatalogEntry | None) -> dict[str, object]:
     if m is None:
-        lists = ("what_it_adds", "pair_with", "requires", "prerequisites_ru")
-        return {k: ([] if k in lists else (
+        ls = ("what_it_adds", "pair_with", "requires", "prerequisites_ru")
+        return {k: ([] if k in ls else (
             False if k == "recommended" else ("triggers_haptics" if k == "role" else "")
         )) for k in _GUIDE_KEYS}
     pub = m.to_public_dict()
     return {k: pub[k] for k in _GUIDE_KEYS}
 def _norm_ver_token(raw: str) -> str:
-    tok = raw.strip().rsplit("/", 1)[-1].strip() if "/" in raw else raw.strip()
-    return tok.lstrip("vV")
+    return (raw.strip().rsplit("/", 1)[-1].strip() if "/" in raw else raw.strip()).lstrip("vV")
+def _uint_cmp_key(digits: str) -> tuple[int, str]:
+    s = digits.lstrip("0") or "0"
+    return (len(s), s)
+def _pre_tok_key(tok: str) -> tuple[int, tuple[int, str], str]:
+    return (0, _uint_cmp_key(tok), "") if (tok.isascii() and tok.isdigit()) else (
+        1, (0, ""), tok.lower())
+def _pre_key(pre: str | None) -> tuple[tuple[int, tuple[int, str], tuple[Any, ...]], ...]:
+    if not pre:
+        return ()
+    return tuple(
+        (0, _uint_cmp_key(s), ()) if (s.isascii() and s.isdigit())
+        else (1, (0, ""), tuple(_pre_tok_key(t) for t in _PRE_CHUNK_RE.findall(s)))
+        for s in pre.split(".")
+    )
 def is_update_available(current_ver: str, latest_ver: str) -> bool:
     cur, lat = _norm_ver_token(current_ver), _norm_ver_token(latest_ver)
-    if not cur or not lat or lat.lower() in ("latest", "nexusmods") or cur.lower() == lat.lower():
+    if (not cur or not lat or len(cur) > _MAX_VERSION_TOKEN_LEN
+            or len(lat) > _MAX_VERSION_TOKEN_LEN
+            or lat.lower() in ("latest", "nexusmods") or cur.lower() == lat.lower()):
         return False
     cr, lr = _REV_R_RE.match(cur), _REV_R_RE.match(lat)
     if cr and lr:
-        return int(lr.group(1)) > int(cr.group(1))
+        return _uint_cmp_key(lr.group(1)) > _uint_cmp_key(cr.group(1))
     cm, lm = _SEMVER_RE.match(cur), _SEMVER_RE.match(lat)
     if cm and lm:
-        ct, lt = [int(x) for x in cm.group(1).split(".")], [int(x) for x in lm.group(1).split(".")]
-        w = max(len(ct), len(lt))
-        return tuple(lt + [0] * (w - len(lt))) > tuple(ct + [0] * (w - len(ct)))
+        ct = [_uint_cmp_key(x) for x in cm.group(1).split(".")]
+        lt = [_uint_cmp_key(x) for x in lm.group(1).split(".")]
+        w, z = max(len(ct), len(lt)), (1, "0")
+        c_core, l_core = tuple(ct + [z] * (w - len(ct))), tuple(lt + [z] * (w - len(lt)))
+        if l_core != c_core:
+            return l_core > c_core
+        c_pre, l_pre = cm.group(2), lm.group(2)
+        return (l_pre is None) if (l_pre is None) != (c_pre is None) else (
+            _pre_key(l_pre) > _pre_key(c_pre)
+        )
     return True
 def build_easy_payload(
     engine: Any, easy_ctrl: _ep.EasyPresetController, *, snapshot: Mapping[str, Any] | None = None,
@@ -289,28 +308,24 @@ def _enrich_conflict_row(row: _ObjDict, catalog: Sequence[GameMetadata]) -> _Obj
         row["action_uri"] = "ms-settings:sound"
     elif code == "STEAM_INPUT_CONFLICT" and not row.get("action_uri"):
         aid = row.get("steam_app_id")
-        if (
-            not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0)
-            and _steam_conflict_app_ids is not _ORIG_STEAM_CONFLICT_APP_IDS
+        if not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0) and (
+            _steam_conflict_app_ids is not _ORIG_STEAM_CONFLICT_APP_IDS
         ):
             ids = sorted(_steam_conflict_app_ids(catalog))
             aid = ids[0] if ids else None
         if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
             row["steam_app_id"], row["action_uri"] = aid, f"steam://nav/games/details/{aid}"
     return row
-
 def format_conflicts(raw: Mapping[str, object], catalog: Sequence[GameMetadata] = ()) -> _ObjDict:
     raw_items = raw.get("items")
     items = [_enrich_conflict_row(dict(it), catalog) for it in raw_items
              if isinstance(it, Mapping) and it.get("level") in ("warn", "error")] if isinstance(
         raw_items, list) else []
-    ok_raw = raw.get("ok_count")
-    has_err = any(i.get("level") == "error" for i in items)
+    ok_raw, has_err = raw.get("ok_count"), any(i.get("level") == "error" for i in items)
     return {
         "ready": not items, "status": "error" if has_err else ("warn" if items else "ok"),
         "count": len(items), "ok_count": ok_raw if isinstance(ok_raw, int) else 0,
         "warn_count": len(items), "items": items}
-
 def format_mod_suggestion(
     raw: Mapping[str, object] | None, cat: _mc.ModCatalog,
     installed_ids: frozenset[str] = frozenset(),
@@ -335,8 +350,7 @@ def format_mod_suggestion(
     if not rows:
         return None
     rows.sort(key=lambda p: _smart_mod_sort_key(p[0]) if p[0] is not None else (
-        False, True, str(p[1].get("name", "")).lower()
-    ))
+        False, True, str(p[1].get("name", "")).lower()))
     primary, first = rows[0]
     return {
         "game_id": raw.get("game_id", ""), "game_title": raw.get("game_title", ""),
@@ -345,9 +359,7 @@ def format_mod_suggestion(
         "tier": mod_ui_tier(primary) if primary else "tier2_nexus",
         "page_url": primary.page_url if primary else "",
         "perks": mod_perks(primary) if primary else ["адаптивные курки", "вибрация DualSense"],
-        **_mod_guide_fields(primary), "mods": [item for _, item in rows],
-    }
-
+        **_mod_guide_fields(primary), "mods": [item for _, item in rows]}
 def build_dongle_payload(
     cat: _mc.ModCatalog, *, telemetry: Mapping[str, object] | None = None
 ) -> dict[str, object]:
@@ -400,13 +412,11 @@ def _smart_mods_for(
 ) -> list[_ObjDict]:
     entries = sorted(
         (m for m in cat.list_entries(game_id=game_id) if m.bridge_mode != "hardware_dongle"),
-        key=_smart_mod_sort_key,
-    )
+        key=_smart_mod_sort_key)
     return [_format_smart_mod(m, inst_map.get(m.id), hmap.get(m.id), staged_ids) for m in entries]
 def _game_yield_flags(gid: str, pt_mode: str, mods: list[_ObjDict], y_set: set[str]) -> _ObjDict:
     rec = pt_mode == "direct_hid_mod_yield" or any(
-        m.get("bridge_mode") == "direct_hid_yield" for m in mods
-    )
+        m.get("bridge_mode") == "direct_hid_yield" for m in mods)
     return {"direct_hid_yield_enabled": gid in y_set, "recommends_direct_hid_yield": rec}
 def _manual_user_game_row(
     row: Mapping[str, object], mods: list[_ObjDict], y_set: set[str]
@@ -423,8 +433,7 @@ def _manual_user_game_row(
         "category": str(row.get("category", "Custom")),
         "recommended_mods": list(rec_mods) if isinstance(rec_mods, list) else [],
         "recommended_preset": _recommended_preset(pt_mode, prof_id),
-        "steam_input_conflict": False, "mods": mods, **_game_yield_flags(gid, pt_mode, mods, y_set),
-    }
+        "steam_input_conflict": False, "mods": mods, **_game_yield_flags(gid, pt_mode, mods, y_set)}
 def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDict], int]:
     mgr, inst = app[APP_CATALOG_MANAGER_KEY], app[_rm.APP_MOD_INSTALLER_KEY]
     cat, dl = app[_rm.APP_MOD_CATALOG_KEY], app[_rm.APP_MOD_DOWNLOADER_KEY]
@@ -437,11 +446,9 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
     y_games = arb.get("direct_hid_yield_games", []) if isinstance(arb, Mapping) else []
     y_set = {str(x) for x in y_games}
     hmap = {s.mod_id: s for s in inst.verify_installed_health(
-        catalog=cat, direct_hid_yield_games=y_games, dsx_udp_running=dsx_is_running(app)
-    )}
+        catalog=cat, direct_hid_yield_games=y_games, dsx_udp_running=dsx_is_running(app))}
     user_rows = [r for r in mgr.list_games_dicts() if r.get("source") == "user" and r.get("id")]
-    user_ids = {str(r["id"]) for r in user_rows}
-    out, seen_ids = [], set[str]()
+    user_ids, out, seen_ids = {str(r["id"]) for r in user_rows}, [], set[str]()
     for g in installed:
         seen_ids.add(g.game_id)
         mods = _smart_mods_for(g.game_id, cat, inst_map, hmap, staged_ids)
@@ -454,16 +461,14 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
             item["source"] = "user"
         out.append(item)
     for row in user_rows:
-        gid = str(row["id"])
-        if gid not in seen_ids:
+        if (gid := str(row["id"])) not in seen_ids:
             out.append(_manual_user_game_row(
                 row, _smart_mods_for(gid, cat, inst_map, hmap, staged_ids), y_set))
     return out, len(scan_dirs)
 def collect_mod_updates(cat: _mc.ModCatalog, inst: Any) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for rec in inst.list_installed():
-        entry = lookup_mod_safe(cat, str(rec.get("mod_id", "")))
-        if entry is None:
+        if (entry := lookup_mod_safe(cat, str(rec.get("mod_id", "")))) is None:
             continue
         cur_ver = str(rec.get("version", ""))
         items.append({

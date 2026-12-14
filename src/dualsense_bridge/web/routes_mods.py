@@ -22,45 +22,38 @@ from pydantic import (
     model_validator,
 )
 
+import dualsense_bridge.mods.installer as _mi
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_live as _rl
+import dualsense_bridge.web.routes_ops as _ro
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.game_scanner import scan_installed_games
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry, ModTier
 from dualsense_bridge.mods.downloader import ModDownloader
-from dualsense_bridge.mods.installer import (
-    MAX_ZIP_UPLOAD_BYTES,
-    ModInstaller,
-    _extract_leaf_label,
-    validate_safe_game_dir,
-)
-from dualsense_bridge.web.http_utils import (
-    StrictBool,
-    UnsupportedMediaTypeError,
-    error_json,
-    error_response_for,
-    is_disallowed_text_char,
-    parse_json_object,
-    sanitize_error_message,
-    strict_json_response,
-    validate_catalog_id,
-    validate_safe_optional_text,
-    validate_safe_text,
-    validate_str_list,
-)
+from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
+from dualsense_bridge.web.http_utils import StrictBool
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
-from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+
+_extract_leaf_label, validate_safe_game_dir = _mi._extract_leaf_label, _mi.validate_safe_game_dir
+APP_ENGINE_KEY = _rl.APP_ENGINE_KEY
+persist_direct_hid_yield_games = _ro.persist_direct_hid_yield_games
+UnsupportedMediaTypeError = _hu.UnsupportedMediaTypeError
+error_json, error_response_for = _hu.error_json, _hu.error_response_for
+is_disallowed_text_char, parse_json_object = _hu.is_disallowed_text_char, _hu.parse_json_object
+sanitize_error_message, strict_json_response = _hu.sanitize_error_message, _hu.strict_json_response
+validate_catalog_id, validate_str_list = _hu.validate_catalog_id, _hu.validate_str_list
+validate_safe_optional_text, validate_safe_text = (
+    _hu.validate_safe_optional_text, _hu.validate_safe_text,
+)
 
 APP_MOD_CATALOG_KEY: web.AppKey[ModCatalog] = web.AppKey("mod_catalog", ModCatalog)
 APP_MOD_DOWNLOADER_KEY: web.AppKey[ModDownloader] = web.AppKey("mod_downloader", ModDownloader)
 APP_MOD_INSTALLER_KEY: web.AppKey[ModInstaller] = web.AppKey("mod_installer", ModInstaller)
-
-_MAX_MULTIPART_PARTS = 8
-_MULTIPART_OVERHEAD_BYTES = 65_536
+_MAX_MULTIPART_PARTS, _MULTIPART_OVERHEAD_BYTES = 8, 65_536
 _MAX_MULTIPART_STREAM_BYTES = MAX_ZIP_UPLOAD_BYTES + _MULTIPART_OVERHEAD_BYTES
 _MAX_UPLOAD_FILENAME_CHARS = 256
 _MODS_CATALOG_QUERY_KEYS: frozenset[str] = frozenset({"game_id", "tier"})
-
-
 _REDACTED_MOD_PATH_KEYS: frozenset[str] = frozenset({"staged_path", "target_dir", "backup_dir"})
 _REDACTED_GAME_PATH_KEYS: frozenset[str] = frozenset({"install_dir"})
 
@@ -68,35 +61,26 @@ _REDACTED_GAME_PATH_KEYS: frozenset[str] = frozenset({"install_dir"})
 def _public_staged_record(rec: Mapping[str, Any]) -> dict[str, Any]:
     """Return a client-safe staged mod record without host filesystem paths."""
     return {k: v for k, v in rec.items() if k not in _REDACTED_MOD_PATH_KEYS}
-
-
 def _public_installed_record(rec: Mapping[str, Any]) -> dict[str, Any]:
     """Return a client-safe installed mod record with target_label and file_count (Zero-PII)."""
     label = str(rec.get("target_label") or _extract_leaf_label(str(rec.get("target_dir", ""))))
     created, backed = rec.get("created_files"), rec.get("backed_up_files")
     raw_fc = rec.get("file_count")
     fc = (
-        int(raw_fc)
-        if isinstance(raw_fc, int) and not isinstance(raw_fc, bool)
+        int(raw_fc) if isinstance(raw_fc, int) and not isinstance(raw_fc, bool)
         else (len(created) if isinstance(created, (list, tuple)) else 0)
         + (len(backed) if isinstance(backed, (list, tuple)) else 0)
     )
     out = {k: v for k, v in rec.items() if k not in _REDACTED_MOD_PATH_KEYS}
-    out["target_label"] = label
-    out["file_count"] = fc
+    out["target_label"], out["file_count"] = label, fc
     out.setdefault("game_id", "")
     out.setdefault("version", "")
     return out
-
-
 def _public_installed_game(rec: Mapping[str, Any]) -> dict[str, Any]:
     """Return a client-safe installed game record with leaf install_label (Zero-PII)."""
     label = str(rec.get("install_label") or _extract_leaf_label(str(rec.get("install_dir", ""))))
     out = {k: v for k, v in rec.items() if k not in _REDACTED_GAME_PATH_KEYS}
-    out["install_label"] = label
-    return out
-
-
+    return {**out, "install_label": label}
 class _MultipartSizeLimitError(ValueError):
     """Raised when a multipart upload exceeds cumulative stream or overhead byte caps."""
 
@@ -405,41 +389,18 @@ def _validate_catalog_zip_entry(
     return entry
 
 
-def persist_direct_hid_yield_games(engine: Any, snap: Any = None) -> None:
-    """Persist active direct_hid_yield_games into easy_prefs.json when supported by chains."""
-    get_chains = getattr(engine, "get_auto_chains", None)
-    chains = get_chains() if callable(get_chains) else None
-    persist = getattr(chains, "persist_direct_hid_yield_games", None)
-    if not callable(persist):
-        return
-    has_arb = isinstance(snap, Mapping) and isinstance(snap.get("arbitration"), Mapping)
-    src = snap if has_arb else None
-    if src is None:
-        get_snap = getattr(engine, "get_snapshot", None)
-        src = get_snap() if callable(get_snap) else {}
-    arb = src.get("arbitration", {}) if isinstance(src, Mapping) else {}
-    games = arb.get("direct_hid_yield_games", ()) if isinstance(arb, Mapping) else ()
-    if isinstance(games, (list, tuple, set, frozenset)):
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            persist(games)
-
-
 def _collect_installed_yield_games(
     installer: ModInstaller | None, catalog: ModCatalog | None
 ) -> set[str]:
     if installer is None or catalog is None:
         return set()
     seeds: set[str] = set()
-    with contextlib.suppress(OSError, ValueError, RuntimeError):
-        for rec in installer.list_installed():
-            entry = _lookup_catalog_entry(catalog, str(rec.get("mod_id", "")))
-            if entry is None or entry.bridge_mode != "direct_hid_yield":
-                continue
-            gid = str(rec.get("game_id", "")).strip()
-            if gid:
-                seeds.add(gid)
-            else:
-                seeds.update(entry.games)
+    for rec in installer.list_installed():
+        entry = _lookup_catalog_entry(catalog, str(rec.get("mod_id", "")))
+        if entry is None or entry.bridge_mode != "direct_hid_yield":
+            continue
+        gid = str(rec.get("game_id", "")).strip()
+        seeds.add(gid) if gid else seeds.update(entry.games)
     return seeds
 
 
@@ -448,9 +409,12 @@ def seed_direct_hid_yield_games(app: web.Application) -> None:
     engine = app.get(APP_ENGINE_KEY)
     if engine is None:
         return
-    seeds = _collect_installed_yield_games(
-        app.get(APP_MOD_INSTALLER_KEY), app.get(APP_MOD_CATALOG_KEY)
-    )
+    try:
+        seeds = _collect_installed_yield_games(
+            app.get(APP_MOD_INSTALLER_KEY), app.get(APP_MOD_CATALOG_KEY)
+        )
+    except (OSError, ValueError, RuntimeError):
+        seeds = set()
     get_chains = getattr(engine, "get_auto_chains", None)
     chains = get_chains() if callable(get_chains) else None
     getter = getattr(chains, "get_persisted_direct_hid_yield_games", None)
@@ -484,23 +448,18 @@ def _capture_uninstall_yield_games(
 
 
 def _clear_yield_after_uninstall(
-    app: web.Application,
-    installer: ModInstaller,
-    catalog: ModCatalog | None,
+    app: web.Application, installer: ModInstaller, catalog: ModCatalog | None,
     target_games: set[str],
 ) -> None:
     engine = app.get(APP_ENGINE_KEY)
     if not target_games or engine is None or catalog is None:
         return
-    remaining = _collect_installed_yield_games(installer, catalog)
-    to_clear = sorted(target_games - remaining)
-    if not to_clear:
+    try:
+        remaining = _collect_installed_yield_games(installer, catalog)
+    except (OSError, ValueError, RuntimeError):
         return
-    snap: Any = None
     with contextlib.suppress(OSError, ValueError, RuntimeError):
-        for gid in to_clear:
-            snap = engine.toggle_direct_hid_yield_game(gid, False)
-        persist_direct_hid_yield_games(engine, snap)
+        _ro.clear_yield_games_atomic(engine, sorted(target_games - remaining))
 
 
 async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
@@ -543,23 +502,37 @@ def resolve_mod_target_dir(
     return pathlib.Path(matched.install_dir)
 
 
-def enable_yield_for_installed_mods(
-    app: web.Application, entries: Sequence[ModCatalogEntry | None], game_id: str
-) -> bool:
-    """Enable & persist Direct-HID Yield for any installed direct_hid_yield mod entry (CJ-04)."""
-    engine = app.get(APP_ENGINE_KEY)
-    if engine is None:
-        return False
+def _target_yield_games(entries: Sequence[ModCatalogEntry | None], game_id: str) -> list[str]:
     y_games: set[str] = set()
     for ent in entries:
         if ent is not None and ent.bridge_mode == "direct_hid_yield":
             y_games.update({game_id} if game_id else ent.games)
-    if not y_games:
+    return sorted(y_games)
+
+
+def enable_yield_for_installed_mods(
+    app: web.Application, entries: Sequence[ModCatalogEntry | None], game_id: str
+) -> bool:
+    """Enable & persist Direct-HID Yield atomically, reverting partial toggles on error."""
+    engine = app.get(APP_ENGINE_KEY)
+    if engine is None:
         return False
-    snap: Any = None
-    for gid in sorted(y_games):
-        snap = engine.toggle_direct_hid_yield_game(gid, True)
-    persist_direct_hid_yield_games(engine, snap)
+    targets = _target_yield_games(entries, game_id)
+    if not targets:
+        return False
+    prior_folded = _ro.snapshot_engine_yield_folded(engine)
+    added, snap = list[str](), None
+    try:
+        for gid in targets:
+            snap = engine.toggle_direct_hid_yield_game(gid, True)
+            if gid.strip().casefold() not in prior_folded:
+                added.append(gid)
+        persist_direct_hid_yield_games(engine, snap)
+    except BaseException:
+        for gid in reversed(added):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                engine.toggle_direct_hid_yield_game(gid, False)
+        raise
     return True
 
 
@@ -606,11 +579,7 @@ async def _handle_games_scan(request: web.Request) -> web.Response:
 
 
 def _load_buyers_guide(manager: CatalogManager | None) -> Any:
-    if manager is not None:
-        return manager.buyers_guide
-    return load_json_resource("buyers_guide.json")
-
-
+    return manager.buyers_guide if manager is not None else load_json_resource("buyers_guide.json")
 async def _handle_buyers_guide(request: web.Request) -> web.Response:
     manager = request.app.get(APP_CATALOG_MANAGER_KEY)
     try:
@@ -675,45 +644,92 @@ async def _prepare_bundle_entries(
         todo.append(ent)
     return todo, all_entries
 
+async def _await_shielded_drain(fut: asyncio.Future[Any]) -> tuple[bool, Any]:
+    while not fut.done():
+        try:
+            await asyncio.shield(fut)
+        except BaseException:
+            if fut.done():
+                break
+    if fut.cancelled():
+        return False, None
+    try:
+        return True, fut.result()
+    except BaseException:
+        return False, None
+async def _drain_and_rollback_install(
+    app: web.Application, inst: ModInstaller, entries: Sequence[ModCatalogEntry | None],
+    gid: str, prior_yield: frozenset[str], installed_recs: list[Any],
+    in_flight_install: asyncio.Future[Any] | None, in_flight_yield: asyncio.Future[bool] | None,
+    yield_committed: bool,
+) -> None:
+    if in_flight_install is not None:
+        ok_rec, rec = await _await_shielded_drain(in_flight_install)
+        if ok_rec and rec is not None:
+            installed_recs.append(rec)
+    if in_flight_yield is not None:
+        ok_y, y_res = await _await_shielded_drain(in_flight_yield)
+        yield_committed = yield_committed or bool(ok_y and y_res)
+    engine = app.get(APP_ENGINE_KEY)
+    if yield_committed and engine is not None:
+        targets = _target_yield_games(entries, gid)
+        await _await_shielded_drain(asyncio.ensure_future(
+            asyncio.to_thread(_ro.revert_yield_games_sync, engine, targets, prior_yield)))
+    for rec in reversed(installed_recs):
+        await _await_shielded_drain(
+            asyncio.ensure_future(asyncio.to_thread(inst.uninstall_mod, rec.mod_id)))
 async def _install_bundle_steps(
     app: web.Application, mod_id: str, target_path: pathlib.Path, *, game_id: str
 ) -> tuple[list[dict[str, Any]], bool]:
-    inst = app[APP_MOD_INSTALLER_KEY]
+    inst, engine = app[APP_MOD_INSTALLER_KEY], app.get(APP_ENGINE_KEY)
     todo, all_entries = await _prepare_bundle_entries(app, mod_id)
-    installed_recs: list[Any] = []
+    prior_y = _ro.snapshot_engine_yield_folded(engine) if engine is not None else frozenset()
+    recs, if_inst, if_y, y_done = (
+        list[Any](), cast(asyncio.Future[Any] | None, None),
+        cast(asyncio.Future[bool] | None, None), False,
+    )
     try:
         for ent in todo:
-            rec = await asyncio.to_thread(
+            if_inst = asyncio.ensure_future(asyncio.to_thread(
                 inst.install_staged_zip, ent.id, target_path,
-                game_id=game_id, expected_zip_sha256=ent.pinned_sha256,
-            )
-            installed_recs.append(rec)
-        yield_on = await asyncio.to_thread(
-            enable_yield_for_installed_mods, app, all_entries, game_id
-        )
+                game_id=game_id, expected_zip_sha256=ent.pinned_sha256))
+            rec = await asyncio.shield(if_inst)
+            if_inst = None
+            recs.append(rec)
+        if_y = asyncio.ensure_future(
+            asyncio.to_thread(enable_yield_for_installed_mods, app, all_entries, game_id))
+        y_on = await asyncio.shield(if_y)
+        if_y, y_done = None, bool(y_on)
     except BaseException:
-        for rec in reversed(installed_recs):
-            with contextlib.suppress(OSError, ValueError):
-                await asyncio.to_thread(inst.uninstall_mod, rec.mod_id)
+        await _drain_and_rollback_install(
+            app, inst, all_entries, game_id, prior_y, recs, if_inst, if_y, y_done)
         raise
-    return [_public_installed_record(r.to_dict()) for r in installed_recs], yield_on
-
+    return [_public_installed_record(r.to_dict()) for r in recs], y_on
 async def _install_single_mod(
     app: web.Application, inst: ModInstaller, entry: ModCatalogEntry | None,
     mod_id: str, tpath: pathlib.Path, gid: str,
 ) -> tuple[dict[str, Any], bool]:
-    sha = entry.pinned_sha256 if entry is not None else None
-    rec = await asyncio.to_thread(
-        inst.install_staged_zip, mod_id, tpath, game_id=gid, expected_zip_sha256=sha
+    sha, engine = (entry.pinned_sha256 if entry is not None else None), app.get(APP_ENGINE_KEY)
+    prior_y = _ro.snapshot_engine_yield_folded(engine) if engine is not None else frozenset()
+    recs, if_inst, if_y, y_done = (
+        list[Any](), cast(asyncio.Future[Any] | None, None),
+        cast(asyncio.Future[bool] | None, None), False,
     )
     try:
-        y_on = await asyncio.to_thread(enable_yield_for_installed_mods, app, [entry], gid)
+        if_inst = asyncio.ensure_future(asyncio.to_thread(
+            inst.install_staged_zip, mod_id, tpath, game_id=gid, expected_zip_sha256=sha))
+        rec = await asyncio.shield(if_inst)
+        if_inst = None
+        recs.append(rec)
+        if_y = asyncio.ensure_future(
+            asyncio.to_thread(enable_yield_for_installed_mods, app, [entry], gid))
+        y_on = await asyncio.shield(if_y)
+        if_y, y_done = None, bool(y_on)
     except BaseException:
-        with contextlib.suppress(OSError, ValueError):
-            await asyncio.to_thread(inst.uninstall_mod, rec.mod_id)
+        await _drain_and_rollback_install(
+            app, inst, [entry], gid, prior_y, recs, if_inst, if_y, y_done)
         raise
     return _public_installed_record(rec.to_dict()), y_on
-
 async def exec_mods_install(request: web.Request, *, force_bundle: bool = False) -> web.Response:
     inst, cat = request.app[APP_MOD_INSTALLER_KEY], request.app.get(APP_MOD_CATALOG_KEY)
     try:
@@ -736,13 +752,10 @@ async def exec_mods_install(request: web.Request, *, force_bundle: bool = False)
                 steps[-1] if steps else {
                     "mod_id": entry.id, "game_id": gid,
                     "target_label": _extract_leaf_label(str(tpath)),
-                    "version": entry.version, "file_count": 0,
-                },
+                    "version": entry.version, "file_count": 0},
             )
-            return strict_json_response(
-                {"ok": True, "data": {**primary, "installed_steps": steps,
-                                      "direct_hid_yield_enabled": y_on}}
-            )
+            return strict_json_response({"ok": True, "data": {
+                **primary, "installed_steps": steps, "direct_hid_yield_enabled": y_on}})
         pub, y_on = await _install_single_mod(request.app, inst, entry, req.mod_id, tpath, gid)
     except (FileNotFoundError, KeyError) as exc:
         return error_json(sanitize_error_message(exc), status=404)
@@ -752,37 +765,31 @@ async def exec_mods_install(request: web.Request, *, force_bundle: bool = False)
         return error_response_for(exc, status=400)
     except TimeoutError:
         return error_json(
-            "Upstream download request timed out", status=504, error_code="UPSTREAM_TIMEOUT"
-        )
+            "Upstream download request timed out", status=504, error_code="UPSTREAM_TIMEOUT")
     except aiohttp.ClientError as exc:
         return error_response_for(exc, status=502)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return strict_json_response({"ok": True, "data": {**pub, "direct_hid_yield_enabled": y_on}})
-
 async def _handle_mods_install(request: web.Request) -> web.Response:
     return await exec_mods_install(request, force_bundle=False)
-
 def register_mod_routes(
-    app: web.Application,
-    *,
-    catalog: ModCatalog | None = None,
-    downloader: ModDownloader | None = None,
-    installer: ModInstaller | None = None,
+    app: web.Application, *, catalog: ModCatalog | None = None,
+    downloader: ModDownloader | None = None, installer: ModInstaller | None = None,
 ) -> None:
     """Attach Mod Hub, Game Scanner, and Buyer's Guide routes to the aiohttp app."""
     cat = catalog or ModCatalog()
     dl = downloader or ModDownloader(cat)
-    inst = installer or ModInstaller(staging_root=dl.staging_root)
-    app[APP_MOD_CATALOG_KEY] = cat
-    app[APP_MOD_DOWNLOADER_KEY] = dl
-    app[APP_MOD_INSTALLER_KEY] = inst
-
-    app.router.add_get("/api/mods/catalog", _handle_mods_catalog)
-    app.router.add_post("/api/mods/download", _handle_mods_download)
-    app.router.add_post("/api/mods/upload-zip", _handle_mods_upload_zip)
-    app.router.add_post("/api/mods/install", _handle_mods_install)
-    app.router.add_post("/api/mods/uninstall", _handle_mods_uninstall)
-    app.router.add_get("/api/games/scan", _handle_games_scan)
-    app.router.add_get("/api/buyers-guide", _handle_buyers_guide)
+    app[APP_MOD_CATALOG_KEY], app[APP_MOD_DOWNLOADER_KEY] = cat, dl
+    app[APP_MOD_INSTALLER_KEY] = installer or ModInstaller(staging_root=dl.staging_root)
+    for method, path, fn in (
+        ("GET", "/api/mods/catalog", _handle_mods_catalog),
+        ("POST", "/api/mods/download", _handle_mods_download),
+        ("POST", "/api/mods/upload-zip", _handle_mods_upload_zip),
+        ("POST", "/api/mods/install", _handle_mods_install),
+        ("POST", "/api/mods/uninstall", _handle_mods_uninstall),
+        ("GET", "/api/games/scan", _handle_games_scan),
+        ("GET", "/api/buyers-guide", _handle_buyers_guide),
+    ):
+        app.router.add_route(method, path, fn)
     seed_direct_hid_yield_games(app)

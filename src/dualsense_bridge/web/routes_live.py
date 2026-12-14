@@ -6,18 +6,11 @@ import asyncio
 import contextlib
 import dataclasses
 import math
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from aiohttp import web
-from pydantic import (
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsMode
@@ -25,7 +18,6 @@ from dualsense_bridge.audio.live_stream import LiveSinkMode
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.telemetry.models import TelemetrySource
-from dualsense_bridge.transport.base import ConnectionMode
 from dualsense_bridge.web.http_utils import (
     StrictBool,
     StrictFloat,
@@ -39,8 +31,6 @@ from dualsense_bridge.web.http_utils import (
     strict_json_response,
     strict_optional_str,
     strict_str,
-    validate_catalog_id,
-    validate_str_list,
 )
 
 APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
@@ -48,6 +38,7 @@ APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
 )
 APP_DSX_KEY: web.AppKey[DsxUdpServer] = web.AppKey("dsx", DsxUdpServer)
 APP_UNKNOWN_TRACKER_KEY: web.AppKey[Any] = web.AppKey("easy_unknown_tracker", object)
+APP_MIC_DSP_LOCK_KEY: web.AppKey[asyncio.Lock] = web.AppKey("mic_dsp_lock", asyncio.Lock)
 
 
 class LiveHapticsStartRequest(BaseModel):
@@ -73,115 +64,6 @@ class TelemetrySimulateRequest(BaseModel):
     wheel_slip_front: StrictFloat = Field(default=0.25, ge=0.0, le=2.0)
     wheel_slip_rear: StrictFloat = Field(default=0.30, ge=0.0, le=2.0)
     kerb_vibration: StrictFloat = Field(default=0.0, ge=0.0, le=1.0)
-
-
-class ConnectionPolicyRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    force_override_native: StrictOptBool = None
-    auto_profile_enabled: StrictOptBool = None
-    simulated_connection_mode: Annotated[
-        ConnectionMode | None, BeforeValidator(strict_optional_str)
-    ] = None
-    direct_hid_yield_games: list[str] | None = Field(default=None, max_length=64)
-    toggle_direct_hid_game: str | None = Field(default=None, min_length=1, max_length=64)
-    toggle_direct_hid_enabled: StrictOptBool = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_nulls(cls, data: Any) -> Any:
-        return reject_null_fields(data)
-
-    @field_validator("toggle_direct_hid_game", mode="before")
-    @classmethod
-    def _val_toggle_game(cls, value: Any) -> str | None:
-        if value is None:
-            return None
-        return validate_catalog_id(value, field_name="toggle_direct_hid_game")
-
-    @field_validator("direct_hid_yield_games", mode="before")
-    @classmethod
-    def _val_yield_games(cls, value: Any) -> list[str] | None:
-        if value is None:
-            return None
-        items = validate_str_list(
-            value,
-            field_name="direct_hid_yield_games",
-            min_items=0,
-            max_items=64,
-            max_item_len=64,
-        )
-        return [validate_catalog_id(item, field_name="direct_hid_yield_games") for item in items]
-
-    @model_validator(mode="after")
-    def _val_toggle_pair(self) -> ConnectionPolicyRequest:
-        if (self.toggle_direct_hid_game is None) != (self.toggle_direct_hid_enabled is None):
-            raise ValueError(
-                "toggle_direct_hid_game and toggle_direct_hid_enabled must be provided together"
-            )
-        return self
-
-
-def _persist_yield_games(engine: DualSenseWorkbenchEngine, arb: dict[str, Any]) -> None:
-    games = arb.get("direct_hid_yield_games", ())
-    if not isinstance(games, (list, tuple, set, frozenset)):
-        return
-    with contextlib.suppress(OSError, ValueError, RuntimeError):
-        chains = engine.get_auto_chains()
-        if hasattr(chains, "persist_direct_hid_yield_games"):
-            chains.persist_direct_hid_yield_games(games)
-            return
-        engine.get_easy_prefs_store().save_direct_hid_yield_games(games)
-
-
-def _snapshot_policy_prior(
-    engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
-) -> tuple[bool | None, ConnectionMode | None, list[str] | None]:
-    prior_arb = engine.get_snapshot().get("arbitration", {})
-    p_force = (
-        prior_arb.get("force_override_native") if req.force_override_native is not None else None
-    )
-    p_mode: ConnectionMode | None = (
-        prior_arb.get("connection_mode") if req.simulated_connection_mode is not None else None
-    )
-    p_games: list[str] | None = (
-        list(prior_arb.get("direct_hid_yield_games", ()))
-        if req.direct_hid_yield_games is not None
-        else None
-    )
-    return p_force, p_mode, p_games
-
-
-def _apply_connection_policy(
-    engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
-) -> dict[str, Any]:
-    prior_force, prior_mode, prior_games = _snapshot_policy_prior(engine, req)
-    arb = engine.set_connection_policy(
-        force_override_native=req.force_override_native,
-        simulated_connection_mode=req.simulated_connection_mode,
-        direct_hid_yield_games=req.direct_hid_yield_games,
-    )
-    if req.toggle_direct_hid_game is not None and req.toggle_direct_hid_enabled is not None:
-        try:
-            toggled = engine.toggle_direct_hid_yield_game(
-                req.toggle_direct_hid_game, req.toggle_direct_hid_enabled
-            )
-        except ValueError:
-            if prior_force is not None or prior_mode is not None or prior_games is not None:
-                with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    engine.set_connection_policy(
-                        force_override_native=prior_force,
-                        simulated_connection_mode=prior_mode,
-                        direct_hid_yield_games=prior_games,
-                    )
-            raise
-        arb = toggled["arbitration"] if isinstance(toggled.get("arbitration"), dict) else toggled
-    if req.auto_profile_enabled is not None:
-        engine.set_auto_profile_enabled(req.auto_profile_enabled)
-        arb = engine.get_snapshot()["arbitration"]
-    if req.direct_hid_yield_games is not None or req.toggle_direct_hid_game is not None:
-        _persist_yield_games(engine, arb)
-    return arb
 
 
 async def _handle_live_start(request: web.Request) -> web.Response:
@@ -267,31 +149,14 @@ async def _handle_telemetry_simulate(request: web.Request) -> web.Response:
     return strict_json_response({"ok": True, "data": data})
 
 
-async def _handle_connection_policy(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        req = ConnectionPolicyRequest.model_validate(
-            await parse_json_object(request, allow_empty=True)
-        )
-        arb = await asyncio.to_thread(_apply_connection_policy, engine, req)
-    except (ValidationError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return strict_json_response({"ok": True, "data": arb})
-
-
-_HAPTICS_T2_KEYS: tuple[str, ...] = ("haptics_mode", "center_duck_strength", "transient_boost")
-
-
 class HapticsRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    crossover_hz: StrictFloat = Field(default=160.0, ge=40.0, le=500.0)
-    haptics_gain: StrictFloat = Field(default=1.25, ge=0.0, le=4.0)
-    rumble_vcm_gain: StrictFloat = Field(default=0.85, ge=0.0, le=2.0)
-    audio_to_haptics_enabled: StrictBool = True
-    rumble_to_vcm_enabled: StrictBool = True
+    crossover_hz: StrictOptFloat = Field(default=None, ge=40.0, le=500.0)
+    haptics_gain: StrictOptFloat = Field(default=None, ge=0.0, le=4.0)
+    rumble_vcm_gain: StrictOptFloat = Field(default=None, ge=0.0, le=2.0)
+    audio_to_haptics_enabled: StrictOptBool = None
+    rumble_to_vcm_enabled: StrictOptBool = None
     haptics_mode: Annotated[HapticsMode | None, BeforeValidator(strict_optional_str)] = None
     center_duck_strength: StrictOptFloat = Field(default=None, ge=0.0, le=1.0)
     transient_boost: StrictOptFloat = Field(default=None, ge=0.0, le=2.0)
@@ -302,32 +167,59 @@ class HapticsRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _reject_null_t2_fields(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            for key in _HAPTICS_T2_KEYS:
-                if key in data and data[key] is None:
-                    raise ValueError(f"{key} must not be null")
-        return data
+        return reject_null_fields(data)
 
 
 class MicDspRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictBool = True
-    hpf_cutoff_hz: StrictFloat = Field(default=100.0, ge=20.0, le=400.0)
-    open_threshold_db: StrictFloat = Field(default=-38.0, ge=-70.0, le=-5.0)
-    close_threshold_db: StrictFloat = Field(default=-44.0, ge=-80.0, le=-5.0)
-    closed_floor_db: StrictFloat = Field(default=-30.0, ge=-60.0, le=0.0)
-    boost_db: StrictFloat = Field(default=12.0, ge=0.0, le=24.0)
+    enabled: StrictOptBool = None
+    hpf_cutoff_hz: StrictOptFloat = Field(default=None, ge=20.0, le=400.0)
+    open_threshold_db: StrictOptFloat = Field(default=None, ge=-70.0, le=-5.0)
+    close_threshold_db: StrictOptFloat = Field(default=None, ge=-80.0, le=-5.0)
+    closed_floor_db: StrictOptFloat = Field(default=None, ge=-60.0, le=0.0)
+    boost_db: StrictOptFloat = Field(default=None, ge=0.0, le=24.0)
     run_test_signal: StrictBool = False
     signal_mode: Annotated[
         Literal["speech_plus_rumble", "quiet_noise"], BeforeValidator(strict_str)
     ] = "speech_plus_rumble"
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
     @model_validator(mode="after")
     def _val_hysteresis(self) -> MicDspRequest:
-        if self.close_threshold_db > self.open_threshold_db:
+        if (
+            self.open_threshold_db is not None
+            and self.close_threshold_db is not None
+            and self.close_threshold_db > self.open_threshold_db
+        ):
             raise ValueError("close_threshold_db must be <= open_threshold_db")
         return self
+
+
+def _build_merged_mic_dsp_cfg(
+    engine: DualSenseWorkbenchEngine, req: MicDspRequest
+) -> MicDspConfig:
+    merged = dataclasses.asdict(MicDspConfig())
+    audio_blk = engine.get_snapshot().get("audio")
+    cur_cfg = audio_blk.get("mic_dsp_config") if isinstance(audio_blk, Mapping) else None
+    if isinstance(cur_cfg, Mapping):
+        for key in merged:
+            if key in cur_cfg and cur_cfg[key] is not None:
+                merged[key] = cur_cfg[key]
+    for key in (
+        "enabled", "hpf_cutoff_hz", "open_threshold_db",
+        "close_threshold_db", "closed_floor_db", "boost_db",
+    ):
+        val = getattr(req, key)
+        if val is not None:
+            merged[key] = val
+    if float(merged["close_threshold_db"]) > float(merged["open_threshold_db"]):
+        raise ValueError("close_threshold_db must be <= open_threshold_db")
+    return MicDspConfig(**merged)
 
 
 async def _handle_haptics(request: web.Request) -> web.Response:
@@ -372,20 +264,15 @@ async def _handle_haptics(request: web.Request) -> web.Response:
 
 async def _handle_mic_dsp(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
+    mic_lock = request.app.get(APP_MIC_DSP_LOCK_KEY)
     try:
         req = MicDspRequest.model_validate(await parse_json_object(request))
-        cfg = MicDspConfig(
-            enabled=req.enabled,
-            hpf_cutoff_hz=req.hpf_cutoff_hz,
-            open_threshold_db=req.open_threshold_db,
-            close_threshold_db=req.close_threshold_db,
-            closed_floor_db=req.closed_floor_db,
-            boost_db=req.boost_db,
-        )
-        updated_m = await asyncio.to_thread(engine.update_mic_dsp_config, cfg)
-        await asyncio.to_thread(
-            engine.persist_pro_feature_config, "mic_dsp", dataclasses.asdict(updated_m)
-        )
+        async with mic_lock if mic_lock is not None else contextlib.nullcontext():
+            cfg = await asyncio.to_thread(_build_merged_mic_dsp_cfg, engine, req)
+            updated_m = await asyncio.to_thread(engine.update_mic_dsp_config, cfg)
+            await asyncio.to_thread(
+                engine.persist_pro_feature_config, "mic_dsp", dataclasses.asdict(updated_m)
+            )
         result: dict[str, Any] = {"updated": True}
         if req.run_test_signal:
             if req.signal_mode == "speech_plus_rumble":
@@ -408,6 +295,7 @@ async def _handle_mic_dsp(request: web.Request) -> web.Response:
 
 def register_live_routes(app: web.Application) -> None:
     """Attach Audio DSP, Live Audio-to-Haptics, Racing Telemetry & Connection Policy routes."""
+    app[APP_MIC_DSP_LOCK_KEY] = asyncio.Lock()
     app.router.add_post("/api/audio/haptics", _handle_haptics)
     app.router.add_post("/api/audio/mic-dsp", _handle_mic_dsp)
     app.router.add_post("/api/audio/live/start", _handle_live_start)
@@ -417,4 +305,3 @@ def register_live_routes(app: web.Application) -> None:
     app.router.add_post("/api/telemetry/stop", _handle_telemetry_stop)
     app.router.add_get("/api/telemetry/status", _handle_telemetry_status)
     app.router.add_post("/api/telemetry/simulate", _handle_telemetry_simulate)
-    app.router.add_post("/api/connection/policy", _handle_connection_policy)

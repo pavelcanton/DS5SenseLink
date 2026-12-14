@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from aiohttp import web
@@ -178,6 +179,25 @@ class DsuStartRequest(BaseModel):
         return self
 
 
+def apply_chords_enabled_sync(engine: Any, enabled: bool) -> None:
+    """Update & persist hardware-deck chords_enabled to settings.json and easy_prefs.json."""
+    prior_cfg = engine.get_hardware_deck_status().get("config", {})
+    prior_val = (
+        bool(prior_cfg.get("chords_enabled", False)) if isinstance(prior_cfg, Mapping) else False
+    )
+    status = engine.update_hardware_deck_config({"chords_enabled": enabled})
+    try:
+        if isinstance(cfg := status.get("config"), dict) and callable(
+            persist := getattr(engine, "persist_pro_feature_config", None)
+        ):
+            persist("hardware_deck", cfg)
+        engine.get_easy_prefs_store().save_chords_enabled(enabled)
+    except BaseException:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            engine.update_hardware_deck_config({"chords_enabled": prior_val})
+        raise
+
+
 async def _handle_hardware_deck_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -196,11 +216,10 @@ async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
         )
         if isinstance(cfg := status.get("config"), dict):
             await asyncio.to_thread(engine.persist_pro_feature_config, "hardware_deck", cfg)
-        if req.chords_enabled is not None:
-            with contextlib.suppress(OSError, ValueError, RuntimeError):
-                await asyncio.to_thread(
-                    engine.get_easy_prefs_store().save_chords_enabled, req.chords_enabled
-                )
+        if req.chords_enabled is not None and callable(
+            get_store := getattr(engine, "get_easy_prefs_store", None)
+        ):
+            await asyncio.to_thread(get_store().save_chords_enabled, req.chords_enabled)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:

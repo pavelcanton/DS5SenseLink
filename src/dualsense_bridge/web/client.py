@@ -22,7 +22,6 @@ from typing import Any
 from dualsense_bridge.protocol.triggers import (
     TRIGGER_PRESETS,
     TriggerEffect,
-    TriggerModeName,
     UnsafeTriggerOpcodeError,
 )
 from dualsense_bridge.web._client_discovery import (
@@ -40,7 +39,10 @@ from dualsense_bridge.web._client_discovery import (
     _format_host_header,
     _has_unsafe_path_component,
     _is_reparse_or_symlink,
+    _resolve_trigger_mode,
+    _trigger_effect_to_payload,
     _validate_finite_range,
+    _validate_trigger_dict_client,
     add_ctl_backup_parser,
     build_overlay_url,
     discover_runtime_endpoint,
@@ -60,15 +62,6 @@ _REEXPORTS = (
 )
 
 _MAX_RESPONSE_BYTES: int = 2 * 1024 * 1024
-_VALID_MODES: tuple[TriggerModeName, ...] = (
-    "off",
-    "feedback",
-    "weapon",
-    "vibration",
-    "bow",
-    "galloping",
-    "machine",
-)
 _EASY_PRESETS: tuple[str, ...] = ("auto", "fps", "race", "story", "eco")
 
 
@@ -85,33 +78,6 @@ def _parse_zones_csv(raw: str) -> tuple[int, ...]:
             raise ClientValidationError(f"Zone value {val} out of range [0, 8]")
         out.append(val)
     return tuple(out)
-
-
-def _resolve_trigger_mode(raw: str) -> TriggerModeName:
-    cleaned = raw.strip().lower()
-    for mode in _VALID_MODES:
-        if cleaned == mode:
-            return mode
-    raise ClientValidationError(
-        f"Trigger Opcode Firewall blocked mode {raw!r}; allowed: {', '.join(_VALID_MODES)}"
-    )
-
-
-def _trigger_effect_to_payload(eff: TriggerEffect) -> dict[str, Any]:
-    return {
-        "mode": eff.mode,
-        "position": eff.position,
-        "end_position": eff.end_position,
-        "strength": eff.strength,
-        "snap_force": eff.snap_force,
-        "frequency": eff.frequency,
-        "first_foot": eff.first_foot,
-        "second_foot": eff.second_foot,
-        "amplitude_a": eff.amplitude_a,
-        "amplitude_b": eff.amplitude_b,
-        "period": eff.period,
-        "zones": list(eff.zones) if eff.zones is not None else None,
-    }
 
 
 def build_validated_trigger_payload(
@@ -207,7 +173,7 @@ class BridgeLocalClient:
             headers["Content-Length"] = str(len(body_bytes))
         if csrf_token is not None:
             headers["X-CSRF-Token"] = csrf_token
-        eff_timeout = self.timeout if timeout is None else max(0.05, float(timeout))
+        eff_timeout = self.timeout if timeout is None else validate_timeout(timeout)
         conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
         try:
             conn.request(method, clean_path, body=body_bytes, headers=headers)
@@ -305,14 +271,30 @@ class BridgeLocalClient:
     def apply_trigger(self, side: str, trigger: dict[str, Any]) -> dict[str, Any]:
         if side not in ("left", "right"):
             raise ClientValidationError(f"side must be 'left' or 'right', got {side!r}")
-        return self.post("/api/triggers", {"side": side, "trigger": trigger})
+        validated = _validate_trigger_dict_client(trigger)
+        return self.post("/api/triggers", {"side": side, "trigger": validated})
 
     def disarm_triggers(self, side: str = "both") -> dict[str, Any]:
         if side not in ("left", "right", "both"):
             raise ClientValidationError(f"side must be 'left', 'right', or 'both', got {side!r}")
         sides = ("left", "right") if side == "both" else (side,)
         off_payload = build_validated_trigger_payload(mode="off")
-        results = {s: self.apply_trigger(s, off_payload).get("data", {}) for s in sides}
+        results: dict[str, Any] = {}
+        errors: dict[str, ClientTransportError] = {}
+        for s in sides:
+            try:
+                results[s] = self.apply_trigger(s, off_payload).get("data", {})
+            except ClientTransportError as exc:
+                errors[s] = exc
+        if errors:
+            first = next(iter(errors.values()))
+            failed = ", ".join(errors)
+            msg = f"Failed to disarm trigger(s) [{failed}]: {first}"
+            if all(isinstance(e, ClientHttpError) for e in errors.values()) and isinstance(
+                first, ClientHttpError
+            ):
+                raise ClientHttpError(msg, status=first.status) from first
+            raise ClientTransportError(msg) from first
         return {"ok": True, "disarmed": list(sides), "results": results}
 
     def apply_recipe(self, code: str, *, save_as: str | None = None) -> dict[str, Any]:
@@ -364,7 +346,7 @@ class BridgeLocalClient:
         )
         deadline = time.monotonic() + limit
         while True:
-            rem = max(0.05, deadline - time.monotonic())
+            rem = max(0.1, deadline - time.monotonic())
             try:
                 return self.get_status(timeout=min(self.timeout, rem))
             except ClientHttpError as exc:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import pathlib
 import sys
 import zipfile
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any
 
 from aiohttp import web
@@ -75,7 +76,11 @@ from dualsense_bridge.web.http_utils import (
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
-from dualsense_bridge.web.routes_ops import register_ops_routes
+from dualsense_bridge.web.routes_ops import (
+    clear_yield_games_atomic,
+    register_ops_routes,
+    toggle_and_persist_yield_game,
+)
 
 
 class ExportRecipeRequest(BaseModel):
@@ -616,8 +621,7 @@ async def _handle_easy_game_yield(request: web.Request) -> web.Response:
     try:
         gid = validate_catalog_id(request.match_info.get("game_id", ""), field_name="game_id")
         req = GameYieldRequest.model_validate(await parse_json_object(request))
-        snap = await asyncio.to_thread(engine.toggle_direct_hid_yield_game, gid, req.enabled)
-        await asyncio.to_thread(_rm.persist_direct_hid_yield_games, engine, snap)
+        snap = await asyncio.to_thread(toggle_and_persist_yield_game, engine, gid, req.enabled)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -675,20 +679,78 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
     return strict_json_response({"ok": True, "data": out})
 
 
+def _safe_install_ts(raw_ts: object) -> float:
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return 0.0
+    try:
+        val = float(raw_ts)
+    except OverflowError:
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+def _rollback_empty_game_id_catalog_mods(
+    inst: Any, cat: Any, game_id: str, already_handled: set[str]
+) -> tuple[list[str], list[dict[str, str]], int, set[str]]:
+    if cat is None:
+        return [], [], 0, set()
+    try:
+        installed = inst.list_installed()
+    except (OSError, ValueError, RuntimeError):
+        return [], [], 0, set()
+    gid_fold, targets = game_id.strip().casefold(), list[tuple[int, float, str, Any]]()
+    for mf in installed:
+        mf_mid, mf_gid = mf.get("mod_id"), str(mf.get("game_id") or "").strip()
+        if not isinstance(mf_mid, str) or mf_gid or mf_mid.casefold() in already_handled:
+            continue
+        entry = _rm._lookup_catalog_entry(cat, mf_mid)
+        if entry is None or gid_fold not in {g.strip().casefold() for g in entry.games}:
+            continue
+        raw_seq = mf.get("install_seq", 0)
+        seq = raw_seq if (isinstance(raw_seq, int) and not isinstance(raw_seq, bool)) else 0
+        targets.append((seq, _safe_install_ts(mf.get("installed_at", 0.0)), mf_mid, entry))
+    targets.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    rolled, failed, restored, extra_yield = [], [], 0, set[str]()
+    for _seq, _ts, mid, entry in targets:
+        try:
+            u_res = inst.uninstall_mod(mid)
+            rolled.append(mid)
+            raw_r = u_res.get("restored_files", 0)
+            if isinstance(raw_r, int) and not isinstance(raw_r, bool):
+                restored += raw_r
+            if entry.bridge_mode == "direct_hid_yield":
+                extra_yield.update(entry.games)
+        except (OSError, ValueError) as exc:
+            failed.append({"mod_id": mid, "error": sanitize_error_message(exc)})
+    return rolled, failed, restored, extra_yield
+def _clear_rolled_back_yield_games(
+    engine: Any, inst: Any, cat: Any, target_games: set[str]
+) -> bool:
+    try:
+        remaining = _rm._collect_installed_yield_games(inst, cat)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    arb = engine.get_snapshot().get("arbitration", {})
+    cur_y = set(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else set()
+    return clear_yield_games_atomic(engine, sorted((target_games & cur_y) - remaining))
 def _rollback_game_and_clear_yield(app: web.Application, game_id: str) -> dict[str, Any]:
     inst, cat = app[_rm.APP_MOD_INSTALLER_KEY], app.get(_rm.APP_MOD_CATALOG_KEY)
-    engine = app.get(APP_ENGINE_KEY)
-    res = inst.rollback_game_mods(game_id)
-    yield_cleared = False
-    if engine is not None:
-        arb = engine.get_snapshot().get("arbitration", {})
-        cur_y = set(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else set()
-        remaining = _rm._collect_installed_yield_games(inst, cat)
-        if game_id in cur_y and game_id not in remaining:
-            snap = engine.toggle_direct_hid_yield_game(game_id, False)
-            _rm.persist_direct_hid_yield_games(engine, snap)
-            yield_cleared = True
-    return {**res, "yield_cleared": yield_cleared}
+    engine, res = app.get(APP_ENGINE_KEY), dict(inst.rollback_game_mods(game_id))
+    rb_list = list(res.get("rolled_back", ())) if isinstance(res.get("rolled_back"), list) else []
+    fail_list = list(res.get("failed", ())) if isinstance(res.get("failed"), list) else []
+    handled = {str(m).casefold() for m in rb_list} | {
+        str(f.get("mod_id", "")).casefold() for f in fail_list if isinstance(f, Mapping)
+    }
+    ex_rb, ex_fail, ex_rest, ex_yield = _rollback_empty_game_id_catalog_mods(
+        inst, cat, game_id, handled)
+    if ex_rb or ex_fail:
+        res["rolled_back"], res["failed"] = [*rb_list, *ex_rb], [*fail_list, *ex_fail]
+        cur_rest = res.get("restored_files", 0)
+        base_r = cur_rest if isinstance(cur_rest, int) and not isinstance(cur_rest, bool) else 0
+        res["restored_files"] = base_r + ex_rest
+    y_clr = (
+        _clear_rolled_back_yield_games(engine, inst, cat, {game_id} | ex_yield)
+        if engine is not None else False
+    )
+    return {**res, "yield_cleared": y_clr}
 
 
 async def _handle_mods_rollback_game(request: web.Request) -> web.Response:
