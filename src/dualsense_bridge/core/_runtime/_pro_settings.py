@@ -532,7 +532,7 @@ def _apply_connection_policy_cfg(engine: Any, cp: Mapping[str, Any], *, flush: b
         pol_kwargs: dict[str, Any] = {}
         if "force_override_native" in cp and type(cp["force_override_native"]) is bool:
             pol_kwargs["force_override_native"] = cp["force_override_native"]
-        if hasattr(engine._policy, "sticky_on_alt_tab"):
+        if pol is not None and hasattr(pol, "sticky_on_alt_tab"):
             if "sticky_on_alt_tab" in cp and type(cp["sticky_on_alt_tab"]) is bool:
                 pol_kwargs["sticky_on_alt_tab"] = cp["sticky_on_alt_tab"]
             if (

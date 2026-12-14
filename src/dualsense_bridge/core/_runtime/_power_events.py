@@ -537,6 +537,10 @@ def apply_engine_suspend(engine: Any) -> None:
                 engine._suspended = True
         with contextlib.suppress(Exception):
             reconcile_engine_live_haptics_pause_locked(engine, force_suspended=True)
+        audio = getattr(engine, "_audio", None)
+        if audio is not None and callable(cancel := getattr(audio, "cancel_active_burst", None)):
+            with contextlib.suppress(Exception):
+                cancel()
     disarm_fn = getattr(engine, "disarm_for_suspend", None)
     if callable(disarm_fn):
         with contextlib.suppress(OSError, RuntimeError):

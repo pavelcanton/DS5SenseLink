@@ -811,6 +811,37 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     assert rb_reports2[0].command.right_trigger is not None
     assert rb_reports2[0].command.right_trigger.mode != "off"
 
+    # (10c) Lock-held merge cap re-check fails closed if concurrent writes exceed 128 cap
+    eng_cap, _ = _make_engine(tmp_path / "b10_cap")
+    svc_cap = _cb.ConfigBackupService(eng_cap)
+    st_cap = eng_cap.get_easy_prefs_store()
+    with st_cap._lock:
+        st_cap._write_doc_locked(
+            {"ignored_exes": [f"seed_{i:03d}.exe" for i in range(126)]}, is_corrupt=False
+        )
+    orig_val_caps = svc_cap._validate_merge_caps
+
+    def _racy_validate_caps(easy: dict[str, Any]) -> None:
+        orig_val_caps(easy)
+        # Simulate concurrent store writes right after pre-validation passes
+        st_cap.add_ignored_exe("race_a.exe")
+        st_cap.add_ignored_exe("race_b.exe")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(svc_cap, "_validate_merge_caps", _racy_validate_caps)
+        with pytest.raises(ValueError, match="exceeds 128-item cap"):
+            svc_cap.import_bundle(
+                {
+                    "schema_version": 1,
+                    "kind": _cb.BACKUP_KIND,
+                    "easy_prefs": {"ignored_exes": ["inc_1.exe", "inc_2.exe"]},
+                },
+                mode="merge",
+                dry_run=False,
+            )
+    assert len(st_cap.get_ignored_exes()) <= 128
+    assert "inc_1.exe" not in st_cap.get_ignored_exes()
+
     # (11) Transitioning from 'eco' -> 'fps' via replace/merge honors imported power_guardian
     eng_eco, _ = _make_engine(tmp_path / "b11_eco")
     svc_eco = _cb.ConfigBackupService(eng_eco)

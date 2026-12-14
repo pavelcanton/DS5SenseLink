@@ -742,10 +742,12 @@ def _apply_foreground_snapshot(
 
 def _disarm_host_for_manual_pause(host: _FollowEngineHost) -> None:
     tx = host._transport
+    fw2 = getattr(host, "_fw2", None)
     if (
         getattr(tx, "is_connected", False)
         and not host._policy.yield_active
         and not getattr(host, "_suspended", False)
+        and not bool(fw2 is not None and getattr(fw2, "dock_sleep_active", False))
     ):
         off = TriggerEffect(mode="off")
         cmd = OutputCommand(

@@ -604,7 +604,11 @@ class ConfigBackupService:
             existing_vals = set(_extract_valid_exes(doc))
         else:
             existing_vals = set(_extract_valid_ids(doc, key))
-        doc[key] = sorted(existing_vals | set(easy[key]))
+        merged = sorted(existing_vals | set(easy[key]))
+        cap = 128 if key == "ignored_exes" else 256
+        if len(merged) > cap:
+            raise ValueError(f"Merged easy_prefs.{key} exceeds {cap}-item cap")
+        doc[key] = merged
 
     def _apply_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
         store = self._engine.get_easy_prefs_store()

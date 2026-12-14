@@ -98,11 +98,8 @@ class DualSenseWorkbenchEngine(
         self._policy = _yield_policy.YieldPolicyController(
             flush_lock=self._flush_lock, profiles=self._profiles, arbiter=self._arbiter,
             on_enter_yield=self._on_enter_yield,
-            set_live_paused=lambda _p, _r: (
-                _power_events.reconcile_engine_live_haptics_pause_locked(
-                    self, require_running=False
-                )
-            ),
+            set_live_paused=lambda _p, _r: _power_events.reconcile_engine_live_haptics_pause_locked(
+                self, require_running=False),
             is_live_running=lambda: self._live_haptics.get_status().running,
             mute_usb_speaker=self._mute_usb_speaker_for_haptics)
         self._broadcaster, self._replayer = SnapshotBroadcaster(maxsize=16), RecordingReplayer()
@@ -213,16 +210,14 @@ class DualSenseWorkbenchEngine(
     async def _maybe_handle_hotplug(self) -> None: await _hid_async.maybe_handle_hotplug(self)
     async def _run_loop(self, interval_s: float) -> None:
         await _hid_async.run_engine_loop(self, interval_s)
+    def _tx_suppressed(self) -> bool: return _power_events.is_engine_tx_suppressed(self)
     def _mute_usb_speaker_for_haptics(self) -> None:
-        suppressed = _power_events.is_engine_tx_suppressed(self)
-        if suppressed:
+        if self._tx_suppressed():
             return
         tx, mode, is_mock = self._tx_context()
         self._audio.mute_usb_speaker_for_haptics(
-            tx, connection_mode=("mock" if is_mock else mode),
-            yield_active=suppressed,
-            is_yielding=lambda: _power_events.is_engine_tx_suppressed(self),
-            flush_lock=self._flush_lock,
+            tx, connection_mode=("mock" if is_mock else mode), yield_active=False,
+            is_yielding=self._tx_suppressed, flush_lock=self._flush_lock,
             headphones_connected=self._latest_input.headphones_connected)
     def _apply_yield_and_game_layer(
         self, game: GameMetadata | None, *, now: float | None, defer_speaker_mute: bool = False
@@ -537,10 +532,8 @@ class DualSenseWorkbenchEngine(
     def process_base64_haptic_audio(self, b64_payload: str) -> dict[str, Any]:
         tx, mode, is_mock = self._tx_context()
         return self._audio.process_type10_for_transport(
-            b64_payload, tx, connection_mode=mode,
-            yield_active=_power_events.is_engine_tx_suppressed(self),
-            is_mock=is_mock,
-            is_yielding=lambda: _power_events.is_engine_tx_suppressed(self))
+            b64_payload, tx, connection_mode=mode, yield_active=self._tx_suppressed(),
+            is_mock=is_mock, is_yielding=self._tx_suppressed)
     def run_haptics_pipeline(
         self, stereo_frames: Sequence[tuple[float, float]],
         *, rumble_left: int = 0, rumble_right: int = 0,
@@ -555,10 +548,9 @@ class DualSenseWorkbenchEngine(
     ) -> dict[str, Any]:
         tx, mode, is_mock = self._tx_context()
         return self._audio.run_channel_test_for_transport(
-            target, tx, connection_mode=mode,
-            yield_active=_power_events.is_engine_tx_suppressed(self),
+            target, tx, connection_mode=mode, yield_active=self._tx_suppressed(),
             is_mock=is_mock, duration_ms=duration_ms, gain=gain, frequency_hz=frequency_hz,
-            is_yielding=lambda: _power_events.is_engine_tx_suppressed(self))
+            is_yielding=self._tx_suppressed)
     def get_audio_trigger_status(self, *, now: float | None = None) -> _Dict:
         return self._audio.get_audio_trigger_status(
             connection_mode=self.effective_connection_mode, now=now)
