@@ -2148,13 +2148,17 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
         codes = {it["code"] for it in res["items"]}
         assert "HID_OPEN_BLOCKED" in codes and "USB_AFTER_BT_AUDIO_LOCKED" in codes
 
-        # Demo Mode (_explicit_mock=True) clears HID_OPEN_BLOCKED
+        # Demo Mode (_explicit_mock=True) clears HID_OPEN_BLOCKED live AND from cached conflicts
         eng.set_explicit_mock(True)
         assert eng.is_hid_open_blocked() is False
+        cached_demo = chains.get_cached_conflicts()
+        assert "HID_OPEN_BLOCKED" not in {it["code"] for it in cached_demo["items"]}
+        debounced_demo = chains.evaluate_debounced_conflicts(now=51.0, force=False)
+        assert "HID_OPEN_BLOCKED" not in {it["code"] for it in debounced_demo["items"]}
         eng.set_explicit_mock(False)
         assert eng.is_hid_open_blocked() is True
 
-        # Unplugging DualSense (empty enumeration on hot-plug discovery) clears stale latch
+        # Unplugging DualSense (empty enumeration on hot-plug discovery) clears stale latch & cache
         from dualsense_bridge.core._runtime import _hid_async
 
         asyncio.run(
@@ -2170,6 +2174,9 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
         )
         assert eng.is_hid_open_blocked() is False
         assert getattr(fallback_tx, "_hid_open_blocked", False) is False
+        assert "HID_OPEN_BLOCKED" not in {
+            it["code"] for it in chains.evaluate_debounced_conflicts(now=52.0, force=False)["items"]
+        }
         res_unplugged = chains.evaluate_debounced_conflicts(now=60.0, force=True)
         assert "HID_OPEN_BLOCKED" not in {it["code"] for it in res_unplugged["items"]}
     finally:
@@ -2178,7 +2185,7 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
         if fallback_tx is not None:
             fallback_tx.close()
 
-    # (g) ru_errors.js (10s PS hold RU + EN_EXACT, live EN translateConflict, SEC-009 msg) & easy_ui
+    # (g) ru_errors.js (10s PS hold RU + EN_EXACT, live EN translateConflict, ?lang=ru precedence)
     static_dir = pathlib.Path(__file__).resolve().parents[1] / "src/dualsense_bridge/web/static"
     ru_txt = (static_dir / "ru_errors.js").read_text(encoding="utf-8")
     easy_txt = (static_dir / "easy_ui.js").read_text(encoding="utf-8")
@@ -2191,21 +2198,27 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
     if node_exe:
         probe_js = (
             "const fs=require('fs'),vm=require('vm');"
-            "const run=(lang)=>{"
-            "const ctx={window:{localStorage:{getItem:()=>lang,setItem:()=>{}},"
+            "const run=(lang,search='')=>{"
+            "const ctx={URLSearchParams,window:{location:{search},"
+            "localStorage:{getItem:()=>lang,setItem:()=>{}},"
             "addEventListener:()=>{},dispatchEvent:()=>{}},document:{documentElement:{lang,"
             "setAttribute:()=>{}},readyState:'loading',addEventListener:()=>{}},"
             "CustomEvent:function(n,o){return{type:n,detail:o&&o.detail};}};"
             "ctx.globalThis=ctx;vm.createContext(ctx);"
             "vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx);"
-            "return ctx.window.DSB_RU;};"
-            "const en=run('en'),ru=run('ru');"
+            "return {ru:ctx.window.DSB_RU,i18n:ctx.window.DSB_I18N};};"
+            "const en=run('en'),ru=run('ru'),qru=run('en','?lang=ru');"
             "const stub=(c)=>({code:c,title:'t',summary:'s',recommendation:'r'});"
             "console.log(JSON.stringify({"
-            "en1:en.translateConflict(stub('USB_AFTER_BT_AUDIO_LOCKED')),"
-            "en2:en.translateConflict(stub('HID_OPEN_BLOCKED')),"
-            "en3:en.translateConflict(stub('HIDHIDE_ACTIVE_HINT')),"
-            "ac:ru.translateError('Protected anti-cheat directory or file blocked in ZIP: EAC')"
+            "qruLang:qru.i18n.getLang(),"
+            "en1:en.ru.translateConflict(stub('USB_AFTER_BT_AUDIO_LOCKED')),"
+            "en2:en.ru.translateConflict(stub('HID_OPEN_BLOCKED')),"
+            "en3:en.ru.translateConflict(stub('HIDHIDE_ACTIVE_HINT')),"
+            "en4:en.ru.translateConflict(stub('COMPETING_HID_APPS')),"
+            "ttlMsg:en.i18n.t('DSX UDP TTL обновлён: 15 с.'),"
+            "cliOpt:en.i18n.t('42 с (CLI)'),"
+            "pill:en.i18n.t('⚠ Внимание (2)'),"
+            "ac:ru.ru.translateError('Protected anti-cheat directory or file blocked in ZIP: EAC')"
             "}));"
         )
         async def _run_node_probe() -> str:
@@ -2229,8 +2242,13 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
             return stdout_b.decode("utf-8")
 
         parsed = json.loads(asyncio.run(_run_node_probe()))
+        assert parsed["qruLang"] == "ru"
         assert "10 seconds" in parsed["en1"]["recommendation"]
         assert "exclusive" in parsed["en2"]["summary"].lower()
         assert "HidHide" in parsed["en3"]["title"]
+        assert "Competing" in parsed["en4"]["title"]
+        assert parsed["ttlMsg"] == "DSX UDP TTL updated: 15 s."
+        assert parsed["cliOpt"] == "42 s (CLI)"
+        assert parsed["pill"] == "⚠ Attention (2)"
         assert "античит" in parsed["ac"].lower()
         assert "Program Files" not in parsed["ac"]

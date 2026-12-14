@@ -1322,7 +1322,11 @@ def test_all_rest_routes_dsx_disabled_non_mock_and_ws_cap(tmp_path: pathlib.Path
 
             async with client2.ws_connect("/ws") as ws2:
                 msg = await ws2.receive_json(timeout=2.0)
-                assert msg["data"]["dsx_udp"] == {"running": False}
+                assert msg["data"]["dsx_udp"] == {
+                    "running": False,
+                    "ttl_seconds": 5.0,
+                    "sticky_ttl": False,
+                }
 
     asyncio.run(_run())
 

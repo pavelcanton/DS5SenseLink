@@ -204,7 +204,7 @@ def _validate_dsx_udp_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("dsx_udp.ttl_seconds numeric overflow") from exc
     if not math.isfinite(fval) or fval < 0.0 or fval > 86_400.0 or (0.0 < fval < 1e-3):
         raise ValueError(f"dsx_udp.ttl_seconds must be 0 or in [0.001, 86400.0], got {val!r}")
-    return {"ttl_seconds": fval}
+    return {"ttl_seconds": 0.0 if fval == 0.0 else fval}
 
 
 def validate_subsystem_config(section: str, raw: Mapping[str, Any]) -> dict[str, Any]:

@@ -444,7 +444,9 @@ async def _discover_hotplug_candidate(
     seen = [False]
     def _enum() -> list[DeviceInfo]:
         res = enumerate_fn()
-        seen[0] = seen[0] or bool(res)
+        cand = _ac.filter_hotplug_candidates(
+            res, require_mode=require_mode, exclude_paths=exclude_paths)
+        seen[0] = seen[0] or bool(cand)
         return res
     def _open(dev: DeviceInfo) -> Any:
         if callable(evict) and dev.path:

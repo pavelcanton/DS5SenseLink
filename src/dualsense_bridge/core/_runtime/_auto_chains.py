@@ -628,17 +628,34 @@ class AutoAutomationChains:
             return bool(eng._hid_open_blocked)
         return bool(getattr(getattr(eng, "_transport", None), "_hid_open_blocked", False))
 
+    def _filter_cached_conflicts(self, raw: _Dict) -> _Dict:
+        orig = raw.get("items")
+        if self._is_hid_open_blocked() or not isinstance(orig, list):
+            return raw
+        items = [
+            i for i in orig if not (isinstance(i, dict) and i.get("code") == "HID_OPEN_BLOCKED")
+        ]
+        if len(items) == len(orig):
+            return raw
+        w = sum(1 for i in items if isinstance(i, dict) and i.get("level") in ("warn", "error"))
+        ok = sum(1 for i in items if isinstance(i, dict) and i.get("level") == "ok")
+        return {"ready": w == 0, "warn_count": w, "items": items, "ok_count": ok}
+
     def evaluate_debounced_conflicts(
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None
     ) -> _Dict:
         """P4: Debounced Win11 conflict & hijack summary + deduped quiet tray alert."""
         ts = _req_finite_float("now", now)
+        cached_hit: _Dict | None = None
         with self._lock:
             if (not force and self._last_conflict_ts is not None
                     and (ts - self._last_conflict_ts) < _CONFLICT_DEBOUNCE_S):
-                return dict(self._cached_conflicts)
-            self._last_conflict_ts = ts
-            usb_bt_locked = self._usb_after_bt_locked
+                cached_hit = dict(self._cached_conflicts)
+            else:
+                self._last_conflict_ts = ts
+                usb_bt_locked = self._usb_after_bt_locked
+        if cached_hit is not None:
+            return self._filter_cached_conflicts(cached_hit)
         raw_items = list(_dc.run_conflict_checks(
             self._conflict_probe, catalog_games=catalog_games,
             dongle_telemetry=self._live_dongle_telemetry(),
@@ -665,7 +682,8 @@ class AutoAutomationChains:
         return dict(summary)
     def get_cached_conflicts(self) -> _Dict:
         with self._lock:
-            return dict(self._cached_conflicts)
+            snap = dict(self._cached_conflicts)
+        return self._filter_cached_conflicts(snap)
     def evaluate_mod_suggestion(
         self, *, active_game: Any, mod_catalog: Any, installed_mod_ids: frozenset[str]
     ) -> _Dict | None:

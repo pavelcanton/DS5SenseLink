@@ -168,7 +168,7 @@
         const s = getSnap();
         if (s && s.is_mock) { s.explicit_mock = prevProDemo; if (prevMp && s.multi_pad) { s.multi_pad.connected_count = prevMp[0]; if (prevMp[1] !== null && Array.isArray(s.multi_pad.slots) && s.multi_pad.slots[0]) s.multi_pad.slots[0].connected = prevMp[1]; } }
         notify(errMsg(err), "error");
-      } finally { state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1); const s = getSnap(); if (s) renderHeroFromSnapshot(s); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); }
+      } finally { state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1); const s = getSnap(); if (s) renderHeroFromSnapshot(s); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); if (state.mode === "simple") refreshEasyStatus(); }
     } else if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") { window.DSB.rerenderProSnapshot(); }
     return ok;
   }

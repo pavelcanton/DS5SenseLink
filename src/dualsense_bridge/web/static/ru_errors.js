@@ -118,6 +118,7 @@
     HID_OPEN_BLOCKED: { title: "DualSense HID Access Blocked by Another App", summary: "Another app (DS4Windows, DSX, reWASD, Steam, or HidHide) holds exclusive access to the controller.", recommendation: "Close competing gamepad managers or whitelist DS5SenseLink.exe in HidHide, then reconnect DualSense." },
     HIDHIDE_ACTIVE_HINT: { title: "HidHide Driver Installed (Controller Cloaking)", summary: "No DualSense is visible, but the Windows HidHide service is installed and may be hiding the controller.", recommendation: "Add DS5SenseLink.exe to the HidHide allowlist or pause controller hiding." },
     VIRTUAL_AUDIO_MIXER: { title: "Virtual Audio Mixer Detected (Voicemeeter / Sonar)", summary: "An active virtual audio mixer may downmix the 4-channel DualSense USB audio bus to stereo.", recommendation: "Exclude the 4-channel Wireless Controller (DualSense) endpoint from Voicemeeter or SteelSeries Sonar." },
+    COMPETING_HID_APPS: { title: "Competing Gamepad / Controller Utility Detected", summary: "Another controller mapper or utility is running and may conflict with DualSense HID access.", recommendation: "Close competing gamepad apps (DS4Windows, DSX, reWASD, DualSenseX, OpenDS) or pause them while using DS5SenseLink." },
   };
   const PATTERN_RU = [
     [/csrf/i, ERROR_CODE_RU.CSRF_INVALID],
@@ -329,13 +330,13 @@
   ];
 
   // --- DEEP RU <-> EN I18N ENGINE (ZERO-RELOAD, STRICT CSP, LOSSLESS WEAKMAP) ---
-  let currentLang = "ru";
+  let currentLang = "ru", hasQueryLang = false;
   try {
     const qLang = typeof URLSearchParams === "function"
       ? new URLSearchParams((window.location && window.location.search) || "").get("lang") : null;
-    if (VALID_LANGS.has(qLang)) currentLang = qLang;
+    if (VALID_LANGS.has(qLang)) { currentLang = qLang; hasQueryLang = true; }
   } catch (_e) { /* ignore query */ }
-  if (currentLang === "ru") {
+  if (!hasQueryLang) {
     try {
       const sv = window.localStorage && window.localStorage.getItem(LS_LANG_KEY);
       if (VALID_LANGS.has(sv)) currentLang = sv;
@@ -612,7 +613,8 @@
     [/^Микрофон:\s*Вкл$/i, "Mic: On"], [/^Микрофон:\s*Выкл$/i, "Mic: Muted"], [/^Микрофон:\s*—$/i, "Mic: —"],
     [/^Слот\s+(.+)$/i, "Slot $1"], [/^Стопор\s+(L2|R2):\s*(.+)$/i, "$1 Stop: $2"],
     [/^Лепесток\s+(L|R)$/i, "Paddle-$1"], [/^DSU\s*:(\d+)\s*активен$/i, "DSU :$1 Active"],
-    [/^UDP\s*:(\d+)\s*активен$/i, "UDP :$1 Active"], [/^UDP\s*:(\d+)\s*·\s*Sticky$/i, "UDP :$1 · Sticky"], [/^UDP\s*выкл$/i, "UDP Disabled"], [/^DSX UDP TTL обновлён:\s*(.+)\s*с\.$/i, "DSX UDP TTL updated: $1 s."],
+    [/^UDP\s*:(\d+)\s*активен$/i, "UDP :$1 Active"], [/^UDP\s*:(\d+)\s*·\s*Sticky$/i, "UDP :$1 · Sticky"], [/^UDP\s*выкл$/i, "UDP Disabled"],
+    [/^DSX UDP TTL обновлён:\s*(\S+)\s*с\.$/i, "DSX UDP TTL updated: $1 s."], [/^(\d+(?:\.\d+)?)\s*с\s*\(CLI\)$/i, "$1 s (CLI)"], [/^⚠\s*Внимание\s*\((\d+)\)$/i, "⚠ Attention ($1)"],
     [/^Шумодав:\s*открыт$/i, "Gate: OPEN"], [/^Шумодав:\s*закрыт\s*\((.+)\)$/i, "Gate: Closed ($1)"],
     [/^Проверено в\s+(\d{2}:\d{2}:\d{2})$/i, "Checked at $1"],
     [/^([0-9–-]+)\s*ч\s*·\s*Рекомендуем$/i, "$1 h · Recommended"], [/^([0-9–-]+)\s*ч\s*·\s*Запасной$/i, "$1 h · Fallback"],
