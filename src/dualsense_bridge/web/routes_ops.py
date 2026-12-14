@@ -370,21 +370,57 @@ class ConnectionPolicyRequest(BaseModel):
 
 
 _POLICY_LOCKS_GUARD = threading.Lock()
-_POLICY_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = weakref.WeakKeyDictionary()
-_FALLBACK_POLICY_LOCK = threading.Lock()
+_POLICY_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
+_FALLBACK_POLICY_LOCK = threading.RLock()
 
 
-def get_policy_lock(engine: Any) -> threading.Lock:
-    """Return a per-engine serialization lock without accessing private engine attributes."""
+def get_policy_lock(engine: Any) -> threading.RLock:
+    """Return a reentrant per-engine serialization lock without private engine attributes."""
     with _POLICY_LOCKS_GUARD:
         try:
             lock = _POLICY_LOCKS.get(engine)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 _POLICY_LOCKS[engine] = lock
             return lock
         except TypeError:
             return _FALLBACK_POLICY_LOCK
+
+
+DualStoreSnapshot = tuple[
+    Any, tuple[bytes | None, bytes | None] | None, Any, tuple[bytes | None] | None
+]
+
+
+def snapshot_dual_stores(engine: Any) -> DualStoreSnapshot:
+    """Snapshot raw bytes of settings.json & easy_prefs.json (None sentinel if unreadable)."""
+    pro_store: Any = None
+    pro_snap: tuple[bytes | None, bytes | None] | None = None
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        cand = resolve_engine_settings_store(engine)
+        if hasattr(cand, "snapshot_raw_files"):
+            pro_snap = cand.snapshot_raw_files()
+            pro_store = cand
+    easy_store: Any = None
+    easy_snap: tuple[bytes | None] | None = None
+    if callable(get_ep := getattr(engine, "get_easy_prefs_store", None)):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            cand_ep = get_ep()
+            if hasattr(cand_ep, "snapshot_raw_bytes"):
+                easy_snap = (cand_ep.snapshot_raw_bytes(),)
+                easy_store = cand_ep
+    return pro_store, pro_snap, easy_store, easy_snap
+
+
+def restore_dual_stores(snap: DualStoreSnapshot) -> None:
+    """Best-effort atomic restoration of captured settings.json & easy_prefs.json raw bytes."""
+    pro_store, pro_snap, easy_store, easy_snap = snap
+    if pro_store is not None and pro_snap is not None:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            pro_store.restore_raw_files(pro_snap[0], pro_snap[1])
+    if easy_store is not None and easy_snap is not None:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            easy_store.restore_raw_bytes(easy_snap[0])
 
 
 def persist_direct_hid_yield_games(engine: Any, snap: Mapping[str, Any] | None = None) -> None:
@@ -456,6 +492,34 @@ def clear_yield_games_atomic(engine: Any, to_clear: Sequence[str]) -> bool:
         return True
 
 
+async def await_shielded_drain(fut: asyncio.Future[Any]) -> None:
+    """Await a shielded cleanup task to completion, never swallowing cancellation."""
+    if fut.done():
+        return
+    try:
+        await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        await await_shielded_drain(fut)
+        raise
+
+
+async def rollback_smart_yield(
+    engine: Any, inst: Any, mod_id: str, game_id: str,
+    prior_y: frozenset[str], y_task: asyncio.Future[Any], *, fresh_install: bool,
+) -> None:
+    """Drain in-flight smart-install yield toggle, revert newly added yield, uninstall fresh mod."""
+    y_ok = False
+    with contextlib.suppress(Exception):
+        await y_task
+        y_ok = True
+    if y_ok:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(revert_yield_games_sync, engine, [game_id], prior_y)
+    if fresh_install:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(inst.uninstall_mod, mod_id)
+
+
 def revert_yield_games_sync(
     engine: Any, targets: Sequence[str], prior_folded: frozenset[str]
 ) -> None:
@@ -463,12 +527,13 @@ def revert_yield_games_sync(
     to_revert = [gid for gid in targets if gid.strip().casefold() not in prior_folded]
     if not to_revert:
         return
-    snap: Any = None
-    for gid in reversed(to_revert):
+    with get_policy_lock(engine):
+        snap: Any = None
+        for gid in reversed(to_revert):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                snap = engine.toggle_direct_hid_yield_game(gid, False)
         with contextlib.suppress(OSError, ValueError, RuntimeError):
-            snap = engine.toggle_direct_hid_yield_game(gid, False)
-    with contextlib.suppress(OSError, ValueError, RuntimeError):
-        persist_direct_hid_yield_games(engine, snap)
+            persist_direct_hid_yield_games(engine, snap)
 
 
 def sync_auto_profile_to_settings(engine: Any, auto_v: bool) -> None:
@@ -570,6 +635,7 @@ def _rollback_connection_policy(
     prior_auto: bool | None,
     did_auto: bool,
     persisted_yield: bool,
+    disk_snap: DualStoreSnapshot | None = None,
 ) -> None:
     if prior_force is not None or prior_mode is not None or prior_games is not None:
         with contextlib.suppress(OSError, RuntimeError, ValueError):
@@ -584,6 +650,8 @@ def _rollback_connection_policy(
     if persisted_yield and prior_games is not None:
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             persist_direct_hid_yield_games(engine, {"direct_hid_yield_games": prior_games})
+    if disk_snap is not None:
+        restore_dual_stores(disk_snap)
 
 
 def _apply_connection_policy(
@@ -591,6 +659,7 @@ def _apply_connection_policy(
 ) -> dict[str, Any]:
     with get_policy_lock(engine):
         prior_force, prior_mode, prior_games, prior_auto = _snapshot_policy_prior(engine, req)
+        disk_snap = snapshot_dual_stores(engine)
         did_auto, persisted_yield = False, False
         try:
             arb = engine.set_connection_policy(
@@ -625,6 +694,7 @@ def _apply_connection_policy(
                 prior_auto=prior_auto,
                 did_auto=did_auto,
                 persisted_yield=persisted_yield,
+                disk_snap=disk_snap,
             )
             raise
         return arb
@@ -663,11 +733,15 @@ __all__ = [
     "ConfigImportRequest",
     "ConnectionPolicyRequest",
     "DesktopPrefsRequest",
+    "await_shielded_drain",
     "clear_yield_games_atomic",
     "get_policy_lock",
     "persist_direct_hid_yield_games",
     "register_ops_routes",
+    "restore_dual_stores",
     "revert_yield_games_sync",
+    "rollback_smart_yield",
+    "snapshot_dual_stores",
     "snapshot_engine_yield_folded",
     "sync_auto_profile_to_settings",
     "toggle_and_persist_yield_game",

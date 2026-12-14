@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import pathlib
 import time
 import zipfile
@@ -32,7 +31,7 @@ from dualsense_bridge.core.game_scanner import scan_installed_games, validate_sa
 from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry, sanitize_mod_id
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import ModInstaller
-from dualsense_bridge.web.routes_fw2 import apply_chords_enabled_sync
+from dualsense_bridge.web.routes_fw2 import apply_easy_preset_sync
 
 APP_CATALOG_MANAGER_KEY = _rc.APP_CATALOG_MANAGER_KEY
 APP_ENGINE_KEY, APP_UNKNOWN_TRACKER_KEY = _rl.APP_ENGINE_KEY, _rl.APP_UNKNOWN_TRACKER_KEY
@@ -107,18 +106,8 @@ async def _handle_easy_status(request: web.Request) -> web.Response:
 def _apply_easy_preset_sync(
     engine: Any, req: _em.EasyPresetRequest, auto_v: bool | None
 ) -> dict[str, object]:
-    with _ro.get_policy_lock(engine):
-        easy_ctrl: EasyPresetController = engine.get_easy_controller()
-        vals = (req.preset, req.trigger_strength, req.haptics_strength, auto_v)
-        if any(v is not None for v in vals):
-            easy_ctrl.apply_preset(
-                req.preset, trigger_strength_pct=req.trigger_strength,
-                haptics_strength_pct=req.haptics_strength, auto_adapt=auto_v)
-            if auto_v is not None:
-                _ro.sync_auto_profile_to_settings(engine, auto_v)
-        if req.chords_enabled is not None:
-            apply_chords_enabled_sync(engine, req.chords_enabled)
-        return _em.build_easy_payload(engine, easy_ctrl)
+    easy_ctrl: EasyPresetController = apply_easy_preset_sync(engine, req, auto_v)
+    return _em.build_easy_payload(engine, easy_ctrl)
 async def _handle_easy_preset(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -286,12 +275,19 @@ async def _run_smart_install(
 async def _activate_smart_yield(
     engine: Any, inst: ModInstaller, entry: ModCatalogEntry, game_id: str, *, fresh_install: bool
 ) -> None:
+    prior_y = _ro.snapshot_engine_yield_folded(engine)
+    y_task = asyncio.ensure_future(
+        asyncio.to_thread(_ro.toggle_and_persist_yield_game, engine, game_id, True)
+    )
     try:
-        await asyncio.to_thread(_ro.toggle_and_persist_yield_game, engine, game_id, True)
+        await asyncio.shield(y_task)
     except BaseException:
-        if fresh_install:
-            with contextlib.suppress(OSError, ValueError, RuntimeError):
-                await asyncio.shield(asyncio.to_thread(inst.uninstall_mod, entry.id))
+        rb = asyncio.create_task(
+            _ro.rollback_smart_yield(
+                engine, inst, entry.id, game_id, prior_y, y_task, fresh_install=fresh_install
+            )
+        )
+        await _ro.await_shielded_drain(rb)
         raise
 async def _handle_mods_smart_install(request: web.Request) -> web.Response:
     engine, mgr = request.app[APP_ENGINE_KEY], request.app[APP_CATALOG_MANAGER_KEY]

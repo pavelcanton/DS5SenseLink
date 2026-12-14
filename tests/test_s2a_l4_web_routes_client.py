@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
+import ctypes
 import http.server
 import io
 import json
 import os
 import pathlib
+import shutil
 import statistics
 import sys
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -29,7 +33,7 @@ from dualsense_bridge.mods.installer import ModInstaller
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 from dualsense_bridge.web import _client_discovery as cdisc
 from dualsense_bridge.web import _easy_models as easy_models
-from dualsense_bridge.web import routes_features, routes_mods
+from dualsense_bridge.web import routes_easy, routes_features, routes_mods
 from dualsense_bridge.web.client import (
     BridgeLocalClient,
     ClientTransportError,
@@ -38,6 +42,26 @@ from dualsense_bridge.web.client import (
 from dualsense_bridge.web.server import create_web_app
 
 WORKTREE_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+@contextlib.contextmanager
+def _exclusive_win32_lock(path: pathlib.Path) -> Iterator[None]:
+    """Hold an exclusive Win32 CreateFileW(dwShareMode=0) handle to trigger real WinError 32."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    handle = k32.CreateFileW(str(path), 0xC0000000, 0, None, 3, 0x80, None)
+    invalid = ctypes.c_void_p(-1).value
+    assert handle not in (None, 0, invalid), f"CreateFileW lock failed for {path}"
+    try:
+        yield
+    finally:
+        k32.CloseHandle(handle)
 
 
 def _make_zip_bytes(files: dict[str, bytes]) -> bytes:
@@ -672,6 +696,33 @@ def test_bug016_connection_policy_flags_persist_across_restart(
     assert arb2["auto_profile_enabled"] is False
     assert arb2["force_override_native"] is True
 
+    # WinError 32 on easy_prefs.json during /api/connection/policy must also roll back settings.json
+    if sys.platform == "win32":
+        app2 = create_web_app(eng2, mod_downloader=dl, mod_installer=inst, catalog_manager=mgr)
+
+        async def _run_lock_rb() -> None:
+            async with TestClient(TestServer(app2)) as client:
+                hdrs = await _csrf_headers(client)
+                r_seed = await client.post(
+                    "/api/easy/preset", json={"preset": "auto", "auto_adapt": False}, headers=hdrs
+                )
+                assert r_seed.status == 200
+                ep_path = eng2.get_easy_prefs_store().path
+                assert ep_path.is_file()
+                with _exclusive_win32_lock(ep_path):
+                    r_fail = await client.post(
+                        "/api/connection/policy",
+                        json={"force_override_native": False, "auto_profile_enabled": True},
+                        headers=hdrs,
+                    )
+                    assert r_fail.status == 503
+
+        asyncio.run(_run_lock_rb())
+        eng3 = _make_isolated_engine(data_dir)
+        arb3 = eng3.get_snapshot()["arbitration"]
+        assert arb3["force_override_native"] is True
+        assert arb3["auto_profile_enabled"] is False
+
 
 # ---------------------------------------------------------------------------
 # BUG-017: chords_enabled dual-store persistence consistency across restart & reset
@@ -732,6 +783,67 @@ def test_bug017_chords_enabled_persists_in_both_stores_and_survives_reset(
     easy_st = asyncio.run(_run_session(eng4, "status"))
     assert easy_st["data"]["easy"]["chords_enabled"] is False
     assert eng4.get_hardware_deck_status()["config"]["chords_enabled"] is False
+
+    # 4. WinError 32 dual-store rollback + concurrent /api/hardware-deck/config vs /api/easy/preset
+    if sys.platform == "win32":
+        asyncio.run(_run_session(eng4, "easy_true"))
+        app4 = create_web_app(eng4, mod_downloader=dl, mod_installer=inst, catalog_manager=mgr)
+
+        async def _run_dual_store_checks() -> None:
+            async with TestClient(TestServer(app4)) as client:
+                hdrs = await _csrf_headers(client)
+                r_seed = await client.post(
+                    "/api/easy/preset", json={"preset": "auto", "auto_adapt": True}, headers=hdrs
+                )
+                assert r_seed.status == 200
+                ep_path = eng4.get_easy_prefs_store().path
+                sp_path = data_dir / "settings.json"
+                assert ep_path.is_file() and sp_path.is_file()
+
+                with _exclusive_win32_lock(ep_path):
+                    r1 = await client.post(
+                        "/api/easy/preset", json={"chords_enabled": False}, headers=hdrs
+                    )
+                    r2 = await client.post(
+                        "/api/hardware-deck/config", json={"chords_enabled": False}, headers=hdrs
+                    )
+                    assert r1.status == 503 and r2.status == 503
+                assert eng4.get_hardware_deck_status()["config"]["chords_enabled"] is True
+                cold_a = _make_isolated_engine(data_dir)
+                assert cold_a.get_hardware_deck_status()["config"]["chords_enabled"] is True
+
+                with _exclusive_win32_lock(sp_path):
+                    r3 = await client.post(
+                        "/api/easy/preset", json={"auto_adapt": False}, headers=hdrs
+                    )
+                    assert r3.status == 503
+                assert eng4.get_snapshot()["arbitration"]["auto_profile_enabled"] is True
+                assert eng4.get_easy_controller().get_state().auto_adapt is True
+                cold_b = _make_isolated_engine(data_dir)
+                assert cold_b.get_easy_controller().get_state().auto_adapt is True
+
+                # Concurrent chords toggles across both endpoints must never desync live vs stores
+                for idx in range(6):
+                    v1 = bool(idx % 2)
+                    resps = await asyncio.gather(
+                        client.post(
+                            "/api/hardware-deck/config", json={"chords_enabled": v1}, headers=hdrs
+                        ),
+                        client.post(
+                            "/api/easy/preset", json={"chords_enabled": not v1}, headers=hdrs
+                        ),
+                    )
+                    assert all(r.status == 200 for r in resps)
+                    live_c = bool(eng4.get_hardware_deck_status()["config"]["chords_enabled"])
+                    ep_c = bool(eng4.get_easy_prefs_store().load().get("chords_enabled"))
+                    disk_c = bool(
+                        json.loads(sp_path.read_text(encoding="utf-8"))
+                        .get("hardware_deck", {})
+                        .get("chords_enabled")
+                    )
+                    assert live_c == ep_c == disk_c
+
+        asyncio.run(_run_dual_store_checks())
 
 
 # ---------------------------------------------------------------------------
@@ -1071,6 +1183,102 @@ def test_concurrency043_bundle_cancel_drains_inflight_and_rollback_survives_runt
     assert "dep_1" not in remaining_ids
     assert not (gdir_b / "d1.dll").exists()
 
+    # Part C: Cancellation during OSError rollback completes rollback AND propagates CancelledError
+    data_c = tmp_path / "data_c"
+    gdir_c = tmp_path / "GameC"
+    gdir_c.mkdir()
+    c1 = _make_mod_entry("c_dep", games=("game_c",), bridge_mode="game_asset")
+    c2 = _make_mod_entry("c_top", games=("game_c",), bridge_mode="game_asset", requires=("c_dep",))
+    cat_c = ModCatalog([c1, c2])
+    dl_c = ModDownloader(cat_c, staging_root=data_c / "staging")
+
+    class _PauseRollbackInstaller(_CoordinatedBundleInstaller):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.on_rb_entered: Any = None
+            self.rb_release = threading.Event()
+
+        def uninstall_mod(self, mod_id: str) -> dict[str, object]:
+            if callable(self.on_rb_entered):
+                self.on_rb_entered()
+            self.rb_release.wait(timeout=5.0)
+            return super().uninstall_mod(mod_id)
+
+    inst_c = _PauseRollbackInstaller(
+        staging_root=data_c / "staging", backup_root=data_c / "backups"
+    )
+    inst_c.stage_local_zip("c_dep", "c1.zip", _make_zip_bytes({"c1.dll": b"1"}))
+    inst_c.stage_local_zip("c_top", "c2.zip", _make_zip_bytes({"c2.asi": b"2"}))
+    inst_c.fail_install_mod_id = "c_top"
+    eng_c = _make_isolated_engine(data_c)
+    mgr_c = CatalogManager(catalogs_dir=data_c / "catalogs")
+    app_c = create_web_app(
+        eng_c, mod_catalog=cat_c, mod_downloader=dl_c, mod_installer=inst_c, catalog_manager=mgr_c
+    )
+    cat_c.update_entries([c1, c2])
+
+    async def _run_cancel_mid_rb() -> None:
+        loop = asyncio.get_running_loop()
+        entered_rb = asyncio.Event()
+        inst_c.on_rb_entered = lambda: loop.call_soon_threadsafe(entered_rb.set)
+        task = asyncio.create_task(
+            routes_mods._install_bundle_steps(app_c, "c_top", gdir_c, game_id="game_c")
+        )
+        await asyncio.wait_for(entered_rb.wait(), timeout=5.0)
+        task.cancel()
+        inst_c.rb_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+
+    asyncio.run(_run_cancel_mid_rb())
+    assert inst_c.list_installed() == []
+    assert not (gdir_c / "c1.dll").exists()
+
+    # Part D: Cancelling _activate_smart_yield mid-flight drains, reverts yield & uninstalls fresh
+    data_d = tmp_path / "data_d"
+    gdir_d = tmp_path / "GameD"
+    gdir_d.mkdir()
+    y_ent = _make_mod_entry("smart_y", games=("game_d",), bridge_mode="direct_hid_yield")
+    inst_d = ModInstaller(staging_root=data_d / "staging", backup_root=data_d / "backups")
+    inst_d.stage_local_zip("smart_y", "sy.zip", _make_zip_bytes({"sy.asi": b"y"}))
+    inst_d.install_staged_zip("smart_y", gdir_d, game_id="game_d")
+
+    class _SlowYieldEngine(DualSenseWorkbenchEngine):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.on_toggle_in: Any = None
+            self.toggle_release = threading.Event()
+
+        def toggle_direct_hid_yield_game(self, game_id: str, enabled: bool) -> dict[str, Any]:
+            if enabled and callable(self.on_toggle_in):
+                self.on_toggle_in()
+                self.toggle_release.wait(timeout=5.0)
+            return super().toggle_direct_hid_yield_game(game_id, enabled)
+
+    eng_d = _make_isolated_engine(data_d, engine_cls=_SlowYieldEngine)
+    assert isinstance(eng_d, _SlowYieldEngine)
+
+    async def _run_cancel_smart_y() -> None:
+        loop = asyncio.get_running_loop()
+        entered_y = asyncio.Event()
+        eng_d.on_toggle_in = lambda: loop.call_soon_threadsafe(entered_y.set)
+        task = asyncio.create_task(
+            routes_easy._activate_smart_yield(
+                eng_d, inst_d, y_ent, "game_d", fresh_install=True
+            )
+        )
+        await asyncio.wait_for(entered_y.wait(), timeout=5.0)
+        task.cancel()
+        eng_d.toggle_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+
+    asyncio.run(_run_cancel_smart_y())
+    assert inst_d.list_installed() == []
+    assert "game_d" not in eng_d.get_snapshot()["arbitration"]["direct_hid_yield_games"]
+
 
 # ---------------------------------------------------------------------------
 # PERF-006: /api/easy/status single to_thread hop & cached scan dirs (< 15ms at 32 dirs)
@@ -1151,3 +1359,43 @@ def test_perf006_easy_status_single_thread_hop_and_fast_32_scan_dirs(
     latencies_ms = asyncio.run(_run())
     median_ms = statistics.median(latencies_ms)
     assert median_ms < 15.0, f"/api/easy/status median {median_ms:.2f} ms >= 15.0 ms"
+
+    # Security: replacing a cached scan dir's ancestor with an NTFS junction must invalidate cache
+    if sys.platform == "win32":
+        import _winapi
+
+        j_data = tmp_path / "j_data"
+        vault = tmp_path / "j_vault"
+        parent_dir = vault / "games_parent"
+        leaf_dir = parent_dir / "MyGame"
+        leaf_dir.mkdir(parents=True)
+        outside_dir = tmp_path / "j_outside"
+        (outside_dir / "MyGame").mkdir(parents=True)
+
+        j_mgr = CatalogManager(catalogs_dir=j_data / "catalogs")
+        j_mgr.set_user_scan_dirs([str(leaf_dir)])
+        j_eng = _make_isolated_engine(j_data)
+        j_dl = ModDownloader(ModCatalog(), staging_root=j_data / "staging")
+        j_inst = ModInstaller(staging_root=j_data / "staging", backup_root=j_data / "backups")
+        j_app = create_web_app(
+            j_eng, mod_downloader=j_dl, mod_installer=j_inst, catalog_manager=j_mgr
+        )
+
+        async def _run_junc_check() -> None:
+            async with TestClient(TestServer(j_app)) as client:
+                r_warm = await client.get("/api/easy/status")
+                assert r_warm.status == 200
+                assert (await r_warm.json())["data"]["scan_dirs_count"] == 1
+                shutil.rmtree(parent_dir)
+                _winapi.CreateJunction(str(outside_dir), str(parent_dir))
+                try:
+                    r_st = await client.get("/api/easy/status")
+                    assert r_st.status == 200
+                    assert (await r_st.json())["data"]["scan_dirs_count"] == 0
+                    r_dirs = await client.get("/api/easy/scan-dirs")
+                    assert r_dirs.status == 200
+                    assert (await r_dirs.json())["data"]["dirs"] == []
+                finally:
+                    os.rmdir(parent_dir)
+
+        asyncio.run(_run_junc_check())

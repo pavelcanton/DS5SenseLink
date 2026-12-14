@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+import dualsense_bridge.web.routes_ops as _ro
 from dualsense_bridge.core.hardware_deck import DeckAction
 from dualsense_bridge.core.health_bench import ActuatorBenchStep
 from dualsense_bridge.core.led_effects import DynamicLightbarMode
@@ -179,23 +180,93 @@ class DsuStartRequest(BaseModel):
         return self
 
 
+def _apply_hardware_deck_config_sync(
+    engine: Any, patch: dict[str, Any], chords_enabled: bool | None
+) -> dict[str, Any]:
+    """Atomically update & persist hardware_deck config + easy_prefs chords under policy lock."""
+    with _ro.get_policy_lock(engine):
+        raw_prior = engine.get_hardware_deck_status().get("config", {})
+        prior_cfg = dict(raw_prior) if isinstance(raw_prior, Mapping) else {}
+        disk_snap = _ro.snapshot_dual_stores(engine)
+        status: dict[str, Any] = engine.update_hardware_deck_config(patch)
+        try:
+            if isinstance(cfg := status.get("config"), dict) and callable(
+                persist := getattr(engine, "persist_pro_feature_config", None)
+            ):
+                persist("hardware_deck", cfg)
+            if chords_enabled is not None and callable(
+                get_store := getattr(engine, "get_easy_prefs_store", None)
+            ):
+                get_store().save_chords_enabled(chords_enabled)
+        except BaseException:
+            if prior_cfg:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.update_hardware_deck_config(prior_cfg)
+            _ro.restore_dual_stores(disk_snap)
+            raise
+        return status
+
+
 def apply_chords_enabled_sync(engine: Any, enabled: bool) -> None:
     """Update & persist hardware-deck chords_enabled to settings.json and easy_prefs.json."""
-    prior_cfg = engine.get_hardware_deck_status().get("config", {})
-    prior_val = (
-        bool(prior_cfg.get("chords_enabled", False)) if isinstance(prior_cfg, Mapping) else False
-    )
-    status = engine.update_hardware_deck_config({"chords_enabled": enabled})
-    try:
-        if isinstance(cfg := status.get("config"), dict) and callable(
-            persist := getattr(engine, "persist_pro_feature_config", None)
-        ):
-            persist("hardware_deck", cfg)
-        engine.get_easy_prefs_store().save_chords_enabled(enabled)
-    except BaseException:
+    _apply_hardware_deck_config_sync(engine, {"chords_enabled": enabled}, enabled)
+
+
+def _rollback_easy_preset(
+    engine: Any, easy_ctrl: Any, prior_easy: Any, prior_auto: bool | None,
+    prior_hd: dict[str, Any], disk_snap: _ro.DualStoreSnapshot, *,
+    restore_easy: bool, restore_chords: bool,
+) -> None:
+    if restore_easy:
         with contextlib.suppress(OSError, ValueError, RuntimeError):
-            engine.update_hardware_deck_config({"chords_enabled": prior_val})
-        raise
+            easy_ctrl.apply_preset(
+                prior_easy.preset,
+                trigger_strength_pct=prior_easy.trigger_strength_pct,
+                haptics_strength_pct=prior_easy.haptics_strength_pct,
+                auto_adapt=prior_easy.auto_adapt,
+            )
+        if isinstance(prior_auto, bool):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                engine.set_auto_profile_enabled(prior_auto)
+    if restore_chords and prior_hd:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            engine.update_hardware_deck_config(prior_hd)
+    _ro.restore_dual_stores(disk_snap)
+
+
+def apply_easy_preset_sync(engine: Any, req: Any, auto_v: bool | None) -> Any:
+    """Atomically apply Easy preset + auto_adapt + chords_enabled across both stores."""
+    with _ro.get_policy_lock(engine):
+        easy_ctrl = engine.get_easy_controller()
+        disk_snap = _ro.snapshot_dual_stores(engine)
+        prior_easy = easy_ctrl.get_state()
+        arb = engine.get_snapshot().get("arbitration", {})
+        prior_auto = arb.get("auto_profile_enabled") if isinstance(arb, Mapping) else None
+        raw_hd = (
+            engine.get_hardware_deck_status().get("config", {})
+            if req.chords_enabled is not None
+            else {}
+        )
+        prior_hd = dict(raw_hd) if isinstance(raw_hd, Mapping) else {}
+        has_easy = any(
+            v is not None for v in (req.preset, req.trigger_strength, req.haptics_strength, auto_v)
+        )
+        try:
+            if has_easy:
+                easy_ctrl.apply_preset(
+                    req.preset, trigger_strength_pct=req.trigger_strength,
+                    haptics_strength_pct=req.haptics_strength, auto_adapt=auto_v)
+                if auto_v is not None:
+                    _ro.sync_auto_profile_to_settings(engine, auto_v)
+            if req.chords_enabled is not None:
+                apply_chords_enabled_sync(engine, req.chords_enabled)
+        except BaseException:
+            _rollback_easy_preset(
+                engine, easy_ctrl, prior_easy, prior_auto, prior_hd, disk_snap,
+                restore_easy=has_easy, restore_chords=(req.chords_enabled is not None),
+            )
+            raise
+        return easy_ctrl
 
 
 async def _handle_hardware_deck_get(request: web.Request) -> web.Response:
@@ -212,14 +283,11 @@ async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
     try:
         req = HardwareDeckConfigPatchRequest.model_validate(await parse_json_object(request))
         status = await asyncio.to_thread(
-            engine.update_hardware_deck_config, req.model_dump(exclude_none=True)
+            _apply_hardware_deck_config_sync,
+            engine,
+            req.model_dump(exclude_none=True),
+            req.chords_enabled,
         )
-        if isinstance(cfg := status.get("config"), dict):
-            await asyncio.to_thread(engine.persist_pro_feature_config, "hardware_deck", cfg)
-        if req.chords_enabled is not None and callable(
-            get_store := getattr(engine, "get_easy_prefs_store", None)
-        ):
-            await asyncio.to_thread(get_store().save_chords_enabled, req.chords_enabled)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:

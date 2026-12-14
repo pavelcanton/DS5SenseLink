@@ -520,20 +520,21 @@ def enable_yield_for_installed_mods(
     targets = _target_yield_games(entries, game_id)
     if not targets:
         return False
-    prior_folded = _ro.snapshot_engine_yield_folded(engine)
-    added, snap = list[str](), None
-    try:
-        for gid in targets:
-            snap = engine.toggle_direct_hid_yield_game(gid, True)
-            if gid.strip().casefold() not in prior_folded:
-                added.append(gid)
-        persist_direct_hid_yield_games(engine, snap)
-    except BaseException:
-        for gid in reversed(added):
-            with contextlib.suppress(OSError, ValueError, RuntimeError):
-                engine.toggle_direct_hid_yield_game(gid, False)
-        raise
-    return True
+    with _ro.get_policy_lock(engine):
+        prior_folded = _ro.snapshot_engine_yield_folded(engine)
+        added, snap = list[str](), None
+        try:
+            for gid in targets:
+                snap = engine.toggle_direct_hid_yield_game(gid, True)
+                if gid.strip().casefold() not in prior_folded:
+                    added.append(gid)
+            persist_direct_hid_yield_games(engine, snap)
+        except BaseException:
+            for gid in reversed(added):
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.toggle_direct_hid_yield_game(gid, False)
+            raise
+        return True
 
 
 async def _handle_mods_uninstall(request: web.Request) -> web.Response:
@@ -644,40 +645,38 @@ async def _prepare_bundle_entries(
         todo.append(ent)
     return todo, all_entries
 
-async def _await_shielded_drain(fut: asyncio.Future[Any]) -> tuple[bool, Any]:
-    while not fut.done():
-        try:
-            await asyncio.shield(fut)
-        except BaseException:
-            if fut.done():
-                break
-    if fut.cancelled():
-        return False, None
-    try:
-        return True, fut.result()
-    except BaseException:
-        return False, None
-async def _drain_and_rollback_install(
+async def _rollback_install_body(
     app: web.Application, inst: ModInstaller, entries: Sequence[ModCatalogEntry | None],
     gid: str, prior_yield: frozenset[str], installed_recs: list[Any],
     in_flight_install: asyncio.Future[Any] | None, in_flight_yield: asyncio.Future[bool] | None,
     yield_committed: bool,
 ) -> None:
     if in_flight_install is not None:
-        ok_rec, rec = await _await_shielded_drain(in_flight_install)
-        if ok_rec and rec is not None:
-            installed_recs.append(rec)
+        with contextlib.suppress(Exception):
+            rec = await in_flight_install
+            if rec is not None:
+                installed_recs.append(rec)
     if in_flight_yield is not None:
-        ok_y, y_res = await _await_shielded_drain(in_flight_yield)
-        yield_committed = yield_committed or bool(ok_y and y_res)
+        with contextlib.suppress(Exception):
+            yield_committed = yield_committed or bool(await in_flight_yield)
     engine = app.get(APP_ENGINE_KEY)
     if yield_committed and engine is not None:
         targets = _target_yield_games(entries, gid)
-        await _await_shielded_drain(asyncio.ensure_future(
-            asyncio.to_thread(_ro.revert_yield_games_sync, engine, targets, prior_yield)))
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(_ro.revert_yield_games_sync, engine, targets, prior_yield)
     for rec in reversed(installed_recs):
-        await _await_shielded_drain(
-            asyncio.ensure_future(asyncio.to_thread(inst.uninstall_mod, rec.mod_id)))
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(inst.uninstall_mod, rec.mod_id)
+async def _drain_and_rollback_install(
+    app: web.Application, inst: ModInstaller, entries: Sequence[ModCatalogEntry | None],
+    gid: str, prior_yield: frozenset[str], installed_recs: list[Any],
+    in_flight_install: asyncio.Future[Any] | None, in_flight_yield: asyncio.Future[bool] | None,
+    yield_committed: bool,
+) -> None:
+    rb_task = asyncio.create_task(_rollback_install_body(
+        app, inst, entries, gid, prior_yield, installed_recs,
+        in_flight_install, in_flight_yield, yield_committed))
+    await _ro.await_shielded_drain(rb_task)
 async def _install_bundle_steps(
     app: web.Application, mod_id: str, target_path: pathlib.Path, *, game_id: str
 ) -> tuple[list[dict[str, Any]], bool]:

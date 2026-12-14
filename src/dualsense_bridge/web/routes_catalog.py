@@ -18,7 +18,11 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError, mo
 import dualsense_bridge.core._scan_policy as _sp
 import dualsense_bridge.core.game_scanner as _gs
 from dualsense_bridge.core._runtime._easy_preset import PlaygroundSensation
-from dualsense_bridge.core._runtime._fs_guard import _stat_is_symlink_or_reparse
+from dualsense_bridge.core._runtime._fs_guard import (
+    _stat_is_symlink_or_reparse,
+    has_symlink_or_mount_ancestor,
+    is_symlink_or_reparse,
+)
 from dualsense_bridge.core.catalog_sync import _USER_SCAN_DIRS_FILE, CatalogManager
 from dualsense_bridge.core.game_detector import list_running_process_candidates
 from dualsense_bridge.core.profiles import ProfileConfigModel, sanitize_profile_id
@@ -566,17 +570,35 @@ APP_SCAN_DIRS_CACHE_KEY: web.AppKey[_ScanDirsCache] = web.AppKey(
 
 
 def _cached_dirs_still_valid(dirs: tuple[str, ...]) -> bool:
+    checked_ancestors: set[pathlib.Path] = set()
     for raw_dir in dirs:
         try:
-            st = os.lstat(raw_dir)
+            p = pathlib.Path(raw_dir)
+            st = os.lstat(p)
         except OSError:
             return False
         if not stat.S_ISDIR(st.st_mode) or _stat_is_symlink_or_reparse(st):
             return False
+        for anc in p.parents:
+            if anc == anc.parent or anc in checked_ancestors:
+                break
+            try:
+                ast = os.lstat(anc)
+            except OSError:
+                return False
+            if (
+                not stat.S_ISDIR(ast.st_mode)
+                or _stat_is_symlink_or_reparse(ast)
+                or is_symlink_or_reparse(anc)
+            ):
+                return False
+            checked_ancestors.add(anc)
     return True
 
 
 def _scan_dirs_file_sig(scan_root: pathlib.Path) -> tuple[bool, tuple[int, int, int] | None]:
+    if is_symlink_or_reparse(scan_root) or has_symlink_or_mount_ancestor(scan_root):
+        return False, None
     try:
         st = os.lstat(scan_root / _USER_SCAN_DIRS_FILE)
     except FileNotFoundError:
