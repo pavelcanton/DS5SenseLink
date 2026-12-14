@@ -1291,17 +1291,8 @@ def test_v06_e2e_novice_to_pro_live_edge_journey(tmp_path: pathlib.Path) -> None
             assert "StandaloneVault" in scan_txt and str(tmp_path) not in scan_txt
             assert "Red Dead Redemption 2" in (page.text_content("#easy-games-list") or "")
 
-            # 3. Unknown Game 1-click Learn -> persists & hot-reloads GameDetector
-            page.wait_for_selector("#easy-unknown-game-banner", state="visible", timeout=5000)
-            assert "indiedrift.exe" in (page.text_content("#easy-unknown-exe") or "").lower()
-            page.click('#easy-unknown-game-banner button[data-learn-choice="race"]')
-            page.wait_for_selector("#easy-unknown-game-banner", state="hidden", timeout=5000)
-            assert any(
-                "indiedrift.exe" in (e.lower() for e in g.exe_names)
-                for g in srv.engine.game_catalog
-            )
-
-            # 4. Proactive DualSense Mod Offer & Dismiss persistence across fresh page load
+            # 3. Proactive DualSense Mod Offer & Dismiss persistence across fresh page load
+            # (Before learning IndieDrift.exe so active_gid stays None during rdr2 offer)
             assert page.is_visible("#easy-mod-offer-banner")
             assert "Доступен DualSense-мод" in (page.text_content("#easy-offer-title") or "")
             page.click("#easy-btn-offer-dismiss")
@@ -1323,6 +1314,16 @@ def test_v06_e2e_novice_to_pro_live_edge_journey(tmp_path: pathlib.Path) -> None
             fresh_page.wait_for_timeout(200)
             assert not fresh_page.is_visible("#easy-mod-offer-banner")
             fresh_page.close()
+
+            # 4. Unknown Game 1-click Learn -> persists & hot-reloads GameDetector
+            page.wait_for_selector("#easy-unknown-game-banner", state="visible", timeout=5000)
+            assert "indiedrift.exe" in (page.text_content("#easy-unknown-exe") or "").lower()
+            page.click('#easy-unknown-game-banner button[data-learn-choice="race"]')
+            page.wait_for_selector("#easy-unknown-game-banner", state="hidden", timeout=5000)
+            assert any(
+                "indiedrift.exe" in (e.lower() for e in g.exe_names)
+                for g in srv.engine.game_catalog
+            )
 
             # 5. Preset switch (fps + sliders + Feel Test)
             page.click("#easy-tile-fps")
