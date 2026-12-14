@@ -16,18 +16,15 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 from dualsense_bridge.core._runtime import _easy_prefs as _eprefs
 from dualsense_bridge.core._runtime import _easy_preset as _ep
 from dualsense_bridge.core._runtime import _tray_icon as _ti
-from dualsense_bridge.core._runtime._tray_icon import GUID as GUID
-from dualsense_bridge.core._runtime._tray_icon import MSG as MSG
-from dualsense_bridge.core._runtime._tray_icon import NOTIFYICONDATAW as NOTIFYICONDATAW
-from dualsense_bridge.core._runtime._tray_icon import POINT as POINT
-from dualsense_bridge.core._runtime._tray_icon import WNDCLASSEXW as WNDCLASSEXW
-from dualsense_bridge.core._runtime._tray_icon import WNDPROC as WNDPROC
-from dualsense_bridge.core._runtime._tray_icon import format_tray_tooltip as format_tray_tooltip
+from dualsense_bridge.core._runtime._tray_icon import NOTIFYICONDATAW
 from dualsense_bridge.protocol.reports import BatteryStatus
 from dualsense_bridge.transport.base import ConnectionMode
 
 if TYPE_CHECKING:
     from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+
+GUID, MSG, POINT, WNDCLASSEXW = _ti.GUID, _ti.MSG, _ti.POINT, _ti.WNDCLASSEXW
+WNDPROC, format_tray_tooltip = _ti.WNDPROC, _ti.format_tray_tooltip
 
 logger = logging.getLogger(__name__)
 AUTOSTART_REG_PATH, AUTOSTART_VALUE_NAME = _ep.AUTOSTART_REG_PATH, _ep.AUTOSTART_VALUE_NAME
@@ -36,10 +33,9 @@ build_autostart_command, get_autostart_enabled, set_autostart_enabled = (
 WM_NULL, WM_DESTROY, WM_CLOSE, WM_QUERYENDSESSION, WM_ENDSESSION = 0, 2, 0x10, 0x11, 0x16
 WM_SETTINGCHANGE, WM_CONTEXTMENU = 0x1A, 0x7B
 WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_APP = 0x0202, 0x0203, 0x0205, 0x8000
-WM_HOTKEY = _ti.WM_HOTKEY
+WM_HOTKEY, NOTIFYICON_VERSION_4, _TPM_FLAGS = _ti.WM_HOTKEY, 4, _ti.TPM_TRAY_FLAGS
 WM_TRAY_CALLBACK, WM_TRAY_UPDATE, WM_TRAY_NOTIFY = WM_APP + 1, WM_APP + 2, WM_APP + 3
 NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION = 0, 1, 2, 4
-NOTIFYICON_VERSION_4 = 4
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO, NIF_SHOWTIP = 1, 2, 4, 0x10, 0x00000080
 NIIF_INFO, NIIF_WARNING, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME = 0x01, 0x02, 0x10, 0x80
 NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK = 0x0400, 0x0401, 0x0405
@@ -48,13 +44,12 @@ WS_EX_TOOLWINDOW, IDI_APPLICATION, MAX_TOOLTIP_UTF16_UNITS = 0x00000080, 32512, 
 HWND_MESSAGE: ctypes.c_void_p = ctypes.c_void_p(-3)
 MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0x0000, 0x0001, 0x0008, 0x0010, 0x0800
 TPM_RIGHTBUTTON, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD = 0x0002, 0x0020, 0x0080, 0x0100
-_TPM_FLAGS = _ti.TPM_TRAY_FLAGS
 MENU_OPEN_UI, MENU_TOGGLE_LIVE_HAPTICS, MENU_TOGGLE_ECO = (
     _ti.MENU_OPEN_UI, _ti.MENU_TOGGLE_LIVE_HAPTICS, _ti.MENU_TOGGLE_ECO)
-MENU_DISCONNECT_BT, MENU_QUIT, MENU_OPEN_PRO, MENU_TOGGLE_PAUSE, MENU_COPY_DOCTOR_MD = (
-    _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT, _ti.MENU_OPEN_PRO,
-    _ti.MENU_TOGGLE_PAUSE, _ti.MENU_COPY_DOCTOR_MD)
-MENU_EXPORT_SUPPORT_BUNDLE = _ti.MENU_EXPORT_SUPPORT_BUNDLE
+MENU_DISCONNECT_BT, MENU_QUIT, MENU_OPEN_PRO, MENU_TOGGLE_PAUSE = (
+    _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT, _ti.MENU_OPEN_PRO, _ti.MENU_TOGGLE_PAUSE)
+MENU_COPY_DOCTOR_MD, MENU_EXPORT_SUPPORT_BUNDLE = (
+    _ti.MENU_COPY_DOCTOR_MD, _ti.MENU_EXPORT_SUPPORT_BUNDLE)
 _LCLICK_DEBOUNCE_S, _RCLICK_DEBOUNCE_S = 0.30, 0.25
 _CLASS_SEQ, _CTRL_RE = itertools.count(1), _ti._CTRL_RE
 _truncate_utf16, _scrub_tray_text = _ti.truncate_utf16, _ti.scrub_tray_text
@@ -80,8 +75,7 @@ class TrayCallbacks:
     on_quit: Callable[[], None] | None = None
     on_balloon_click: Callable[[], None] | None = None
 _DEFAULT_HOTKEY_TUPLES: tuple[tuple[str, str], ...] = tuple(
-    (act, _eprefs.DEFAULT_GLOBAL_HOTKEYS[act]) for act in _eprefs.HOTKEY_ACTIONS
-)
+    (act, _eprefs.DEFAULT_GLOBAL_HOTKEYS[act]) for act in _eprefs.HOTKEY_ACTIONS)
 @dataclass(frozen=True, slots=True)
 class TrayState:
     connection_mode: ConnectionMode = "mock"
@@ -163,8 +157,8 @@ class Win32TrayBackend:
         self._pending_notify: tuple[str, str, int] | None = None
         self._last_lclick_ts, self._menu_open = 0.0, False
         self._last_rbuttonup_ts: float | None = None
-        self._last_init_error: str | None = None
-        self._closing_internally, self._hotkeys = False, _ti.TrayHotkeyManager()
+        self._last_init_error, self._closing_internally = cast(str | None, None), False
+        self._hotkeys = _ti.TrayHotkeyManager()
     def get_hotkey_status(self, *, wait_s: float = 0.0) -> dict[str, str]:
         return self._hotkeys.get_status(wait_s=wait_s)
     @property
@@ -205,20 +199,18 @@ class Win32TrayBackend:
     def _set_init_err(self, step: str) -> bool:
         self._last_init_error = _ti.format_win32_init_error(step)
         return False
-    def initialize(
-        self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool:
-        self._callbacks, self._state_getter, libs = callbacks, state_getter, self._injected_libs
+    def initialize(self, st: TrayState, cb: TrayCallbacks, getter: _StateGetter) -> bool:
+        self._callbacks, self._state_getter, libs = cb, getter, self._injected_libs
         if libs is None and sys.platform == "win32":
             try:
                 libs = _get_win32_tray_libs()
             except OSError:
                 logger.warning("Win32 tray DLLs unavailable")
         with self._io_lock:
-            self._libs = libs
-            self._closing_internally = False
+            self._libs, self._closing_internally = libs, False
         ok = False
         try:
-            return (ok := libs is not None and self._init_win32(libs, state))
+            return (ok := libs is not None and self._init_win32(libs, st))
         finally:
             if libs is not None and not ok:
                 self.cleanup()
@@ -237,9 +229,7 @@ class Win32TrayBackend:
                 libs.user32.PostQuitMessage(0)
             return True
         return False
-    def _handle_tray_msg(
-        self, libs: Win32TrayLibs, msg: int, lparam: int, wparam: int = 0
-    ) -> bool:
+    def _handle_tray_msg(self, libs: Win32TrayLibs, msg: int, lparam: int, wparam: int = 0) -> bool:
         if msg == WM_HOTKEY:
             self._hotkeys.dispatch(wparam, self._callbacks, _safe_call)
             return True
@@ -367,9 +357,8 @@ class WindowsTrayController:
         self._backend: TrayBackend = be if backend is None else backend
         self._timeouts = (_req_timeout("start_timeout_s", start_timeout_s),
                           _req_timeout("stop_timeout_s", stop_timeout_s))
-        self._lock, self._ready_event = threading.Lock(), threading.Event()
-        self._update_lock = threading.Lock()
-        self._thread: threading.Thread | None = None
+        self._lock, self._update_lock = threading.Lock(), threading.Lock()
+        self._ready_event, self._thread = threading.Event(), cast(threading.Thread | None, None)
         self._running = self._starting = self._stop_requested = self._start_ok = False
         self._last_error: str | None = None
     def _locked_attr(self, name: str) -> Any:
@@ -381,16 +370,17 @@ class WindowsTrayController:
     def current_state(self) -> TrayState: return cast(TrayState, self._locked_attr("_state"))
     @property
     def last_error(self) -> str | None: return cast(str | None, self._locked_attr("_last_error"))
-    def _push_latest_tooltip(self) -> None:
+    def _push_latest_tooltip(self, *, signal_ready: bool = False) -> None:
         with self._update_lock:
             with self._lock:
-                if not self._running:
-                    return
-                latest = self._state
-            _safe_call(
-                "update_tooltip", self._backend.update_tooltip,
-                format_tray_tooltip(latest), latest,
-            )
+                latest = self._state if self._running else None
+            if latest is not None:
+                _safe_call("update_tooltip", self._backend.update_tooltip,
+                           format_tray_tooltip(latest), latest)
+        if signal_ready:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._ready_event.set()
     def _pump_main(self) -> None:
         try:
             init_state = self.current_state
@@ -400,13 +390,13 @@ class WindowsTrayController:
             with self._lock:
                 if run := (ok and not self._stop_requested):
                     self._start_ok, self._running, self._starting = True, True, False
-                    needs_sync = self._state != init_state
+                    if not (needs_sync := self._state != init_state):
+                        self._ready_event.set()
                 elif not ok and self._last_error is None:
                     self._last_error = "Tray backend initialization failed"
             if run:
                 if needs_sync:
-                    self._push_latest_tooltip()
-                self._ready_event.set()
+                    self._push_latest_tooltip(signal_ready=True)
                 self._backend.run_message_loop()
         except Exception as exc:
             logger.warning("%s", msg := f"Tray message loop failed ({type(exc).__name__})")

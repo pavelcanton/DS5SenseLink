@@ -1784,7 +1784,9 @@ def test_hw_003_graceful_shutdown_disarms_primary_and_secondary_hid_transports(
         assert last.command.right_trigger is not None and last.command.right_trigger.mode == "off"
         assert last.command.motor_left == 0 and last.command.motor_right == 0
         raw = last.raw_bytes
-        assert (raw[1] & 0x03) == 0 and (raw[39] & 0x04) == 0
+        # DualSense v2 explicit zero-stop: HAPTICS_SELECT (0x02) + COMPAT_VIB2 (0x04), never 0x01
+        assert (raw[1] & 0x01) == 0 and (raw[1] & 0x02) == 0x02 and (raw[39] & 0x04) == 0x04
+        assert raw[3] == 0 and raw[4] == 0
         assert raw[11] == 0x05 and raw[22] == 0x05
 
         # (2) Yielded transport -> MUST NOT emit disarm report on stop()
