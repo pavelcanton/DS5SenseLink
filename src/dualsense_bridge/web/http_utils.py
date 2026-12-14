@@ -66,9 +66,10 @@ _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
 _URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
 _WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"
 _WIN_STOP = (
-    r"(?![A-Za-z]:|[A-Za-z][A-Za-z0-9+.-]*+://|[\{\[]['\"]"
-    rf"|[(\[\{{'\"]*+(?:(?i:{_REDACTED_KEY_NAMES})\b['\"]?+[ \t]*+[:=]"
-    r"|(?i:Bearer|Basic)[ \t]|[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){4}\b))"
+    r"(?![(\[\{'\"]*+(?:[A-Za-z]:|[A-Za-z][A-Za-z0-9+.-]*+://|[\{\[]['\"]"
+    rf"|(?i:{_REDACTED_KEY_NAMES})\b['\"]?+[ \t]*+[:=]|(?i:Bearer|Basic)[ \t]"
+    r"|[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){4}\b"
+    r"|(?:[0-9A-Fa-f]{1,4}:){2}[0-9A-Fa-f:]|[0-9A-Fa-f]{0,4}::[0-9A-Fa-f:%]))"
 )
 _WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++{_WIN_STOP}{_WIN_SEG})*+"
 _POSIX_WORD = r"(?:[A-Za-z0-9._-]++|'(?=[A-Za-z0-9._-]))++"

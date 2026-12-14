@@ -42,7 +42,6 @@ _DSU_REPLY_PEER_BURST, _DSU_REPLY_PEER_RATE = 32.0, 16.0
 _DSU_REPLY_GLOBAL_BURST, _DSU_REPLY_GLOBAL_RATE = 128.0, 64.0
 _DSU_OOO_JITTER_TICKS = 3_000_000
 _DSU_VERSION_PAYLOAD = struct.pack("<HH", DSU_PROTOCOL_VERSION, 0)
-
 _ZERO_MAC = b"\x00\x00\x00\x00\x00\x00"
 _DSU_HEADER, _DSU_PORT_INFO = struct.Struct("<4sHHIII"), struct.Struct("<BBBB6sBB")
 _DSU_PAD_BODY = struct.Struct("<BBBB6sBBIBBBB4B12BBBHHBBHHQ6f")
@@ -61,9 +60,11 @@ _F32_CLAMP, _F32_MIN_NORMAL = 1.0e6, 1.17549435e-38
 _NEUTRAL_INPUT = InputState()
 _UdpAddr = tuple[str, int] | tuple[str, int, int, int]
 _IpAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
+_CloseEntry = tuple[asyncio.DatagramTransport | None, asyncio.AbstractEventLoop | None]
+_PendingClose = tuple[
+    threading.Event, asyncio.DatagramTransport | None, asyncio.AbstractEventLoop | None
+]
 logger = logging.getLogger(__name__)
-
-
 @dataclass(frozen=True, slots=True)
 class DsuClientPacket:
     """Validated CemuHook DSU client request packet (`DSUC`)."""
@@ -94,8 +95,6 @@ class _DsuSlotState:
     last_raw_sensor_ts: int | None = None
     state_seq: int = 0
     last_emitted_seq: int = 0
-
-
 def _parse_ip_addr(host: str) -> _IpAddr | None:
     if not isinstance(host, str) or not host:
         return None
@@ -261,19 +260,12 @@ async def _close_and_wait_transport(
             await asyncio.wait_for(closed_evt.wait(), timeout=_TRANSPORT_CLOSE_TIMEOUT_S)
         except TimeoutError:
             _close_raw_socket(transport)
-        except asyncio.CancelledError:
-            _close_raw_socket(transport)
-            raise
     elif scheduled_foreign and old_loop is not None:
         if closed_sync_evt is not None:
-            try:
-                await asyncio.to_thread(
-                    _wait_foreign_close, transport, old_loop, closed_sync_evt,
-                    _TRANSPORT_CLOSE_TIMEOUT_S,
-                )
-            except asyncio.CancelledError:
-                _close_raw_socket(transport)
-                raise
+            await asyncio.to_thread(
+                _wait_foreign_close, transport, old_loop, closed_sync_evt,
+                _TRANSPORT_CLOSE_TIMEOUT_S,
+            )
         else:
             _close_raw_socket(transport)
 def _resolve_bind_target(host: str) -> tuple[str, int | None]:
@@ -445,8 +437,6 @@ class _CrossLoopAsyncLock:
             self._waiters.clear()
         for w_loop, w_fut in waiters:
             _wake_future(w_loop, w_fut)
-
-
 class _DsuDatagramProtocol(asyncio.DatagramProtocol):
     def __init__(
         self, server: DsuMotionServer, closed_event: asyncio.Event | None = None,
@@ -482,28 +472,21 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
             self._closed_event.set()
         if self._closed_sync_event is not None:
             self._server._finish_close_event(self._closed_sync_event)
-
-
 class DsuMotionServer:
     """Asyncio CemuHook / DSU v1001 UDP motion server (default 127.0.0.1:26760)."""
-
     def __init__(
         self, *, host: str = DSU_DEFAULT_HOST, port: int = DSU_DEFAULT_PORT,
-        allow_non_loopback: bool = False, max_clients: int = 16,
-        client_ttl_s: float = 5.0, server_id: int = DSU_DEFAULT_SERVER_ID,
-        max_clients_per_ip: int | None = None,
+        allow_non_loopback: bool = False, max_clients: int = 16, client_ttl_s: float = 5.0,
+        server_id: int = DSU_DEFAULT_SERVER_ID, max_clients_per_ip: int | None = None,
     ) -> None:
-        cfg = _validate_server_config(
+        (self._host, self._port, self._max_clients, self._client_ttl_s,
+         self._max_clients_per_ip) = _validate_server_config(
             host, port, allow_non_loopback, max_clients, client_ttl_s, max_clients_per_ip
-        )
-        self._host, self._port, self._max_clients, self._client_ttl_s, self._max_clients_per_ip = (
-            cfg
         )
         self._allow_non_loopback = allow_non_loopback
         self._server_id = _validate_u32("server_id", server_id)
-        self._state_lock = threading.Lock()
-        self._lifecycle_lock = _CrossLoopAsyncLock()
-        self._closing_events: set[threading.Event] = set()
+        self._state_lock, self._lifecycle_lock = threading.Lock(), _CrossLoopAsyncLock()
+        self._closing_events: dict[threading.Event, _CloseEntry] = {}
         self._lifecycle_gen: int = 0
         self._transport: asyncio.DatagramTransport | None = None
         self._protocol: _DsuDatagramProtocol | None = None
@@ -517,15 +500,12 @@ class DsuMotionServer:
         self._global_reply_tokens, self._global_reply_ts = _DSU_REPLY_GLOBAL_BURST, -math.inf
         self._packets_sent = self._packets_received = self._bad_crc_dropped = 0
         self._malformed_dropped = self._clients_rejected = self._rate_limited_dropped = 0
-        self._slots: tuple[_DsuSlotState, ...] = tuple(
-            _DsuSlotState(slot_id=i) for i in range(DSU_MAX_SLOTS)
-        )
+        self._slots = tuple(_DsuSlotState(slot_id=i) for i in range(DSU_MAX_SLOTS))
         self._pad_pkt_buf = bytearray(DSU_PAD_DATA_PACKET_SIZE)
         _DSU_HEADER.pack_into(
             self._pad_pkt_buf, 0, b"DSUS", DSU_PROTOCOL_VERSION,
             DSU_PAD_DATA_PACKET_SIZE - 16, 0, self._server_id, DSU_MSG_PAD_DATA,
         )
-
     @property
     def _connected(self) -> bool: return self._slots[0].connected
     @_connected.setter
@@ -562,18 +542,24 @@ class DsuMotionServer:
     ) -> None:
         proto.mark_unready()
         target = tx if tx is not None else proto._transport
-        with self._state_lock:
+        if target is None:
             if not c_sync.is_set():
-                self._closing_events.add(c_sync)
-        if target is not None:
-            if tx is not None:
-                _close_transport_safely(tx, loop)
+                with self._state_lock:
+                    if not c_sync.is_set():
+                        self._closing_events[c_sync] = (None, loop)
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon(self._finish_close_event, c_sync)
+            return
+        _close_transport_safely(target, loop)
+        get_ex = getattr(target, "get_extra_info", None)
+        if callable(get_ex) and get_ex("socket") is not None and not loop.is_closed():
+            with self._state_lock:
+                if not c_sync.is_set():
+                    self._closing_events[c_sync] = (target, loop)
+            return
+        if loop.is_closed():
             _close_raw_socket(target)
-            get_ex = getattr(target, "get_extra_info", None)
-            if not callable(get_ex) or get_ex("socket") is None:
-                self._finish_close_event(c_sync)
-        elif not c_sync.is_set():
-            loop.call_soon(self._finish_close_event, c_sync)
+        self._finish_close_event(c_sync)
     async def _bind_and_validate_socket(self, loop: asyncio.AbstractEventLoop) -> tuple[
         asyncio.DatagramTransport, _DsuDatagramProtocol, str, int, asyncio.Event, threading.Event
     ]:
@@ -609,12 +595,12 @@ class DsuMotionServer:
     def _finish_close_event(self, close_evt: threading.Event | None) -> None:
         if close_evt is not None:
             with self._state_lock:
-                self._closing_events.discard(close_evt)
+                self._closing_events.pop(close_evt, None)
                 close_evt.set()
     def _detach_transport_locked(self, *, clear_clients: bool) -> tuple[
         int, asyncio.DatagramTransport | None, asyncio.AbstractEventLoop | None,
         asyncio.Event | None, threading.Event | None, threading.Event | None,
-        tuple[threading.Event, ...],
+        tuple[_PendingClose, ...],
     ]:
         self._lifecycle_gen += 1
         tx, proto, old_loop = self._transport, self._protocol, self._loop
@@ -625,27 +611,40 @@ class DsuMotionServer:
         self._closed_event = self._closed_sync_event = None
         if clear_clients:
             self._clients.clear()
-        own_close = threading.Event() if tx is not None else None
-        if own_close is not None:
-            self._closing_events.add(own_close)
-        pending = tuple(e for e in self._closing_events if e is not own_close)
+        own_close = (c_sync or threading.Event()) if tx is not None else None
+        if own_close is not None and not own_close.is_set():
+            self._closing_events[own_close] = (tx, old_loop)
+        pending = tuple(
+            (e, pt, pl) for e, (pt, pl) in self._closing_events.items() if e is not own_close
+        )
         return self._lifecycle_gen, tx, old_loop, c_evt, c_sync, own_close, pending
     async def _close_and_drain(
         self, tx: asyncio.DatagramTransport | None, old_loop: asyncio.AbstractEventLoop | None,
         run_loop: asyncio.AbstractEventLoop, c_evt: asyncio.Event | None,
         c_sync: threading.Event | None, own_close: threading.Event | None,
-        pending: tuple[threading.Event, ...],
+        pending: tuple[_PendingClose, ...],
     ) -> None:
+        completed = False
         try:
             if tx is not None:
                 await _close_and_wait_transport(tx, old_loop, run_loop, c_evt, c_sync)
+            completed = True
         finally:
-            self._finish_close_event(own_close)
-        for evt in pending:
+            keep_live = (
+                not completed and c_sync is not None and own_close is c_sync
+                and old_loop is not None and not old_loop.is_closed() and not own_close.is_set()
+            )
+            if not keep_live:
+                self._finish_close_event(own_close)
+        for evt, p_tx, p_loop in pending:
             if not evt.is_set():
-                await asyncio.to_thread(evt.wait, _TRANSPORT_CLOSE_TIMEOUT_S)
-                if not evt.is_set():
-                    self._finish_close_event(evt)
+                if p_tx is not None and p_loop is not None:
+                    await asyncio.to_thread(
+                        _wait_foreign_close, p_tx, p_loop, evt, _TRANSPORT_CLOSE_TIMEOUT_S
+                    )
+                else:
+                    await asyncio.to_thread(evt.wait, _TRANSPORT_CLOSE_TIMEOUT_S)
+                self._finish_close_event(evt)
     def _publish_or_invalidate(
         self, my_gen: int, tx: asyncio.DatagramTransport, proto: _DsuDatagramProtocol,
         loop: asyncio.AbstractEventLoop, b_host: str, b_port: int,
@@ -654,9 +653,9 @@ class DsuMotionServer:
         with self._state_lock:
             if self._lifecycle_gen != my_gen:
                 proto.mark_unready()
-                inv = threading.Event()
-                self._closing_events.add(inv)
-                return inv
+                if not c_sync.is_set():
+                    self._closing_events[c_sync] = (tx, loop)
+                return c_sync
             self._transport, self._protocol, self._loop = tx, proto, loop
             self._bound_host, self._bound_port = b_host, b_port
             self._closed_event, self._closed_sync_event = c_evt, c_sync
@@ -991,8 +990,7 @@ class DsuMotionServer:
 __all__ = [
     "DSU_DEFAULT_HOST", "DSU_DEFAULT_PORT", "DSU_DEFAULT_SERVER_ID", "DSU_FORBIDDEN_PORT",
     "DSU_MAX_CLIENTS_CAP", "DSU_MAX_CLIENT_TTL_S", "DSU_MAX_DATAGRAM_BYTES", "DSU_MAX_SLOTS",
-    "DSU_MSG_PAD_DATA", "DSU_MSG_PORTS_INFO", "DSU_MSG_VERSION",
-    "DSU_PAD_DATA_PACKET_SIZE", "DSU_PROTOCOL_VERSION", "DSU_VIRTUAL_SLOT_MAC",
-    "DSU_VIRTUAL_SLOT_MACS", "DsuClientPacket", "DsuMotionServer",
-    "build_dsu_packet", "parse_dsu_client_packet",
+    "DSU_MSG_PAD_DATA", "DSU_MSG_PORTS_INFO", "DSU_MSG_VERSION", "DSU_PAD_DATA_PACKET_SIZE",
+    "DSU_PROTOCOL_VERSION", "DSU_VIRTUAL_SLOT_MAC", "DSU_VIRTUAL_SLOT_MACS", "DsuClientPacket",
+    "DsuMotionServer", "build_dsu_packet", "parse_dsu_client_packet",
 ]

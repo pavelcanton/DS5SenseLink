@@ -519,17 +519,20 @@ def test_concurrency009_dsu_cross_loop_start_stop_serialized_no_10048() -> None:
     assert ss_ports == [port] * 8
     asyncio.run(srv.stop())
 
-    # Cross-loop cancellation storm: cancelling start() mid-bind MUST NEVER cause WinError 10048
+    # Cross-loop cancellation storm: cancelling start() mid-bind MUST NEVER cause WinError 10048/6
     cancel_errors: list[BaseException] = []
+    loop_exceptions: list[dict[str, Any]] = []
     cancel_barriers = [threading.Barrier(3) for _ in range(10)]
 
     def _cancel_worker(idx: int) -> None:
         async def _run_c() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda _lp, ctx: loop_exceptions.append(dict(ctx)))
             for r in range(10):
                 await asyncio.to_thread(cancel_barriers[r].wait, timeout=5.0)
                 task = asyncio.create_task(srv.start())
                 if idx == 0:
-                    asyncio.get_running_loop().call_soon(task.cancel)
+                    loop.call_soon(task.cancel)
                 await asyncio.wait([task])
                 if not task.cancelled():
                     task.result()
@@ -548,6 +551,7 @@ def test_concurrency009_dsu_cross_loop_start_stop_serialized_no_10048() -> None:
         t.join(timeout=20.0)
         assert not t.is_alive()
     assert cancel_errors == [], f"Cross-loop cancel storm errors: {cancel_errors!r}"
+    assert loop_exceptions == [], f"Unhandled Proactor loop exceptions: {loop_exceptions!r}"
     asyncio.run(srv.stop())
 
     # Stopped-before-closed foreign loop waiting on _CrossLoopAsyncLock MUST NOT deadlock
@@ -871,6 +875,50 @@ def test_sec016_http_error_sanitizer_scrubs_windows_and_unc_paths_before_env_pii
             ),
         ):
             assert sanitize_error_message(ValueError(raw_colon)) == exp_colon
+
+        # Path followed by parenthesized/bracketed/quoted URLs, second paths, or IPv6 addresses
+        for raw_after, forbidden_toks in (
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "(https://alice:SuperSecretPass@localhost:8080/api)",
+                ("SuperSecretPass", "alice:", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json [D:\PrivateDir\secret.json]",
+                ("PrivateDir", "secret.json", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json 'D:\PrivateDir\secret.json'",
+                ("PrivateDir", "secret.json", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "from 2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+                ("0db8", "8a2e", "7334", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "from [2001:0db8:85a3:0000:0000:8a2e:0370:7334]:8765",
+                ("0db8", "8a2e", "7334", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "from 2001:db8:3333:4444:5555:6666:1.2.3.4",
+                ("3333", "6666", "1.2.3.4", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "fe80:0:0:0:202:b3ff:fe1e:8329%eth0",
+                ("b3ff", "fe1e", "eth0", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json from ::ffff:192.0.2.1",
+                ("192.0.2.1", "cfg.json"),
+            ),
+        ):
+            cleaned_after = sanitize_error_message(ValueError(raw_after))
+            for tok in forbidden_toks:
+                assert tok not in cleaned_after, f"{tok!r} leaked in {cleaned_after!r}"
     finally:
         if orig_user is None:
             os.environ.pop("USERNAME", None)
