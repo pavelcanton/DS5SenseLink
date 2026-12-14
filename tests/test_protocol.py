@@ -809,10 +809,10 @@ class TestOutputReportsIndependentSpec:
                         preserve_audio_haptics=preserve,
                     )
                 )
-                if expect_v2 and m_l == 0 and m_r == 0:
-                    assert (raw[1] & 0x03) == 0x00
-                    assert (raw[39] & 0x04) == 0x00
-                elif expect_v2:
+                # BUG-005: v2 rumble (0x02 + flag2:0x04) sends explicit (0, 0) stop frame while
+                # preserving audio haptics (never clearing valid_flag0/2 to 0x00 which leaves
+                # firmware motors latched running).
+                if expect_v2:
                     assert (raw[1] & 0x03) == 0x02
                     assert (raw[39] & 0x04) == 0x04
                 else:

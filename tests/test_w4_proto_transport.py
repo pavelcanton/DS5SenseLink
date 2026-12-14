@@ -868,7 +868,8 @@ def test_proto002_ds5_dongle_config_24b_body_and_fail_closed() -> None:
 
 @pytest.mark.unit
 def test_proto003_mutually_exclusive_rumble_flags_and_idle_audio_haptics_restore() -> None:
-    # Idle with preserve_audio_haptics True or None -> leave rumble bits 0x00 / 0x00!
+    # BUG-005: Idle with preserve_audio_haptics True or None sends v2 stop frame (0x02 / 0x04, 0,0)
+    # so firmware actively halts motors without disabling audio haptics.
     for preserve in (True, None):
         cmd_idle = OutputCommand(
             enable_rumble=True,
@@ -877,8 +878,9 @@ def test_proto003_mutually_exclusive_rumble_flags_and_idle_audio_haptics_restore
             preserve_audio_haptics=preserve,
         )
         usb = build_usb_output_report(cmd_idle)
-        assert (usb[1] & 0x03) == 0x00
-        assert (usb[39] & 0x04) == 0x00
+        assert (usb[1] & 0x03) == int(ValidFlag0.HAPTICS_SELECT)
+        assert (usb[39] & 0x04) == int(ValidFlag2.COMPATIBLE_VIBRATION2)
+        assert usb[3] == 0 and usb[4] == 0
 
         # Active v2 rumble -> flag0: HAPTICS_SELECT(0x02) ONLY, flag2: COMPATIBLE_VIBRATION2(0x04)
         for ml, mr in ((120, 0), (0, 80), (200, 150)):

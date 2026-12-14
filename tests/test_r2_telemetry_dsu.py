@@ -1069,7 +1069,8 @@ def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_st
                 assert cmd.lightbar_rgb == (0, 112, 243)
                 assert usb[11] == TriggerOpcode.OFF and usb[12:22] == bytes(10)
                 assert usb[22] == TriggerOpcode.OFF and usb[23:33] == bytes(10)
-                assert (usb[1] & 0x03) == 0x00 and (usb[39] & 0x04) == 0x00
+                assert (usb[1] & 0x03) == 0x02 and (usb[39] & 0x04) == 0x04
+                assert usb[3] == 0 and usb[4] == 0
                 assert bt[13] == TriggerOpcode.OFF and bt[24] == TriggerOpcode.OFF
 
     # (ii) & (iii) Same-tick live Forza + idle CM + paused F1/AC, & 60Hz paused Forza + live AC

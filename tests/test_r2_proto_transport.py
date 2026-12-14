@@ -494,14 +494,15 @@ def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience()
     k32_1.on_cancel = lambda _h, _o: (_ for _ in ()).throw(KeyboardInterrupt("cancel"))
     with pytest.raises(KeyboardInterrupt):
         tx1.close()
-    assert not tx1.is_connected and tx1._session is None and len(k32_1.open_handles) == 3
-    assert len(tx1._retiring_sessions) == 1 and not tx1._retiring_sessions[0].closing
+    # BUG-029: finally closes all safe handles immediately even on KeyboardInterrupt in CancelIoEx
+    assert not tx1.is_connected and tx1._session is None and not k32_1.open_handles
+    assert not tx1._retiring_sessions and not k32_1.double_closes
     k32_1.on_cancel = None
     tx1.close()
     assert not tx1.is_connected and not k32_1.open_handles and not k32_1.double_closes
     assert not tx1._retiring_sessions
 
-    # KI after default_close(h1) (kernel already closed h1) -> retry closes #2/#3, zero double-close
+    # KI after default_close(h1) -> finally closes #2/#3 immediately, zero double-close!
     tx2, k32_2 = _open_usb()
     assert tx2._session is not None
     h2_first = tx2._session.handle
@@ -519,8 +520,8 @@ def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience()
     with pytest.raises(KeyboardInterrupt, match="post_close_h1"):
         tx2.close()
     assert not tx2.is_connected and tx2._session is None and tx2.raw_imu_calibration is None
-    assert len(tx2._retiring_sessions) == 1 and not tx2._retiring_sessions[0].closing
-    assert len(k32_2.open_handles) == 2 and h2_first not in k32_2.open_handles
+    assert not tx2._retiring_sessions and not k32_2.open_handles
+    assert h2_first not in k32_2.open_handles and not k32_2.double_closes
     assert tx2.read_input(timeout_ms=4) is None
     with pytest.raises(OSError):
         tx2.send_output(rep_mod.OutputCommand())
@@ -530,7 +531,7 @@ def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience()
     assert not k32_2.open_handles and len(k32_2.closed_handles) == 3 and not k32_2.double_closes
     assert not tx2._retiring_sessions
 
-    # KI after default_close(h2) (between slot #2 and #3) -> retry closes #3, zero double-close!
+    # KI after default_close(h2) -> finally closes #3 immediately, zero double-close!
     tx2b, k32_2b = _open_usb()
     n_close_b = 0
 
@@ -545,7 +546,7 @@ def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience()
     k32_2b.on_close = _ki_after_second_close
     with pytest.raises(KeyboardInterrupt, match="post_close_h2"):
         tx2b.close()
-    assert len(k32_2b.open_handles) == 1 and tx2b._session is None
+    assert not k32_2b.open_handles and tx2b._session is None and not k32_2b.double_closes
     k32_2b.on_close = None
     tx2b.close()
     assert not k32_2b.open_handles and len(k32_2b.closed_handles) == 3 and not k32_2b.double_closes
