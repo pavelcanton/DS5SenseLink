@@ -21,6 +21,8 @@ from dualsense_bridge.audio.dsp import (
     _finish_fused_4ch,
     _guard_biquad_ovf,
     _is_biquad_ovf_risk,
+    _run_unit_mixed_lpf,
+    _run_unit_std_lpf,
     _scale_speaker_pair,
 )
 from dualsense_bridge.audio.dsp import (
@@ -446,9 +448,9 @@ class AudioToHapticsProcessor:
             app_l(0.0 if -df < vl < df else vl)
             app_r(0.0 if -df < vr < df else vr)
         self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
-        sp_l, sp_r = (in_l, in_r) if gain == 1.0 else (None, None)
+        sp_l, sp_r = (in_l, in_r) if gain > 0.0 else (None, None)
         return _finish_fused_4ch(
-            pre_l, pre_r, [0] * (len(frames) * 4), sp_l, sp_r, want_vcm=want_vcm
+            pre_l, pre_r, [0] * (len(frames) * 4), sp_l, sp_r, want_vcm=want_vcm, sp_gain=gain
         )
 
     def _run_fused_4ch_unit(
@@ -461,41 +463,24 @@ class AudioToHapticsProcessor:
             return self._run_fused_4ch_unit_duck_osc(
                 frames, in_l, in_r, osc, gain, want_vcm=want_vcm
             )
-        has_osc = osc is not None
-        dk, boost, hgain = 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
-        ef, es, af, as_ = self._env_fast, self._env_slow, self._alpha_fast, self._alpha_slow
-        lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
-        rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
-        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
-        ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
-        df, eg = _DENORMAL_FLUSH, hgain
-        pre_l, pre_r = list[float](), list[float]()
-        app_l, app_r = pre_l.append, pre_r.append
-        for rl, rr in frames:
-            if is_duck:
-                dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
-                rl, rr = dm + side, dm - side
-                a_l, a_r = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
-                en = a_l if a_l >= a_r else a_r
-                ef, es = ef + af * (en - ef), es + as_ * (en - es)
-                tr = (ef - es) * 4.0
-                eg = hgain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else hgain
-            yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
-            lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
-            rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
-            if has_osc:
-                hv, lt = sh * ah, slo * al
-                vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
-                sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
-                slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
-            else:
-                vl, vr = yl * eg, yr * eg
-            app_l(0.0 if -df < vl < df else vl)
-            app_r(0.0 if -df < vr < df else vr)
+        if not is_duck and osc is None:
+            pre_l, pre_r, lz1, lz2, rz1, rz2 = _run_unit_std_lpf(
+                frames, self._lpf_left.coefficients, self._lpf_right.coefficients,
+                *self._lpf_left.state, *self._lpf_right.state, cfg.haptics_gain,
+            )
+            ef, es = self._env_fast, self._env_slow
+        else:
+            pre_l, pre_r, lz1, lz2, rz1, rz2, ef, es = _run_unit_mixed_lpf(
+                frames, self._lpf_left.coefficients, self._lpf_right.coefficients,
+                (*self._lpf_left.state, *self._lpf_right.state, self._env_fast, self._env_slow),
+                (is_duck, 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain,
+                 self._alpha_fast, self._alpha_slow),
+                osc,
+            )
         self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
-        sp_l, sp_r = (in_l, in_r) if gain == 1.0 else (None, None)
+        sp_l, sp_r = (in_l, in_r) if gain > 0.0 else (None, None)
         return _finish_fused_4ch(
-            pre_l, pre_r, [0] * (len(frames) * 4), sp_l, sp_r, want_vcm=want_vcm
+            pre_l, pre_r, [0] * (len(frames) * 4), sp_l, sp_r, want_vcm=want_vcm, sp_gain=gain
         )
 
     def _run_fused_4ch_general(
@@ -555,7 +540,7 @@ class AudioToHapticsProcessor:
         sb = _STATE_SAFE_BOUND
         lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
         if (
-            gain in (0.0, 1.0)
+            0.0 <= gain <= 1.0
             and not _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
             and -sb < self._env_fast < sb
             and -sb < self._env_slow < sb

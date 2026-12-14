@@ -537,8 +537,10 @@ class DeviceArrivalWatcher:
         if gen == 0:
             return
         with self._lock:
-            self._pinned_cbs.pop(gen, None)
+            popped = self._pinned_cbs.pop(gen, None)
             token = self._pinned_tokens.pop(gen, None)
+            if popped is not None and self._cb_ref is popped:
+                self._cb_ref = None
             if not self._handles and not self._pinned_cbs:
                 self._cb_ref = None
                 self._cfg = None

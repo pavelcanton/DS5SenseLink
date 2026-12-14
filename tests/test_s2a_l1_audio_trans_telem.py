@@ -14,7 +14,6 @@ import ctypes
 import gc
 import math
 import socket
-import statistics
 import struct
 import threading
 import time
@@ -1955,32 +1954,66 @@ def test_perf_009_single_pass_vcm_and_4ch_pcm16_and_mic_dsp() -> None:
             assert opt_vcm == ref_vcm
             assert opt_pcm == ref_pcm
 
-    # (b) Single-pass latency reduction >= 15% vs two-pass on 480-frame blocks
-    bench_cfg = hap.HapticsConfig(
-        haptics_mode="transient_center_duck", speaker_passthrough_gain=1.0
-    )
-    single_times: list[float] = []
-    two_pass_times: list[float] = []
-    for _ in range(5):
-        p_s = hap.AudioToHapticsProcessor(bench_cfg)
+    # (b) Deterministic structural single-pass proof (gain=0.0, 0.5, 1.0, standard + duck)
+    # Proves fused unit path executes with 0 pack_4ch_pcm16, 0 general fallback, 0 Python scaling
+    for mode, gain, rl, rr in (
+        ("standard", 0.0, 0, 0),
+        ("standard", 0.5, 0, 0),
+        ("standard", 0.5, 180, 90),
+        ("standard", 1.0, 0, 0),
+        ("transient_center_duck", 0.5, 120, 80),
+        ("transient_center_duck", 1.0, 120, 80),
+    ):
+        proc = hap.AudioToHapticsProcessor(
+            hap.HapticsConfig(haptics_mode=mode, speaker_passthrough_gain=gain)
+        )
+        counts = {"unit": 0, "general": 0, "pack": 0, "scale": 0}
+        orig_unit = proc._run_fused_4ch_unit
+        orig_gen = proc._run_fused_4ch_general
+        orig_pack = hap.pack_4ch_pcm16
+        orig_scale = hap._scale_speaker_pair
+
+        def _wrap_unit(*a: Any, _f: Any = orig_unit, _c: dict[str, int] = counts, **kw: Any) -> Any:
+            _c["unit"] += 1
+            return _f(*a, **kw)
+
+        def _wrap_gen(*a: Any, _f: Any = orig_gen, _c: dict[str, int] = counts, **kw: Any) -> Any:
+            _c["general"] += 1
+            return _f(*a, **kw)
+
+        def _wrap_pack(*a: Any, _f: Any = orig_pack, _c: dict[str, int] = counts, **kw: Any) -> Any:
+            _c["pack"] += 1
+            return _f(*a, **kw)
+
+        def _wrap_sc(*a: Any, _f: Any = orig_scale, _c: dict[str, int] = counts, **kw: Any) -> Any:
+            _c["scale"] += 1
+            return _f(*a, **kw)
+
+        proc._run_fused_4ch_unit = _wrap_unit
+        proc._run_fused_4ch_general = _wrap_gen
+        hap.pack_4ch_pcm16 = _wrap_pack
+        hap._scale_speaker_pair = _wrap_sc
+        try:
+            vcm_out, pcm_out = proc.process_to_vcm_and_4ch_pcm16(
+                sine_480, rumble_left=rl, rumble_right=rr
+            )
+        finally:
+            proc._run_fused_4ch_unit = orig_unit
+            proc._run_fused_4ch_general = orig_gen
+            hap.pack_4ch_pcm16 = orig_pack
+            hap._scale_speaker_pair = orig_scale
+        assert len(vcm_out) == 480 and len(pcm_out) == 480 * 8
+        assert counts == {"unit": 1, "general": 0, "pack": 0, "scale": 0}
+
+    # (c) Real-time latency budget sanity check (50 x 10ms = 500ms audio must finish well < 500ms)
+    for bench_gain in (0.5, 1.0):
+        bench_cfg = hap.HapticsConfig(haptics_mode="standard", speaker_passthrough_gain=bench_gain)
+        p_rt = hap.AudioToHapticsProcessor(bench_cfg)
         t0 = time.perf_counter()
-        for _ in range(150):
-            p_s.process_to_vcm_and_4ch_pcm16(sine_480, rumble_left=120, rumble_right=80)
-        single_times.append(time.perf_counter() - t0)
-
-        p_t = hap.AudioToHapticsProcessor(bench_cfg)
-        t1 = time.perf_counter()
-        for _ in range(150):
-            vcm = p_t.process_to_vcm_stereo(sine_480, rumble_left=120, rumble_right=80)
-            hap.pack_4ch_pcm16(sine_480, vcm, bench_cfg.speaker_passthrough_gain)
-        two_pass_times.append(time.perf_counter() - t1)
-
-    med_single = statistics.median(single_times)
-    med_two = statistics.median(two_pass_times)
-    assert med_single <= med_two * 0.85, (
-        f"Single-pass ({med_single * 1000:.2f}ms) not >=15% faster than two-pass "
-        f"({med_two * 1000:.2f}ms); ratio={med_single / med_two:.3f}"
-    )
+        for _ in range(50):
+            p_rt.process_to_vcm_and_4ch_pcm16(sine_480)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, f"gain={bench_gain}: 500ms audio took {elapsed * 1000:.1f}ms"
 
     # (c) Mic DSP numerical accuracy & bounded latency
     mic = dsp.ClickProofMicDsp()

@@ -667,7 +667,7 @@ class Win32WasapiDualSenseRender:
         except BaseException:
             _finalize_close_resources(
                 client_ptr, render_ptr, "DualSense render", render_evt,
-                eff_k32, None, False, None, stop_client=started,
+                eff_k32 or self._k32, None, False, None, stop_client=started,
             )
             raise
         finally:

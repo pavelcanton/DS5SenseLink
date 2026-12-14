@@ -485,19 +485,89 @@ def _guard_biquad_ovf(
     return yl, lz1, lz2, yr, rz1, rz2, _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
 
 
+def _run_unit_std_lpf(
+    frames: Sequence[tuple[float, float]],
+    l_coeffs: tuple[float, float, float, float, float],
+    r_coeffs: tuple[float, float, float, float, float],
+    lz1: float, lz2: float, rz1: float, rz2: float, hgain: float,
+) -> tuple[list[float], list[float], float, float, float, float]:
+    lb0, lb1, lb2, la1, la2 = l_coeffs
+    rb0, rb1, rb2, ra1, ra2 = r_coeffs
+    df = _DENORMAL_FLUSH
+    pre_l, pre_r = list[float](), list[float]()
+    app_l, app_r = pre_l.append, pre_r.append
+    for rl, rr in frames:
+        yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
+        lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
+        rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
+        vl, vr = yl * hgain, yr * hgain
+        app_l(0.0 if -df < vl < df else vl)
+        app_r(0.0 if -df < vr < df else vr)
+    return pre_l, pre_r, lz1, lz2, rz1, rz2
+
+
+def _run_unit_mixed_lpf(
+    frames: Sequence[tuple[float, float]],
+    l_coeffs: tuple[float, float, float, float, float],
+    r_coeffs: tuple[float, float, float, float, float],
+    state: tuple[float, float, float, float, float, float],
+    env_cfg: tuple[bool, float, float, float, float, float],
+    osc: tuple[float, float, float, float, float, float, float, float, float, float] | None,
+) -> tuple[list[float], list[float], float, float, float, float, float, float]:
+    lb0, lb1, lb2, la1, la2 = l_coeffs
+    rb0, rb1, rb2, ra1, ra2 = r_coeffs
+    lz1, lz2, rz1, rz2, ef, es = state
+    is_duck, dk, boost, hgain, af, as_ = env_cfg
+    has_osc = osc is not None
+    ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
+    df, eg = _DENORMAL_FLUSH, hgain
+    pre_l, pre_r = list[float](), list[float]()
+    app_l, app_r = pre_l.append, pre_r.append
+    for rl, rr in frames:
+        if is_duck:
+            dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
+            rl, rr = dm + side, dm - side
+            a_l, a_r = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
+            en = a_l if a_l >= a_r else a_r
+            ef, es = ef + af * (en - ef), es + as_ * (en - es)
+            tr = (ef - es) * 4.0
+            eg = hgain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else hgain
+        yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
+        lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
+        rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
+        if has_osc:
+            hv, lt = sh * ah, slo * al
+            vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
+            sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
+            slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
+        else:
+            vl, vr = yl * eg, yr * eg
+        app_l(0.0 if -df < vl < df else vl)
+        app_r(0.0 if -df < vr < df else vr)
+    return pre_l, pre_r, lz1, lz2, rz1, rz2, ef, es
+
+
 def _finish_fused_4ch(
     pre_l: list[float], pre_r: list[float], buf: list[int],
     sp_l: Sequence[float] | None, sp_r: Sequence[float] | None, *, want_vcm: bool,
+    sp_gain: float = 1.0,
 ) -> tuple[list[tuple[float, float]] | None, list[int]]:
     vl = list(map(math.tanh, pre_l))
     vr = list(map(math.tanh, pre_r))
     n = len(vl)
     fround, mul, rep = float.__round__, operator.mul, itertools.repeat(32767.0)
     if sp_l is not None and sp_r is not None:
-        flat = list(map(fround, map(mul, itertools.chain(sp_l, sp_r, vl, vr), rep)))
-        n2, n3 = n + n, n * 3
-        buf[0::4], buf[1::4] = flat[:n], flat[n:n2]
-        buf[2::4], buf[3::4] = flat[n2:n3], flat[n3:]
+        if sp_gain == 1.0:
+            flat = list(map(fround, map(mul, itertools.chain(sp_l, sp_r, vl, vr), rep)))
+            n2, n3 = n + n, n * 3
+            buf[0::4], buf[1::4] = flat[:n], flat[n:n2]
+            buf[2::4], buf[3::4] = flat[n2:n3], flat[n3:]
+        else:
+            sp_scaled = map(mul, itertools.chain(sp_l, sp_r), itertools.repeat(sp_gain))
+            sp_flat = list(map(fround, map(mul, sp_scaled, rep)))
+            vcm_flat = list(map(fround, map(mul, itertools.chain(vl, vr), rep)))
+            buf[0::4], buf[1::4] = sp_flat[:n], sp_flat[n:]
+            buf[2::4], buf[3::4] = vcm_flat[:n], vcm_flat[n:]
     else:
         flat = list(map(fround, map(mul, itertools.chain(vl, vr), rep)))
         buf[2::4], buf[3::4] = flat[:n], flat[n:]
