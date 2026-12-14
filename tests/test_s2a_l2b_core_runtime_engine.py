@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 import socket
 import threading
@@ -51,7 +52,12 @@ from dualsense_bridge.core.win32_tray import (
     WindowsTrayController,
 )
 from dualsense_bridge.protocol.constants import DUALSENSE_PID, SONY_VID
-from dualsense_bridge.protocol.reports import InputState, OutputCommand, build_bt_output_report
+from dualsense_bridge.protocol.reports import (
+    InputState,
+    OutputCommand,
+    build_bt_output_report,
+    build_usb_output_report,
+)
 from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport
@@ -137,7 +143,7 @@ class _FakePhysicalTransport:
         raw = (
             build_bt_output_report(command, seq=len(self.sent) & 0x0F)
             if self._info.connection_mode == "bluetooth"
-            else b"\x02" + bytes(47)
+            else build_usb_output_report(command)
         )
         self.sent_raw.append(raw)
         return raw
@@ -457,6 +463,47 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     )
     assert res_rep["applied"] is True
     assert eng2._arbiter.resolve().command.lightbar_rgb == (12, 34, 56)
+
+    # (4b) Importing an updated profile for active GAME_PROFILE refreshes arbiter immediately
+    eng_gp, _ = _make_engine(tmp_path / "b2_gp")
+    svc_gp = _cb.ConfigBackupService(eng_gp)
+    gm = GameMetadata(
+        game_id="fps_demo", title="FPS Demo", exe_names=("fps_demo.exe",),
+        profile_id="fps_shooter", native_dualsense_usb=False, native_dualsense_bt=False,
+        notes="", steam_app_id=None,
+    )
+    eng_gp._policy.sync_foreground_game("fps_demo.exe", gm, connection_mode="usb", now=1.0)
+    assert eng_gp._arbiter.resolve().active_source == "GAME_PROFILE"
+    updated_fps = ProfileConfigModel(
+        id="fps_shooter", name="Updated FPS", lightbar_rgb=(77, 88, 99)
+    ).model_dump(mode="json")
+    svc_gp.import_bundle(
+        {"schema_version": 1, "kind": _cb.BACKUP_KIND, "profiles": [updated_fps]},
+        mode="merge", dry_run=False,
+    )
+    assert eng_gp._arbiter.resolve().command.lightbar_rgb == (77, 88, 99)
+
+    # (4c) Merge against malformed easy_prefs.json (bare string / int) never splits chars or crashes
+    eng_m, _ = _make_engine(tmp_path / "b2_mal")
+    svc_m = _cb.ConfigBackupService(eng_m)
+    ep_path = eng_m.get_easy_prefs_store().path
+    ep_path.parent.mkdir(parents=True, exist_ok=True)
+    ep_path.write_text(
+        json.dumps({"ignored_exes": "vlc.exe", "direct_hid_yield_games": 12345}),
+        encoding="utf-8",
+    )
+    mal_bundle = {
+        "schema_version": 1,
+        "kind": _cb.BACKUP_KIND,
+        "easy_prefs": {
+            "ignored_exes": ["obs64.exe"],
+            "direct_hid_yield_games": ["rdr2"],
+        },
+    }
+    assert svc_m.import_bundle(mal_bundle, mode="merge", dry_run=True)["dry_run"] is True
+    assert svc_m.import_bundle(mal_bundle, mode="merge", dry_run=False)["applied"] is True
+    assert eng_m.get_easy_prefs_store().get_ignored_exes() == ("obs64.exe",)
+    assert eng_m.get_easy_prefs_store().get_direct_hid_yield_games() == frozenset({"rdr2"})
 
     # (5) Single atomic write for 40 ignored_exes (not 40 fsyncs)
     eng3, _ = _make_engine(tmp_path / "b3")
@@ -1325,6 +1372,44 @@ def test_concurrency_029_engine_audio_disconnected_start_and_queued_channel_canc
     assert st.pause_reason == "native_usb_yield_concurrent"
     assert w.reconfig_calls == [True]
 
+    # Disconnected start (device_reconnecting) + mid-start yield must record yield pause
+    tx_dc = _FakePhysicalTransport("usb", connected=False)
+    y_dc = [False]
+    real_w = LiveAudioHapticsWorker()
+    orig_start = real_w.start
+
+    def _start_and_yield(**kw: Any) -> LiveHapticsStatus:
+        res_st = orig_start(**kw)
+        y_dc[0] = True
+        return res_st
+
+    coord_dc = _ea.EngineAudioCoordinator()
+    try:
+        st_dc = coord_dc.start_live_haptics(
+            cast(Any, SimpleNamespace(
+                set_headphones_connected=real_w.set_headphones_connected,
+                get_status=real_w.get_status,
+                set_paused=real_w.set_paused,
+                reconfigure_transport=real_w.reconfigure_transport,
+                start=_start_and_yield,
+            )),
+            tx_dc,
+            sink_mode="auto",
+            connection_mode="usb",
+            yield_active=False,
+            yield_reason="native_usb_yield",
+            is_mock=False,
+            is_yielding=lambda: y_dc[0],
+        )
+        assert st_dc.paused is True
+        st_reconn = real_w.reconfigure_transport(
+            connection_mode="usb", bt_sink=None, connected=True
+        )
+        assert st_reconn.paused is True
+        assert st_reconn.pause_reason == "native_usb_yield"
+    finally:
+        real_w.stop()
+
     # M10B-12: queued run_channel_test aborts when cancel_active_burst() arrives while waiting
     coord2 = _ea.EngineAudioCoordinator()
     result_box: list[dict[str, Any]] = []
@@ -1820,6 +1905,11 @@ def test_hw_003_graceful_shutdown_disarms_primary_and_secondary_hid_transports(
         assert sec_tx.sent[-1].left_trigger is not None
         assert sec_tx.sent[-1].left_trigger.mode == "off"
         assert sec_tx.sent[-1].motor_left == 0 and sec_tx.sent[-1].motor_right == 0
+        assert sec_tx.sent[-1].enable_rumble is True
+        sec_raw = sec_tx.sent_raw[-1]
+        assert (sec_raw[1] & 0x01) == 0 and (sec_raw[1] & 0x02) == 0x02
+        assert (sec_raw[39] & 0x04) == 0x04 and sec_raw[3] == 0 and sec_raw[4] == 0
+        assert sec_raw[11] == 0x05 and sec_raw[22] == 0x05
 
     asyncio.run(_run())
 
@@ -1895,6 +1985,32 @@ def test_hw_006_concurrent_manual_update_during_replay_no_stuck_motors_or_wiped_
         assert res_b.command.left_trigger is not None
         assert res_b.command.left_trigger.mode == "weapon"
         assert res_b.command.motor_left == 0
+
+        # Case C: Concurrent MOD_UDP must NOT mask transient MANUAL_LAB replay/bench replacement
+        eng_c, _ = _make_engine(tmp_path / "hw6c")
+        eng_c._arbiter.set_layer("MOD_UDP", OutputCommand(lightbar_rgb=(1, 2, 3)), label="dsx")
+        eng_c.load_recording(rec_a)
+        task_c = asyncio.create_task(eng_c.replay_recording(speed=1.0))
+        await asyncio.sleep(0.03)
+        eng_c.apply_manual_command(OutputCommand(lightbar_rgb=(0, 255, 0)))
+        task_c.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_c
+        eng_c._arbiter.clear_layer("MOD_UDP")
+        res_c = eng_c._arbiter.resolve()
+        assert res_c.active_source == "MANUAL_LAB"
+        assert res_c.command.motor_left == 0 and res_c.command.motor_right == 0
+        assert res_c.command.lightbar_rgb == (0, 255, 0)
+
+        eng_c._arbiter.set_layer("MOD_UDP", OutputCommand(lightbar_rgb=(1, 2, 3)), label="dsx")
+        eng_c.apply_actuator_bench("rumble_left")
+        eng_c.apply_trigger("left", weapon, ttl_seconds=None)
+        eng_c._arbiter.clear_layer("MOD_UDP")
+        res_d = eng_c._arbiter.resolve()
+        assert res_d.active_source == "MANUAL_LAB" and res_d.label == "manual_lab"
+        assert res_d.command.motor_left == 0 and res_d.command.motor_right == 0
+        assert res_d.command.left_trigger is not None
+        assert res_d.command.left_trigger.mode == "weapon"
 
     asyncio.run(_run())
 
@@ -2078,13 +2194,25 @@ def test_qwf_02_bt_wake_resync_light_out_feature05_and_bounded_followup(
     eng.tick(now=25.0, poll_game=False, read_transport=False)
     assert len(tx.sent) == after_fu
 
-    # Compat 0x01 fallback after enhanced 0x31 triggers Feature 0x05 + LIGHT_OUT recovery
+    # Compat 0x01 fallback after enhanced 0x31 triggers Feature 0x05 + LIGHT_OUT once per cooldown
     tx.sent.clear()
     f05_before = tx.feature05_calls
     compat_inp = InputState(battery_percent=0, battery_status="unknown", sensor_timestamp=0)
     _hid._finalize_physical_input(eng, tx, compat_inp, 26.0, 25.5, sync_flush=True, rx_seq=3)
-    assert tx.feature05_calls > f05_before
-    assert any(c.lightbar_fade_out is True for c in tx.sent)
+    assert tx.feature05_calls == f05_before + 1
+    assert sum(1 for c in tx.sent if c.lightbar_fade_out) == 1
+    sent_after_first_compat = len(tx.sent)
+    fu_ts_after_first = eng._bt_wake_followup_at
+
+    # 20 consecutive 0x01 compat packets at 250 Hz (4ms apart) MUST NOT flood BT or postpone fu
+    for k in range(1, 21):
+        _hid._finalize_physical_input(
+            eng, tx, compat_inp, 26.0 + k * 0.004, 26.0 + (k - 1) * 0.004,
+            sync_flush=True, rx_seq=3 + k,
+        )
+    assert tx.feature05_calls == f05_before + 1
+    assert len(tx.sent) == sent_after_first_compat
+    assert eng._bt_wake_followup_at == fu_ts_after_first
 
     # Follow-up is suppressed if yield_active is True
     eng._policy.force_set_yield_active(True)

@@ -923,7 +923,7 @@ def disarm_multi_pad_secondary_slots(multi_pad: Any) -> None:
 
     disarm_cmd = OutputCommand(
         left_trigger=TriggerEffect(mode="off"), right_trigger=TriggerEffect(mode="off"),
-        motor_left=0, motor_right=0, preserve_audio_haptics=True,
+        motor_left=0, motor_right=0, enable_rumble=True, preserve_audio_haptics=True,
     )
     for slot in multi_pad.get_status().get("slots", ()):
         sid = int(slot.get("slot_id", 0))

@@ -14,6 +14,8 @@ from dualsense_bridge import __version__
 from dualsense_bridge.core._runtime import _fs_guard as _fg
 from dualsense_bridge.core._runtime._easy_prefs import (
     _VALID_PRESETS,
+    _extract_valid_exes,
+    _extract_valid_ids,
     _sanitize_exe_name,
     _sanitize_id,
 )
@@ -24,6 +26,9 @@ from dualsense_bridge.core._runtime._pro_settings import (
     resolve_engine_settings_store,
     snapshot_engine_pro_settings,
     validate_settings_document,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    sync_effective_profile_overrides,
 )
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.game_detector import GameCatalogEntry
@@ -446,6 +451,21 @@ class ConfigBackupService:
         if isinstance(cur_def, str) and cur_def.casefold() in incoming_folded:
             with contextlib.suppress(KeyError, OSError, RuntimeError):
                 self._engine.select_profile(cur_def)
+        pol = getattr(self._engine, "_policy", None)
+        ag = getattr(pol, "active_game", None)
+        ag_pid = getattr(ag, "profile_id", None)
+        if (
+            pol is not None
+            and ag is not None
+            and isinstance(ag_pid, str)
+            and (mode == "replace" or ag_pid.casefold() in incoming_folded)
+        ):
+            with contextlib.suppress(KeyError, OSError, RuntimeError, ValueError):
+                tx_mode = pol.effective_connection_mode(getattr(self._engine, "_transport", None))
+                pol.apply_yield_and_game_layer(ag, connection_mode=tx_mode, now=None)
+                sync_effective_profile_overrides(self._engine)
+                if callable(flush := getattr(self._engine, "flush_output", None)):
+                    flush(note="backup_game_profile")
 
     def _hydrate_live_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
         chords = easy.get("chords_enabled")
@@ -494,9 +514,12 @@ class ConfigBackupService:
                 doc.pop("chords_enabled", None)
             for key in _EASY_LIST_KEYS:
                 if key in easy:
-                    existing_vals = (
-                        set() if mode == "replace" else {str(x) for x in (doc.get(key) or ())}
-                    )
+                    if mode == "replace":
+                        existing_vals: set[str] = set()
+                    elif key == "ignored_exes":
+                        existing_vals = set(_extract_valid_exes(doc))
+                    else:
+                        existing_vals = set(_extract_valid_ids(doc, key))
                     doc[key] = sorted(existing_vals | set(easy[key]))
                 elif mode == "replace":
                     doc[key] = []

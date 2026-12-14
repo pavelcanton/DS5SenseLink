@@ -821,6 +821,18 @@ def _call_live_haptics_start(
         return st
 
 
+def _finalize_live_haptics_pause(
+    live_haptics: Any, st: Any, *, now_yield: bool, yield_reason: str
+) -> Any:
+    is_reconn = str(getattr(st, "pause_reason", "")) == "device_reconnecting"
+    if now_yield:
+        return (
+            live_haptics.set_paused(True, reason=yield_reason or "native_usb_yield")
+            if (not st.paused or is_reconn) else st
+        )
+    return live_haptics.set_paused(False, reason="") if (st.paused and not is_reconn) else st
+
+
 def start_live_haptics_flow(
     audio_coord: Any, live_haptics: Any, transport: Any, *, sink_mode: Any,
     connection_mode: ConnectionMode, yield_active: bool, yield_reason: str,
@@ -836,7 +848,7 @@ def start_live_haptics_flow(
         set_hp(bool(headphones_connected))
     connected = transport.is_connected
     eff_mode: ConnectionMode = "mock" if (is_mock and sink_mode == "auto") else connection_mode
-    initial_yield = yield_active or (is_yielding is not None and is_yielding())
+    initial_yield = bool(is_yielding()) if is_yielding is not None else bool(yield_active)
     if not is_mock and connected and sink_mode in ("auto", "usb_4ch"):
         audio_coord.mute_usb_speaker_for_haptics(
             transport, connection_mode=eff_mode, yield_active=initial_yield,
@@ -848,7 +860,7 @@ def start_live_haptics_flow(
     )
     prev_st = live_haptics.get_status()
     prev_paused, prev_reason = bool(prev_st.paused), str(prev_st.pause_reason)
-    initial_yield = yield_active or (is_yielding is not None and is_yielding())
+    initial_yield = bool(is_yielding()) if is_yielding is not None else bool(yield_active)
     did_pre_pause = initial_yield and not prev_paused
     if did_pre_pause:
         live_haptics.set_paused(True, reason=yield_reason)
@@ -863,13 +875,10 @@ def start_live_haptics_flow(
             with contextlib.suppress(Exception):
                 live_haptics.set_paused(prev_paused, reason=prev_reason)
         raise
-    now_yield = yield_active or (is_yielding is not None and is_yielding())
-    if now_yield:
-        return (
-            live_haptics.set_paused(True, reason=yield_reason or "native_usb_yield")
-            if not st.paused else st
-        )
-    return live_haptics.set_paused(False, reason="") if st.paused else st
+    now_yield = bool(is_yielding()) if is_yielding is not None else bool(yield_active)
+    return _finalize_live_haptics_pause(
+        live_haptics, st, now_yield=now_yield, yield_reason=yield_reason
+    )
 
 
 def start_engine_live_haptics_unlocked(engine: Any, sink_mode: Any, *, _auto: bool = False) -> Any:
@@ -885,7 +894,8 @@ def start_engine_live_haptics_unlocked(engine: Any, sink_mode: Any, *, _auto: bo
         headphones_connected=hp,
     )
     with engine._policy.lock:
-        if engine._policy.yield_active and st.running and not st.paused:
+        needs_y = not st.paused or str(getattr(st, "pause_reason", "")) == "device_reconnecting"
+        if engine._policy.yield_active and st.running and needs_y:
             st = engine._live_haptics.set_paused(True, reason=engine._policy.yield_reason)
     if not _auto and (chains := getattr(engine, "_auto_chains", None)) is not None:
         chains.notify_manual_haptics(running=bool(st.running))

@@ -777,7 +777,6 @@ class EasyPresetController:
         r2_down = r2 >= _R2_MID_PULL_THRESHOLD
         with self._lock:
             self._playground_active = None
-            self._playground_active = None
             self._playground_expires_at = None
             self._rumble_expires_at = None
             st = self._state

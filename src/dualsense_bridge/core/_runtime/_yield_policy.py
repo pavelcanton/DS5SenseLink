@@ -388,11 +388,12 @@ class YieldPolicyController:
         fg_pid: int | None = None,
     ) -> tuple[bool, bool]:
         """Update foreground game state and apply yield/profile changes if needed."""
+        clean_now = validate_now(now)
         with self._policy_lock:
             if not self._auto_profile_enabled:
                 return False, False
             self._foreground_exe = exe
-            eff_game = self._resolve_sticky_game_locked(game, fg_pid, now=now)
+            eff_game = self._resolve_sticky_game_locked(game, fg_pid, now=clean_now)
             should_yield, reason = self.compute_yield_decision(
                 eff_game, connection_mode=connection_mode
             )
@@ -409,7 +410,7 @@ class YieldPolicyController:
             return self.apply_yield_and_game_layer(
                 eff_game,
                 connection_mode=connection_mode,
-                now=now,
+                now=clean_now,
                 defer_speaker_mute=defer_speaker_mute,
             )
 

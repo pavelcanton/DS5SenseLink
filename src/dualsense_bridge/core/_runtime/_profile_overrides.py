@@ -368,6 +368,26 @@ def sync_effective_profile_overrides(host: Any) -> None:
         sync_fn(prof)
 
 
+def _is_transient_manual_slot(arbiter: Any, now: float | None) -> bool:
+    """Inspect MANUAL_LAB slot directly so higher-priority MOD_UDP cannot mask transient state."""
+    ts = time.monotonic() if now is None else now
+    lock = getattr(arbiter, "_lock", None)
+    slots = getattr(arbiter, "_slots", None)
+    if lock is None or not isinstance(slots, Mapping):
+        cur = arbiter.resolve(now=now)
+        return bool(
+            cur.active_source == "MANUAL_LAB"
+            and cur.label.startswith(_TRANSIENT_MANUAL_PREFIXES)
+        )
+    with lock:
+        slot = slots.get("MANUAL_LAB")
+        if slot is None:
+            return False
+        if slot.expires_at is not None and ts >= slot.expires_at:
+            return False
+        return bool(slot.label.startswith(_TRANSIENT_MANUAL_PREFIXES))
+
+
 def write_manual_layer(
     host: Any, cmd: OutputCommand, *, label: str | None, ttl_seconds: float | None = None,
     explicit_led_brightness: bool | None = None, now: float | None = None,
@@ -375,12 +395,7 @@ def write_manual_layer(
     """Write MANUAL_LAB superseding active replay and replacing transient bench/replay slots."""
     with host._manual_lock:
         host._replay_gen += 1
-        cur = host._arbiter.resolve(now=now)
-        is_transient = (
-            cur.active_source == "MANUAL_LAB"
-            and cur.label.startswith(_TRANSIENT_MANUAL_PREFIXES)
-        )
-        if is_transient:
+        if _is_transient_manual_slot(host._arbiter, now):
             host._arbiter.set_layer(
                 "MANUAL_LAB", cmd, label=(label or "manual_lab"), ttl_seconds=ttl_seconds,
                 explicit_led_brightness=explicit_led_brightness, now=now,
@@ -596,7 +611,8 @@ def _is_bt_compat_0x01_fallback(host: Any, inp: InputState) -> bool:
 
 
 def _perform_bt_wake_recovery(
-    host: Any, tx: Any, now_rx: float, *, schedule_followup: bool
+    host: Any, tx: Any, now_rx: float, *,
+    schedule_followup: bool, allow_cooldown_bypass: bool = True,
 ) -> bool:
     if (
         isinstance(tx, _MockTx) or not tx.is_connected
@@ -604,7 +620,10 @@ def _perform_bt_wake_recovery(
     ):
         return False
     last_f05 = getattr(host, "_bt_last_feature05_recovery_ts", None)
-    if last_f05 is None or (now_rx - last_f05) >= 2.0:
+    in_cooldown = last_f05 is not None and (now_rx - last_f05) < 2.0
+    if in_cooldown and not allow_cooldown_bypass:
+        return False
+    if not in_cooldown:
         host._bt_last_feature05_recovery_ts = now_rx
         if callable(get_feat := getattr(tx, "_get_feature_report_overlapped", None)):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
@@ -643,7 +662,9 @@ def evaluate_physical_wake_recovery(
         if is_bt:
             return (
                 "wake_resync"
-                if _perform_bt_wake_recovery(host, tx, now_rx, schedule_followup=True)
+                if _perform_bt_wake_recovery(
+                    host, tx, now_rx, schedule_followup=True, allow_cooldown_bypass=wake
+                )
                 else None
             )
         with host._flush_lock:
