@@ -1069,10 +1069,12 @@ def test_arch_no_update_tx_to_installer_import_cycle() -> None:
     """_installer_update_tx.py must NEVER import mods.installer (not even under TYPE_CHECKING)."""
     src_path = pathlib.Path(update_tx_mod.__file__)
     tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+    cycles: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and "mods.installer" in node.module:
-            raise AssertionError(f"Cycle import from {node.module} at line {node.lineno}")
+            cycles.append(f"from {node.module} at line {node.lineno}")
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if "mods.installer" in alias.name:
-                    raise AssertionError(f"Cycle import {alias.name} at line {node.lineno}")
+                    cycles.append(f"import {alias.name} at line {node.lineno}")
+    assert not cycles, f"Cycle imports found: {cycles}"

@@ -795,18 +795,29 @@ class TestInstallerW2Oracles:
         inst = ModInstaller(staging_root=staging, backup_root=backups)
         inst.stage_local_zip("m5", "m5.zip", _build_zip({"orig.ini": b"NEW", "sub/a.ini": b"A"}))
 
-        # Stale read-only backup dir (without manifest) is cleared cleanly before install
+        # BUG-013: Unattributed orphaned backup files (not in ZIP, no pending_install.json)
+        # must be rejected to prevent cross-game contamination; empty/stale non-backup dirs clear.
         stale_file = backups / "m5" / "files" / "stale.ini"
         stale_file.parent.mkdir(parents=True)
         stale_file.write_bytes(b"STALE")
         stale_file.chmod(stat.S_IREAD)
+        with pytest.raises(ValueError, match="Orphaned backup"):
+            inst.install_staged_zip("m5", game)
+        stale_file.chmod(stat.S_IWRITE)
+        stale_file.unlink()
+        stale_marker = backups / "m5" / "stale.tmp"
+        stale_marker.write_bytes(b"STALE")
+        stale_marker.chmod(stat.S_IREAD)
 
-        # Post-extraction manifest write fails with KeyboardInterrupt -> full rollback!
-        monkeypatch.setattr(
-            installer_mod,
-            "atomic_write_json",
-            lambda *_a: (_ for _ in ()).throw(KeyboardInterrupt("disk abort")),
-        )
+        # Post-extraction install_manifest.json write fails with KeyboardInterrupt -> full rollback!
+        orig_write_json = installer_mod.atomic_write_json
+
+        def _abort_on_install_manifest(path: pathlib.Path, data: object) -> None:
+            if path.name == "install_manifest.json":
+                raise KeyboardInterrupt("disk abort")
+            orig_write_json(path, data)
+
+        monkeypatch.setattr(installer_mod, "atomic_write_json", _abort_on_install_manifest)
         with pytest.raises(KeyboardInterrupt):
             inst.install_staged_zip("m5", game)
         monkeypatch.undo()
@@ -1075,11 +1086,14 @@ class TestInstallerW2Oracles:
         inst = ModInstaller(staging_root=st, backup_root=bk)
         inst.stage_local_zip("r3_mod", "r3.zip", _build_zip({"orig.ini": b"MODDED_DATA"}))
 
-        monkeypatch.setattr(
-            installer_mod,
-            "atomic_write_json",
-            lambda *_a: (_ for _ in ()).throw(OSError("manifest disk full")),
-        )
+        orig_write_json = installer_mod.atomic_write_json
+
+        def _fail_install_manifest_disk_full(path: pathlib.Path, data: object) -> None:
+            if path.name == "install_manifest.json":
+                raise OSError("manifest disk full")
+            orig_write_json(path, data)
+
+        monkeypatch.setattr(installer_mod, "atomic_write_json", _fail_install_manifest_disk_full)
         monkeypatch.setattr(
             installer_mod,
             "_rollback_changes",
@@ -1095,11 +1109,13 @@ class TestInstallerW2Oracles:
         game2.mkdir()
         (game2 / "orig.ini").write_bytes(b"ORIG2")
         inst.stage_local_zip("r3_mod2", "r3.zip", _build_zip({"orig.ini": b"MOD2"}))
-        monkeypatch.setattr(
-            installer_mod,
-            "atomic_write_json",
-            lambda *_a: (_ for _ in ()).throw(OSError("primary manifest fail")),
-        )
+
+        def _fail_install_manifest_primary(path: pathlib.Path, data: object) -> None:
+            if path.name == "install_manifest.json":
+                raise OSError("primary manifest fail")
+            orig_write_json(path, data)
+
+        monkeypatch.setattr(installer_mod, "atomic_write_json", _fail_install_manifest_primary)
         monkeypatch.setattr(
             installer_mod,
             "_safe_rmtree",

@@ -97,22 +97,22 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
 
     def deactivate(self) -> None:
         self._active = False
-        self.close_worker()
+        self._close_worker()
 
-    def close_worker(self) -> None:
+    def _close_worker(self) -> None:
         with self._worker_cond:
             self._worker_closed = True
             self._pending_datagrams.clear()
             self._pending_bytes = 0
             self._worker_cond.notify_all()
 
-    def has_live_worker(self) -> bool:
+    def _has_live_worker(self) -> bool:
         with self._worker_lock:
             thread = self._worker_thread
         return thread is not None and thread.is_alive()
 
-    def join_worker(self, timeout_s: float) -> None:
-        self.close_worker()
+    def _join_worker(self, timeout_s: float) -> None:
+        self._close_worker()
         with self._worker_lock:
             thread = self._worker_thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -226,7 +226,7 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
     def connection_lost(self, exc: Exception | None) -> None:
         transport = self._transport
         self._transport = None
-        self.close_worker()
+        self._close_worker()
         self.closed_evt.set()
         self.closed_sync_evt.set()
         if exc is not None:
@@ -297,7 +297,7 @@ async def teardown_transport(
     timeout_s: float,
 ) -> None:
     if protocol is not None:
-        protocol.close_worker()
+        protocol._close_worker()
     if transport is not None:
         proto_attached = protocol is not None and protocol._transport is transport
         if owner_loop is None or owner_loop is running_loop:
@@ -308,8 +308,8 @@ async def teardown_transport(
             await _teardown_foreign_loop(
                 transport, protocol, owner_loop, proto_attached=proto_attached, timeout_s=timeout_s
             )
-    if protocol is not None and protocol.has_live_worker():
-        await asyncio.to_thread(protocol.join_worker, timeout_s)
+    if protocol is not None and protocol._has_live_worker():
+        await asyncio.to_thread(protocol._join_worker, timeout_s)
 
 
 async def bind_loopback_datagram(
