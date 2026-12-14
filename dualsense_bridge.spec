@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import pathlib
 import re
@@ -82,6 +83,193 @@ def _parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:
     return (parts[0], parts[1], parts[2], parts[3])
 
 
+_FALLBACK_LOCKED_PACKAGES: tuple[str, ...] = (
+    "aiohappyeyeballs",
+    "aiohttp",
+    "aiosignal",
+    "annotated-types",
+    "attrs",
+    "frozenlist",
+    "idna",
+    "multidict",
+    "propcache",
+    "pydantic",
+    "pydantic-core",
+    "typing-extensions",
+    "typing-inspection",
+    "yarl",
+)
+_LICENSE_FILE_TOKENS: tuple[str, ...] = ("license", "licence", "notice", "copying", "authors")
+
+
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _parse_locked_packages() -> tuple[str, ...]:
+    lock_path = ROOT / "requirements.lock"
+    if _is_symlink_or_junction(lock_path):
+        raise ValueError(f"Refusing symlink or junction lockfile: {lock_path.name}")
+    if not lock_path.is_file():
+        return _FALLBACK_LOCKED_PACKAGES
+    pkgs: list[str] = []
+    for line in lock_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "==" not in stripped:
+            continue
+        pkg = _normalize_dist_name(stripped.split("==", 1)[0])
+        if pkg and pkg not in pkgs:
+            pkgs.append(pkg)
+    return tuple(pkgs) if pkgs else _FALLBACK_LOCKED_PACKAGES
+
+
+def _collect_dist_license_entries(pkg_name: str) -> list[tuple[pathlib.Path, str, str]]:
+    try:
+        dist = importlib.metadata.distribution(pkg_name)
+    except importlib.metadata.PackageNotFoundError:
+        return []
+    version = str(dist.version or "")
+    norm = _normalize_dist_name(pkg_name)
+    found: list[tuple[pathlib.Path, str, str]] = []
+    seen_paths: set[pathlib.Path] = set()
+    for rel in sorted(dist.files or (), key=str):
+        rel_posix = str(rel).replace("\\", "/")
+        base_lower = pathlib.Path(rel_posix).name.lower()
+        if not any(tok in base_lower for tok in _LICENSE_FILE_TOKENS):
+            continue
+        located = pathlib.Path(str(dist.locate_file(rel)))
+        if _is_symlink_or_junction(located) or _is_symlink_or_junction(located.parent):
+            raise ValueError(f"Refusing symlink or junction license file: {rel_posix}")
+        if not located.is_file():
+            continue
+        resolved = located.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        parts = pathlib.PurePosixPath(rel_posix).parts
+        sub_parts: list[str] = []
+        if "licenses" in parts:
+            idx = parts.index("licenses")
+            sub_parts = list(parts[idx + 1 : -1])
+        dest_dir = (
+            f"licenses/third_party/{norm}/{'/'.join(sub_parts)}"
+            if sub_parts
+            else f"licenses/third_party/{norm}"
+        )
+        found.append((resolved, dest_dir, version))
+    return found
+
+
+def _find_cpython_license() -> pathlib.Path | None:
+    for base in (pathlib.Path(sys.base_prefix), pathlib.Path(sys.prefix)):
+        cand = base / "LICENSE.txt"
+        if _is_symlink_or_junction(cand):
+            raise ValueError(f"Refusing symlink or junction CPython license: {cand.name}")
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def _build_consolidated_license_files(
+    gen_dir: pathlib.Path,
+    project_license: pathlib.Path,
+    collected: list[tuple[str, str, pathlib.Path, str]],
+    cpython_license: pathlib.Path | None,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    if _is_symlink_or_junction(gen_dir) or _is_symlink_or_junction(gen_dir.parent):
+        raise ValueError(f"Refusing symlink or junction license build dir: {gen_dir.name}")
+    gen_dir.mkdir(parents=True, exist_ok=True)
+
+    notice_sections: list[str] = [
+        "DS5SenseLink — Legal Notices & Third-Party Attributions",
+        "=" * 64,
+        "DS5SenseLink is licensed under the MIT License (see bundled LICENSE).",
+        "",
+        "Runtime & Native Component Notices:",
+        "- CPython runtime (python313.dll): Python Software Foundation License v2 (PSF-2.0).",
+        "- OpenSSL (libcrypto-3.dll, libssl-3.dll): Apache License, Version 2.0.",
+        "- Expat XML parser (pyexpat.pyd): Licensed under the MIT License.",
+        "- libffi (libffi-8.dll): Licensed under the MIT License.",
+        "- PyInstaller bootloader & runtime hooks (pyi_rth_*): GPL-2.0-or-later WITH PyInstaller "
+        "Bootloader Distribution Exception; runtime hooks licensed under Apache License 2.0.",
+        "",
+    ]
+    tpl_sections: list[str] = [
+        "DS5SenseLink — Bundled Third-Party Licenses",
+        "=" * 64,
+        "",
+        "--- DS5SenseLink (MIT License) ---",
+        project_license.read_text(encoding="utf-8", errors="replace").strip(),
+        "",
+    ]
+    for pkg_name, version, src_path, dest_dir in collected:
+        text = src_path.read_text(encoding="utf-8", errors="replace").strip()
+        label = f"{pkg_name}=={version}" if version else pkg_name
+        tpl_sections.extend(
+            [f"--- {label} ({dest_dir}/{src_path.name}) ---", text, ""]
+        )
+        if "notice" in src_path.name.lower():
+            notice_sections.extend([f"--- NOTICE: {label} ---", text, ""])
+
+    if cpython_license is not None:
+        py_text = cpython_license.read_text(encoding="utf-8", errors="replace").strip()
+        tpl_sections.extend(["--- CPython Runtime (licenses/cpython/LICENSE.txt) ---", py_text, ""])
+
+    tpl_sections.extend(
+        [
+            "--- Bundled Native CPython Libraries (OpenSSL / Expat / libffi) ---",
+            "OpenSSL (libcrypto-3.dll / libssl-3.dll): Apache License, Version 2.0 "
+            "(full Apache-2.0 text included above under aiohttp/propcache/yarl).",
+            "Expat (pyexpat.pyd): MIT License.",
+            "libffi (libffi-8.dll): MIT License (see CPython LICENSE.txt above).",
+            "",
+        ]
+    )
+
+    notice_path = gen_dir / "NOTICE"
+    tpl_path = gen_dir / "THIRD_PARTY_LICENSES.txt"
+    notice_path.write_text("\n".join(notice_sections), encoding="utf-8")
+    tpl_path.write_text("\n".join(tpl_sections), encoding="utf-8")
+    return notice_path, tpl_path
+
+
+def _collect_license_datas() -> list[tuple[str, str]]:
+    """Collect project LICENSE, locked dist-info licenses/NOTICEs, CPython, and summaries."""
+    project_license = ROOT / "LICENSE"
+    if _is_symlink_or_junction(project_license) or not project_license.is_file():
+        raise RuntimeError("Project LICENSE file is missing or unsafe")
+
+    items: list[tuple[str, str]] = [(str(project_license), ".")]
+    for opt_name in ("NOTICE", "THIRD_PARTY_LICENSES.txt"):
+        opt_path = ROOT / opt_name
+        if _is_symlink_or_junction(opt_path):
+            raise ValueError(f"Refusing symlink or junction root notice file: {opt_name}")
+        if opt_path.is_file():
+            items.append((str(opt_path), "."))
+
+    collected: list[tuple[str, str, pathlib.Path, str]] = []
+    for pkg in (*_parse_locked_packages(), "pyinstaller"):
+        for src_path, dest_dir, version in _collect_dist_license_entries(pkg):
+            items.append((str(src_path), dest_dir))
+            collected.append((pkg, version, src_path, dest_dir))
+
+    cpython_lic = _find_cpython_license()
+    if cpython_lic is not None:
+        items.append((str(cpython_lic), "licenses/cpython"))
+
+    default_work = ROOT / "build" / "dualsense_bridge"
+    work_base = pathlib.Path(str(globals().get("workpath") or default_work))
+    notice_gen, tpl_gen = _build_consolidated_license_files(
+        work_base / "licenses", project_license, collected, cpython_lic
+    )
+    existing_root_dests = {pathlib.Path(src).name for src, dst in items if dst == "."}
+    if "NOTICE" not in existing_root_dests:
+        items.append((str(notice_gen), "."))
+    if "THIRD_PARTY_LICENSES.txt" not in existing_root_dests:
+        items.append((str(tpl_gen), "."))
+    return items
+
+
 def _collect_bundle_datas() -> list[tuple[str, str]]:
     static_items: list[tuple[str, str]] = []
     static_root = PKG_DIR / "web" / "static"
@@ -116,7 +304,8 @@ def _collect_bundle_datas() -> list[tuple[str, str]]:
             data_items.append((str(catalog), "dualsense_bridge/data"))
     if not data_items:
         raise RuntimeError("No bundled JSON catalogs found to bundle")
-    return [*static_items, *data_items]
+    license_items = _collect_license_datas()
+    return [*static_items, *data_items, *license_items]
 
 
 def _build_version_info(version_str: str) -> object | None:
@@ -147,7 +336,10 @@ def _build_version_info(version_str: str) -> object | None:
                             ),
                             StringStruct("FileVersion", version_str),
                             StringStruct("InternalName", "DS5SenseLink"),
-                            StringStruct("LegalCopyright", "MIT License"),
+                            StringStruct(
+                                "LegalCopyright",
+                                "MIT License (see bundled LICENSE, NOTICE, THIRD_PARTY_LICENSES)",
+                            ),
                             StringStruct("OriginalFilename", "DS5SenseLink.exe"),
                             StringStruct("ProductName", "DS5SenseLink"),
                             StringStruct("ProductVersion", version_str),

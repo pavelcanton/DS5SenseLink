@@ -565,10 +565,11 @@ def _write_common_output_payload(buf: bytearray, offset: int, cmd: OutputCommand
 
     has_motors = cmd.motor_left > 0 or cmd.motor_right > 0
     if cmd.preserve_audio_haptics is not False:
-        if has_motors:
+        if cmd.enable_rumble or has_motors:
             # DualSense v2 rumble (Linux hid-playstation / SDL3): HAPTICS_SELECT (0x02) paired
             # exclusively with ValidFlag2.COMPATIBLE_VIBRATION2 (0x04), never legacy 0x01.
-            # When idle (0, 0), leave rumble bits cleared to restore USB/BT audio haptics.
+            # Steady-state idle (enable_rumble=False, 0, 0) clears bits to restore audio haptics;
+            # explicit stop-rumble / suspend disarm (enable_rumble=True, 0, 0) emits v2 zero stop.
             flag0 |= _F0_HAPTICS_SELECT
             flag2 |= _F2_COMPAT_VIB2
             buf[offset + 2] = cmd.motor_right
@@ -851,18 +852,28 @@ class BoardRevisionInfo:
         }
 
 
+_MAX_SEMVER_PART_DIGITS: int = 9
+
+
 def _parse_semver_prefix(version: str) -> tuple[int, int, int, int] | None:
-    cleaned = version.strip().lstrip("vV")
-    if not cleaned:
+    cleaned = version.strip()
+    if cleaned[:1] in ("v", "V"):
+        cleaned = cleaned[1:]
+    if not cleaned or any(ch.isspace() for ch in cleaned):
         return None
-    without_build = cleaned.split("+", 1)[0]
+    without_build, plus, build_meta = cleaned.partition("+")
+    if plus and (not build_meta or "+" in build_meta):
+        return None
     core, dash, prerelease = without_build.partition("-")
-    if dash and not prerelease.strip():
+    if dash and not prerelease:
         return None
     parts = core.split(".")
+    if not (1 <= len(parts) <= 3):
+        return None
     nums: list[int] = []
-    for part in parts[:3]:
-        if not part.isascii() or not part.isdigit():
+    for part in parts:
+        ok = part and len(part) <= _MAX_SEMVER_PART_DIGITS and part.isascii() and part.isdigit()
+        if not ok:
             return None
         nums.append(int(part))
     while len(nums) < 3:
@@ -949,40 +960,32 @@ def parse_ds5_dongle_telemetry(raw: bytes | bytearray | memoryview) -> tuple[int
         raise ValueError(f"Expected DS5Dongle Feature report ID 0xF9, got 0x{buf[0]:02X}")
     rssi_dbm = int(struct.unpack_from("<b", buf, 1)[0])
     flags = int(buf[2]) if len(buf) >= 3 else 0
-    valid_flags = (flags & 0x80) != 0
-    return (
-        rssi_dbm,
-        bool(flags & 0x01) if valid_flags else False,
-        bool(flags & 0x02) if valid_flags else False,
-    )
+    valid = (flags & 0x80) != 0
+    return rssi_dbm, bool(flags & 0x01) if valid else False, bool(flags & 0x02) if valid else False
 
 
 def decode_board_revision(
     hardware_info: int, pid: int, update_version: int = 0
 ) -> BoardRevisionInfo:
     """Decode DualSense board revision (BDM-010..060R/M/X or Edge) from Feature 0x20."""
-    hw_info = require_int("hardware_info", hardware_info)
-    pid_val = require_int("pid", pid)
+    hw_info, pid_val = require_int("hardware_info", hardware_info), require_int("pid", pid)
     upd_val = require_int("update_version", update_version)
     hw_rev_code = (hw_info >> 8) & 0xFF
     is_edge = pid_val == DUALSENSE_EDGE_PID
     bdm = (
-        "DualSense Edge"
-        if is_edge
+        "DualSense Edge" if is_edge
         else _BDM_REVISION_MAP.get(hw_rev_code, f"Unknown (0x{hw_rev_code:02X})")
     )
     led_layout: Literal["full", "mirrored"] = (
         "mirrored" if (not is_edge and hw_rev_code in _MIRRORED_LED_HW_CODES) else "full"
     )
-    improved_rumble = True if is_edge else (upd_val >= 0x0224)
     advisory = (
         f"Доступна более новая прошивка контроллера (текущая 0x{upd_val:04X}). "
         "Обновление через официальное приложение PlayStation Accessories улучшает вибрацию."
-        if (not is_edge and 0 < upd_val < 0x0224)
-        else None
+        if (not is_edge and 0 < upd_val < 0x0224) else None
     )
     return BoardRevisionInfo(
-        bdm_revision=bdm, hw_rev_code=hw_rev_code, is_edge=is_edge,
-        player_led_layout=led_layout, supports_improved_rumble=improved_rumble,
+        bdm_revision=bdm, hw_rev_code=hw_rev_code, is_edge=is_edge, player_led_layout=led_layout,
+        supports_improved_rumble=(True if is_edge else upd_val >= 0x0224),
         firmware_advisory=advisory,
     )

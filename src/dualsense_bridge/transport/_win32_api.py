@@ -39,6 +39,18 @@ _TRANSIENT_TIMEOUT_THRESHOLD = 5
 _HIDP_FEATURE_REPORT = 2
 _HIDP_STATUS_SUCCESS = 0x00110000
 _MAX_HID_FEATURE_VALUE_CAPS = 1024
+_HID_DEVICE_PREFIXES: tuple[str, ...] = ("\\\\?\\hid#", "\\\\.\\hid#")
+_HID_FORBIDDEN_TAIL_CHARS: frozenset[str] = frozenset('\\/:*?"<>|')
+_WIN_RESERVED_DOS_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 # Quarantine pin list for kernel-referenced (OVERLAPPED, buffer) pairs whose blocking
 # GetOverlappedResult(..., True) reap was interrupted by a nested BaseException.
@@ -467,18 +479,39 @@ def _execute_overlapped_io(
         reaped_err = 0 if reaped_ok else int(get_last_error())
         if reaped_ok:
             return True, int(transferred.value), 0, False
-        return False, 0, reaped_err if reaped_err in _DISCONNECT_ERRORS else wait_err, False
+        if reaped_err in _DISCONNECT_ERRORS or reaped_err == _TRANSIENT_TIMEOUT_ERROR:
+            return False, 0, reaped_err, False
+        return False, 0, wait_err, False
     finally:
         if irp_pending:
             _reap_overlapped_io(handle, k32, ol, transferred, pinned_buf, on_orphan=on_orphan)
+
+
+def _validate_hid_device_path(path: str) -> str:
+    """Validate canonical Windows HID device interface path before CreateFileW."""
+    if not isinstance(path, str) or not path or path != path.strip():
+        raise ValueError("HID device path must be a non-empty canonical Windows HID path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        raise ValueError("HID device path contains disallowed control characters")
+    if not path.lower().startswith(_HID_DEVICE_PREFIXES):
+        raise ValueError(
+            "HID device path must use canonical \\\\?\\hid# or \\\\.\\hid# namespace"
+        )
+    tail = path[8:]
+    if not tail or ".." in tail or any(ch in _HID_FORBIDDEN_TAIL_CHARS for ch in tail):
+        raise ValueError("HID device path contains invalid path characters or traversal")
+    if tail.split(".", 1)[0].upper() in _WIN_RESERVED_DOS_NAMES:
+        raise ValueError("HID device path targets a reserved Windows device name")
+    return path
 
 
 def _create_hid_os_handles(
     path: str, libs: _Win32HidLibs, get_last_error: Callable[[], int]
 ) -> tuple[int, int, int]:
     """Open overlapped Win32 HID device handle plus manual-reset read/write events."""
+    safe_path = _validate_hid_device_path(path)
     handle = libs.kernel32.CreateFileW(
-        path,
+        safe_path,
         _GENERIC_READ | _GENERIC_WRITE,
         _FILE_SHARE_READ | _FILE_SHARE_WRITE,
         None,

@@ -553,13 +553,18 @@ async def _handle_dsx_test(request: web.Request) -> Any:
     except (ValueError, UnicodeDecodeError, RecursionError):
         return _hu.error_json("Malformed DSX UDP response", status=503)
     return {"stats": stats, "reply": decoded_reply}
+def _is_explicit_mock_active(eng: _eng.DualSenseWorkbenchEngine) -> bool:
+    if not eng.is_mock:
+        return False
+    snap = eng.get_snapshot()
+    return bool(snap.get("is_mock")) and bool(snap.get("explicit_mock"))
 def _apply_mock_input_and_snapshot(eng: _eng.DualSenseWorkbenchEngine, upd: dict[str, Any]) -> Any:
     eng.set_mock_input(**upd)
     return eng.get_snapshot()["input"]
 @_api_route
 async def _handle_mock_input(request: web.Request) -> Any:
     eng = _eng_of(request)
-    if not eng.is_mock:
+    if not await asyncio.to_thread(_is_explicit_mock_active, eng):
         return _hu.error_json("Mock input controls are only active in --mock mode", status=400)
     upd = MockInputRequest.model_validate(await _hu.parse_json_object(request)).model_dump(
         exclude_none=True)

@@ -316,19 +316,15 @@ def _close_one_retiring_session(
     drain_timeout_s: float,
 ) -> None:
     """Cancel, drain, and close safe handles on a claimed retiring session."""
-    close_done = False
     try:
         _cancel_session_io(session, io_cond, retiring_sessions)
         slots = _collect_close_slots(session, io_cond, retiring_sessions, drain_timeout_s)
         _close_session_slots(session, slots, io_cond, retiring_sessions)
-        close_done = True
     finally:
-        extra_slots: tuple[_HandleSlot, ...] = ()
         with io_cond:
             session.closing = False
             _prune_reaped_locked(session, retiring_sessions)
-            if close_done:
-                extra_slots = _safe_slots_to_close_locked(session)
+            extra_slots = _safe_slots_to_close_locked(session)
             io_cond.notify_all()
         if extra_slots:
             _close_session_slots(session, extra_slots, io_cond, retiring_sessions)

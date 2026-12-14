@@ -26,6 +26,8 @@ from dualsense_bridge.protocol.constants import (
     FEATURE_REPORT_FIRMWARE_SIZE,
     FEATURE_REPORT_PAIRING_ID,
     FEATURE_REPORT_PAIRING_SIZE,
+    SONY_VID,
+    SUPPORTED_PIDS,
     USB_INPUT_REPORT_ID,
     USB_INPUT_REPORT_SIZE,
     USB_OUTPUT_REPORT_SIZE,
@@ -50,6 +52,7 @@ from dualsense_bridge.transport._win32_api import (
     _DISCONNECT_ERRORS,
     _create_hid_os_handles,
     _get_cached_win32_hid_libs,
+    _HiddAttributes,
     _validate_max_drain,
     _validate_timeout_ms,
     _Win32HidLibs,
@@ -531,6 +534,24 @@ class Win32HidTransport:
         else:
             _retire_unpublished_session(session, self._io_cond, self._retiring_sessions)
 
+    def _verify_hid_attributes(self, session: _HidSession) -> None:
+        """Verify Sony DualSense VID/PID via HidD_GetAttributes before any WriteFile/IOCTL."""
+        get_attrs = getattr(session.hid, "HidD_GetAttributes", None)
+        if not callable(get_attrs):
+            if self._injected_libs is None and isinstance(session.hid, ctypes.WinDLL):
+                raise OSError("HidD_GetAttributes unavailable for Win32 HID verification")
+            return
+        attrs = _HiddAttributes(Size=ctypes.sizeof(_HiddAttributes))
+        try:
+            ok = bool(get_attrs(session.handle, ctypes.byref(attrs)))
+        except (OSError, ctypes.ArgumentError) as exc:
+            raise OSError("Failed to verify DualSense HID attributes") from exc
+        if not ok or attrs.VendorID != SONY_VID or attrs.ProductID not in SUPPORTED_PIDS:
+            raise OSError(
+                f"Refusing non-DualSense HID device "
+                f"(VID=0x{attrs.VendorID:04X}, PID=0x{attrs.ProductID:04X})"
+            )
+
     def _open_locked(self) -> None:
         self.close()
         libs = self._injected_libs or _get_cached_win32_hid_libs()
@@ -544,6 +565,7 @@ class Win32HidTransport:
         with self._io_cond:
             self._opening_session = session
         try:
+            self._verify_hid_attributes(session)
             is_bt = self._base_info.connection_mode == "bluetooth"
             in_len, out_len, feat_len = self._query_report_lengths(session, is_bt=is_bt)
             self._set_num_input_buffers(session, _HID_INPUT_RING_BUFFERS)
