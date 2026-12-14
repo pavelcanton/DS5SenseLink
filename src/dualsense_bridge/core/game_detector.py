@@ -344,7 +344,7 @@ def list_running_process_candidates(
         low = raw_name.lower()
         if not low.endswith(".exe") or low in _SYSTEM_EXES_FILTER or low in seen:
             continue
-        if is_safe_exe_basename(raw_name):
+        if is_safe_exe_basename(raw_name) and is_safe_exe_basename(low):
             seen[low] = _title_hint_from_exe(raw_name)
     return [{"exe_name": k, "title_hint": seen[k]} for k in sorted(seen)[:limit]]
 

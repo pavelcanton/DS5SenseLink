@@ -76,6 +76,7 @@ from dualsense_bridge.core._scan_policy import (
     _WIN_PROTECTED_ENV_VARS,
     MAX_CUSTOM_SCAN_DIRS,
     MAX_MANIFEST_BYTES,
+    _DirScanCache,
     _extract_leaf_label,
     _extract_safe_exe_basename,
     _find_all_safe_exes_in_dir,
@@ -96,19 +97,23 @@ from dualsense_bridge.core._scan_policy import (
     validate_safe_scan_dir,
     validate_scan_dir_policy,
 )
-from dualsense_bridge.core._scan_policy import (
-    _DirScanCache as _BaseDirScanCache,
-)
 from dualsense_bridge.core.game_detector import GameMetadata
 
 logger = logging.getLogger(__name__)
 
 _WIN_ARCHS: tuple[str, ...] = ("Win64", "WinGDK", "Win32")
-_EXACT_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
-    ("bin", "*"), ("Content",), ("Content", "bin", "*"),
+_LITERAL_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    ("Content",),
     *(("Binaries", a) for a in _WIN_ARCHS),
     *(("Content", "Binaries", a) for a in _WIN_ARCHS),
+)
+_EXACT_WILDCARD_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    ("bin", "*"),
+    ("Content", "bin", "*"),
     *(("Content", "*", "Binaries", a) for a in _WIN_ARCHS),
+)
+_EXACT_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    *_LITERAL_BINARY_LAYOUTS, *_EXACT_WILDCARD_LAYOUTS,
 )
 _WILDCARD_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
     *(("*", "Binaries", a) for a in _WIN_ARCHS),
@@ -118,6 +123,7 @@ _CUSTOM_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
     *_EXACT_BINARY_LAYOUTS, *_WILDCARD_BINARY_LAYOUTS,
 )
 _DIRECT_GAME_LAYOUTS: tuple[tuple[str, ...], ...] = ((), *_CUSTOM_BINARY_LAYOUTS)
+_DIRECT_LITERAL_LAYOUTS: tuple[tuple[str, ...], ...] = ((), *_LITERAL_BINARY_LAYOUTS)
 _DIRECT_EXACT_LAYOUTS: tuple[tuple[str, ...], ...] = ((), *_EXACT_BINARY_LAYOUTS)
 _LEAF_ARCH_LAYOUTS: tuple[tuple[str, ...], ...] = tuple((a,) for a in _WIN_ARCHS)
 _DEEP_FALLBACK_LAYOUTS: tuple[tuple[str, ...], ...] = (
@@ -127,31 +133,6 @@ _DEEP_FALLBACK_LAYOUTS: tuple[tuple[str, ...], ...] = (
 _EXTRA_GENERIC_GAME_SUBDIRS: frozenset[str] = _GENERIC_GAME_SUBDIRS | frozenset(
     {"win_x64", "x64_dx12", "bin64", "bin32", "_retail_", "project"}
 )
-
-
-class _DirScanCache(_BaseDirScanCache):
-    """Single-pass bounded os.scandir cache serving already-cached dirs even at budget 0."""
-
-    def is_cached(self, cur: pathlib.Path) -> bool:
-        return cur in self._cache
-
-    def resolve_layout_dirs(
-        self, root: pathlib.Path, segments: tuple[str, ...]
-    ) -> list[pathlib.Path]:
-        dirs = [root]
-        for seg in segments:
-            nxt: list[pathlib.Path] = []
-            for cur in dirs:
-                rem = _MAX_LAYOUT_SCAN_DIRS - len(nxt)
-                if rem <= 0:
-                    break
-                if self.remaining <= 0 and cur not in self._cache:
-                    continue
-                nxt.extend(self.list_child_dirs(cur, seg, skip_assets=(seg == "*"), limit=rem))
-            if not nxt:
-                return []
-            dirs = nxt
-        return dirs[:_MAX_LAYOUT_SCAN_DIRS]
 
 
 def _resolve_custom_install_root(
@@ -243,25 +224,39 @@ def _probe_known_binary_layouts(
     return hits
 
 
-def _round_robin_level2_dirs(
-    d1_dirs: Sequence[pathlib.Path], cache: _DirScanCache
-) -> list[pathlib.Path]:
-    """Interleave depth-2 child dirs fairly across top-level folders so none starve siblings."""
-    buckets = [
-        deque(cache.list_child_dirs(d1, "*", skip_assets=True, limit=64))
-        for d1 in d1_dirs
-        if cache.is_cached(d1)
-    ]
-    ordered: list[pathlib.Path] = []
-    while buckets:
-        nxt_buckets: list[deque[pathlib.Path]] = []
-        for q in buckets:
-            if q:
-                ordered.append(q.popleft())
-            if q:
-                nxt_buckets.append(q)
-        buckets = nxt_buckets
-    return ordered
+def _probe_dir_batch(
+    dirs: Sequence[pathlib.Path], scan_root: pathlib.Path, by_exe: dict[str, GameMetadata],
+    seen_ids: set[str], layouts: tuple[tuple[str, ...], ...], *,
+    max_rel_depth: int, cache: _DirScanCache,
+) -> list[InstalledGame]:
+    hits: list[InstalledGame] = []
+    for cur in dirs:
+        if cache.remaining <= 0 and not cache.is_cached(cur):
+            break
+        hits.extend(_probe_known_binary_layouts(
+            cur, scan_root, by_exe, seen_ids, layouts,
+            max_rel_depth=max_rel_depth, scan_cache=cache,
+        ))
+    return hits
+
+
+def _probe_wildcards_round_robin(
+    base_dirs: Sequence[pathlib.Path], scan_root: pathlib.Path, by_exe: dict[str, GameMetadata],
+    seen_ids: set[str], layouts: tuple[tuple[str, ...], ...], *,
+    max_rel_depth: int, cache: _DirScanCache,
+) -> list[InstalledGame]:
+    hits: list[InstalledGame] = []
+    for layout in layouts:
+        if len(layout) > max_rel_depth:
+            continue
+        wi = layout.index("*")
+        prefix, suffix = layout[:wi], layout[wi + 1 :]
+        cands = cache.round_robin_wildcard_dirs(base_dirs, prefix, per_parent_cap=64)
+        hits.extend(_probe_dir_batch(
+            cands, scan_root, by_exe, seen_ids, (suffix,),
+            max_rel_depth=len(suffix), cache=cache,
+        ))
+    return hits
 
 
 def _probe_custom_root_subpaths(
@@ -274,35 +269,31 @@ def _probe_custom_root_subpaths(
     if eff_depth <= 0:
         return []
     hits = _probe_known_binary_layouts(
-        safe_root, safe_root, by_exe, seen_ids, _EXACT_BINARY_LAYOUTS,
+        safe_root, safe_root, by_exe, seen_ids, _LITERAL_BINARY_LAYOUTS,
         max_rel_depth=eff_depth, scan_cache=cache,
     )
     d1_dirs = cache.list_child_dirs(safe_root, "*", skip_assets=True, limit=_MAX_CUSTOM_SCAN_DIRS)
-    for d1 in d1_dirs:
-        if cache.remaining <= 0 and not cache.is_cached(d1):
-            break
-        hits.extend(_probe_known_binary_layouts(
-            d1, safe_root, by_exe, seen_ids, _DIRECT_EXACT_LAYOUTS,
-            max_rel_depth=eff_depth - 1, scan_cache=cache,
+    for lay in (((),), _LITERAL_BINARY_LAYOUTS):
+        hits.extend(_probe_dir_batch(
+            d1_dirs, safe_root, by_exe, seen_ids, lay, max_rel_depth=eff_depth - 1, cache=cache,
         ))
-    if eff_depth < 2:
-        return hits
-    d2_dirs = _round_robin_level2_dirs(d1_dirs, cache)
-    d2_layouts = (*_DIRECT_EXACT_LAYOUTS, *_LEAF_ARCH_LAYOUTS)
-    for d2 in d2_dirs:
-        if cache.remaining <= 0 and not cache.is_cached(d2):
-            break
-        hits.extend(_probe_known_binary_layouts(
-            d2, safe_root, by_exe, seen_ids, d2_layouts,
-            max_rel_depth=eff_depth - 2, scan_cache=cache,
+    d2_dirs = cache.round_robin_wildcard_dirs(
+        [d1 for d1 in d1_dirs if cache.is_cached(d1)], (), per_parent_cap=64,
+    ) if eff_depth >= 2 else []
+    if d2_dirs:
+        hits.extend(_probe_dir_batch(
+            d2_dirs, safe_root, by_exe, seen_ids, (*_DIRECT_LITERAL_LAYOUTS, *_LEAF_ARCH_LAYOUTS),
+            max_rel_depth=eff_depth - 2, cache=cache,
         ))
-    if eff_depth >= 4 and cache.remaining > 0:
-        for d2 in d2_dirs:
-            if cache.remaining <= 0 and not cache.is_cached(d2):
-                break
-            hits.extend(_probe_known_binary_layouts(
-                d2, safe_root, by_exe, seen_ids, _DEEP_FALLBACK_LAYOUTS,
-                max_rel_depth=eff_depth - 2, scan_cache=cache,
+    for grp, rel_d, lays in (
+        ([safe_root], eff_depth, _EXACT_WILDCARD_LAYOUTS),
+        (d1_dirs, eff_depth - 1, _EXACT_WILDCARD_LAYOUTS),
+        (d2_dirs, eff_depth - 2, _EXACT_WILDCARD_LAYOUTS),
+        (d2_dirs if eff_depth >= 4 else [], eff_depth - 2, _DEEP_FALLBACK_LAYOUTS),
+    ):
+        if grp and rel_d > 0:
+            hits.extend(_probe_wildcards_round_robin(
+                grp, safe_root, by_exe, seen_ids, lays, max_rel_depth=rel_d, cache=cache,
             ))
     return hits
 

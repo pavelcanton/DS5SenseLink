@@ -306,7 +306,7 @@ class HardwareControlDeck:
                 acc.errors.append(msg)
         if mgen > 0 and (acc.obs_vol, acc.obs_m, acc.obs_mic) != (None, None, None):
             with self._lock:
-                if ep == self._epoch and mgen == self._st.mut_gen:
+                if ep == self._epoch:
                     self._st.audio_gen = gen = self._st.audio_gen + 1
         if sync:
             acc.synced, err = self._poll_status_unlocked(s[0])

@@ -336,6 +336,8 @@ def _parse_steam_acf(
     common_root: pathlib.Path,
     by_appid: dict[int, GameMetadata],
     seen_ids: set[str],
+    *,
+    claimed_dirs: set[pathlib.Path] | None = None,
 ) -> InstalledGame | None:
     try:
         kv = _parse_top_level_vdf_kv(_read_manifest_text(acf))
@@ -345,12 +347,16 @@ def _parse_steam_acf(
         return None
     game = by_appid.get(appid)
     installdir = kv.get("installdir", "").strip()
-    if game is None or not installdir or game.game_id in seen_ids:
+    if game is None or not installdir:
         return None
     rel_dir = _validate_steam_installdir(installdir)
     full_dir = _resolve_steam_game_dir(common_root, rel_dir) if rel_dir is not None else None
     if full_dir is None:
         logger.warning("Skipping invalid or out-of-root Steam installdir in %s", acf.name)
+        return None
+    if claimed_dirs is not None:
+        claimed_dirs.add(full_dir)
+    if game.game_id in seen_ids:
         return None
     exe_found = _find_matching_exe(full_dir, game.exe_names)
     if exe_found is not None:
@@ -434,7 +440,9 @@ def scan_steam_libraries(
             if common_root is None:
                 continue
             for acf in _list_safe_dir_files(steamapps, prefix="appmanifest_", suffix=".acf"):
-                item = _parse_steam_acf(acf, common_root, by_appid, seen_ids)
+                item = _parse_steam_acf(
+                    acf, common_root, by_appid, seen_ids, claimed_dirs=claimed_dirs
+                )
                 if item is not None:
                     _merge_steam_hit(merged, item)
                     with contextlib.suppress(OSError):

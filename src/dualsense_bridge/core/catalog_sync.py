@@ -218,6 +218,19 @@ def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogE
 def _parse_mods_list(raw: Any, *, require_non_empty: bool) -> list[ModCatalogEntry]:
     return _parse_catalog_list(
         raw, ModCatalogEntry, kind="mod", require_non_empty=require_non_empty)[0]
+def _reject_ctrl_or_bidi_tree(obj: Any, *, depth: int = 0) -> None:
+    if depth > 32:
+        raise ValueError("buyers_guide exceeds maximum nesting depth")
+    if isinstance(obj, str) and _has_disallowed_control_char(obj):
+        raise ValueError("buyers_guide contains disallowed control or bidi characters")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and _has_disallowed_control_char(k):
+                raise ValueError("buyers_guide contains disallowed control or bidi characters")
+            _reject_ctrl_or_bidi_tree(v, depth=depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            _reject_ctrl_or_bidi_tree(item, depth=depth + 1)
 def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("buyers_guide payload must be a JSON object")
@@ -225,6 +238,7 @@ def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
         val = raw.get(field)
         if not isinstance(val, list) or not val or not all(isinstance(i, dict) for i in val):
             raise ValueError(f"buyers_guide requires non-empty {field} list of objects")
+    _reject_ctrl_or_bidi_tree(raw)
     try:
         json.dumps(raw, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except UnicodeEncodeError as exc:

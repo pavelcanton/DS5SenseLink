@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar, cast
 
 from dualsense_bridge.core._runtime._fs_guard import (
+    _has_ctrl_or_bidi,
     _is_unc_or_device_path,
     _stat_is_symlink_or_reparse,
     atomic_write_text,
@@ -155,19 +156,7 @@ def _extract_leaf_label(raw_dir: str) -> str:
 
 
 def _has_control_chars(text: str) -> bool:
-    for ch in text:
-        cp = ord(ch)
-        if (
-            cp < 0x20
-            or cp == 0x7F
-            or 0x80 <= cp <= 0x9F
-            or 0xD800 <= cp <= 0xDFFF
-            or cp in (0x2028, 0x2029, 0x200E, 0x200F, 0x061C)
-            or 0x202A <= cp <= 0x202E
-            or 0x2066 <= cp <= 0x2069
-        ):
-            return True
-    return False
+    return _has_ctrl_or_bidi(text)
 
 
 def _validate_local_abs_dir_str(raw: str) -> pathlib.Path | None:
@@ -824,6 +813,9 @@ class _DirScanCache:
                 break
         return out
 
+    def is_cached(self, cur: pathlib.Path) -> bool:
+        return cur in self._cache
+
     def resolve_layout_dirs(
         self, root: pathlib.Path, segments: tuple[str, ...]
     ) -> list[pathlib.Path]:
@@ -832,8 +824,10 @@ class _DirScanCache:
             nxt: list[pathlib.Path] = []
             for cur in dirs:
                 remaining = _MAX_LAYOUT_SCAN_DIRS - len(nxt)
-                if remaining <= 0 or self.remaining <= 0:
+                if remaining <= 0:
                     break
+                if self.remaining <= 0 and cur not in self._cache:
+                    continue
                 nxt.extend(
                     self.list_child_dirs(
                         cur, seg, skip_assets=(seg == "*"), limit=remaining
@@ -843,6 +837,40 @@ class _DirScanCache:
                 return []
             dirs = nxt
         return dirs[:_MAX_LAYOUT_SCAN_DIRS]
+
+    def round_robin_wildcard_dirs(
+        self,
+        base_dirs: Sequence[pathlib.Path],
+        prefix: tuple[str, ...],
+        *,
+        per_parent_cap: int = 64,
+    ) -> list[pathlib.Path]:
+        buckets: list[list[pathlib.Path]] = []
+        for base in base_dirs:
+            if is_symlink_or_reparse(base):
+                continue
+            pdirs = self.resolve_layout_dirs(base, prefix) if prefix else [base]
+            cands: list[pathlib.Path] = []
+            for pdir in pdirs:
+                if self.remaining <= 0 and pdir not in self._cache:
+                    continue
+                rem = per_parent_cap - len(cands)
+                if rem <= 0:
+                    break
+                cands.extend(self.list_child_dirs(pdir, "*", skip_assets=True, limit=rem))
+            if cands:
+                buckets.append(cands)
+        ordered: list[pathlib.Path] = []
+        idx = 0
+        while buckets:
+            nxt: list[list[pathlib.Path]] = []
+            for b in buckets:
+                ordered.append(b[idx])
+                if idx + 1 < len(b):
+                    nxt.append(b)
+            buckets = nxt
+            idx += 1
+        return ordered
 
 
 _CATALOG_SLUG_RE = re.compile(r"[^a-z0-9]+")

@@ -19,6 +19,10 @@ from dualsense_bridge.core import (
     _launcher_scanners as launcher_scanners,
 )
 from dualsense_bridge.core import (
+    _scan_policy as scan_policy,
+)
+from dualsense_bridge.core import (
+    catalog_sync,
     game_detector,
     game_scanner,
 )
@@ -331,6 +335,19 @@ def test_s2a_bug032_xbox_xml_and_steam_dedup(tmp_path: pathlib.Path) -> None:
     )
     assert [(h.game_id, h.exe_found) for h in override_hits] == [("rdr2", "RDR2.exe")]
 
+    # Duplicate Steam ACF across two libraries must still claim second folder for fallback
+    lib4 = tmp_path / "SteamLib4"
+    (lib4 / "steamapps" / "common" / "RDR2Copy").mkdir(parents=True)
+    (lib4 / "steamapps" / "common" / "RDR2Copy" / "RDR2.exe").write_bytes(b"MZ")
+    (lib4 / "steamapps" / "appmanifest_1174180.acf").write_text(
+        '"AppState"\n{\n  "appid" "1174180"\n  "installdir" "RDR2Copy"\n}\n',
+        encoding="utf-8",
+    )
+    dup_hits = launcher_scanners.scan_steam_libraries(
+        catalog=(bundled_rdr2, user_rdr2), steam_roots=[lib2, lib4]
+    )
+    assert [(h.game_id, h.exe_found) for h in dup_hits] == [("rdr2", "RDR2.exe")]
+
 
 @pytest.mark.unit
 def test_s2a_bug047_running_candidates_unicode_and_dotdot() -> None:
@@ -407,6 +424,21 @@ def test_s2a_bug048_custom_scanner_bfs_cache_wingdk_and_roots(tmp_path: pathlib.
     (st2_dir / "Stalker2-Win64-Shipping.exe").write_bytes(b"MZ")
     hits3 = game_scanner.scan_custom_dirs([root3])
     assert {"cyberpunk_2077", "stalker_2"} <= {g.game_id for g in hits3}
+
+    # (d2) Wildcard starvation: AAA_BigBin/bin/d000..d519 and AAA_BigXbox/Content/s000..s519
+    # must not starve sibling ZZZ_RDR2/RDR2.exe or ZZZ_Cyberpunk/bin/x64/Cyberpunk2077.exe
+    root_wc = tmp_path / "VaultWildcardFair"
+    for i in range(520):
+        (root_wc / "AAA_BigBin" / "bin" / f"d{i:03d}").mkdir(parents=True)
+        (root_wc / "AAA_BigXbox" / "Content" / f"s{i:03d}" / "Binaries" / "Win64").mkdir(
+            parents=True
+        )
+    (root_wc / "ZZZ_RDR2").mkdir(parents=True)
+    (root_wc / "ZZZ_RDR2" / "RDR2.exe").write_bytes(b"MZ")
+    (root_wc / "ZZZ_Cyberpunk" / "bin" / "x64").mkdir(parents=True)
+    (root_wc / "ZZZ_Cyberpunk" / "bin" / "x64" / "Cyberpunk2077.exe").write_bytes(b"MZ")
+    hits_wc = game_scanner.scan_custom_dirs([root_wc])
+    assert {"rdr2", "cyberpunk_2077"} <= {g.game_id for g in hits_wc}
 
     # (e) _resolve_custom_install_root: conditional UE depth-4 & 6 real catalog binary subdirs
     root4 = tmp_path / "VaultRoots"
@@ -781,6 +813,41 @@ def test_s2a_concurrency035_hardware_deck_sync_vs_mutation_race() -> None:
     assert status["mic_muted"] is True
     assert status["desired_mute_led"] == int(MuteLedMode.ON)
 
+    # Part 2: Overlapping mutating process_input calls finishing out of plan order
+    ent2 = threading.Event()
+    rel2 = threading.Event()
+    audio2 = _ControlledAudioEndpoint(entered_toggle=ent2, release_toggle=rel2)
+    deck2 = HardwareControlDeck(
+        audio2,
+        HardwareDeckConfig(enabled=True, sync_mute_led=True, mute_long_press_ms=600),
+        audio_poll_interval_s=60.0,
+    )
+    deck2.process_input(InputState(buttons_2=DS_BUTTONS2_MUTE), pid=DUALSENSE_PID, now=1.0)
+    holder2: list[Any] = []
+    th1 = threading.Thread(
+        target=lambda: holder2.append(
+            deck2.process_input(InputState(buttons_2=0), pid=DUALSENSE_PID, now=1.1)
+        )
+    )
+    th1.start()
+    assert ent2.wait(timeout=2.0)
+
+    # Second concurrent mutating call (long-press master mute) completes BEFORE th1 finishes
+    deck2.process_input(InputState(buttons_2=DS_BUTTONS2_MUTE), pid=DUALSENSE_PID, now=2.0)
+    res_master = deck2.process_input(
+        InputState(buttons_2=DS_BUTTONS2_MUTE), pid=DUALSENSE_PID, now=2.8
+    )
+    assert res_master.actions_fired == ("toggle_master_mute",)
+    assert deck2.get_status()["master_muted"] is True
+
+    rel2.set()
+    th1.join(timeout=3.0)
+    assert len(holder2) == 1
+    st2 = deck2.get_status()
+    assert st2["master_muted"] is True
+    assert st2["mic_muted"] is True
+    assert st2["desired_mute_led"] == int(MuteLedMode.ON)
+
 
 @pytest.mark.unit
 def test_s2a_concurrency037_replayer_cross_loop_after_closed_loop() -> None:
@@ -878,12 +945,26 @@ def test_s2a_sec025_game_detector_blocks_zwsp_bom_and_bidi_marks() -> None:
     )
     for ch in forbidden:
         assert game_detector._has_disallowed_control_char(f"abc{ch}def") is True
+        assert scan_policy._has_control_chars(f"abc{ch}def") is True
         with pytest.raises(ValidationError):
             GameCatalogEntry(id="g1", title=ch, exe_names=("game.exe",))
         with pytest.raises(ValidationError):
             GameCatalogEntry(
                 id="g1", title="Clean Title", notes=f"bad{ch}", exe_names=("game.exe",)
             )
+        with pytest.raises(ValueError):
+            catalog_sync._parse_buyers_guide(
+                {
+                    "revisions": [{"id": "bdm-030", "note": f"ok{ch}bad"}],
+                    "connection_plans": [{"id": "usb"}],
+                }
+            )
+    assert (
+        launcher_scanners._parse_xbox_game_config_exes(
+            '<Game><Executable Name="game&#x200b;.exe"/></Game>'
+        )
+        == []
+    )
 
 
 @pytest.mark.unit
