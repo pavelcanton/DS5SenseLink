@@ -96,36 +96,12 @@
   };
 
   const CONFLICT_RU = {
-    AUDIO_DEFAULT_HIJACK: {
-      title: "Windows переключила звук на DualSense",
-      summary: "Геймпад перехватил роль основного устройства вывода — верните колонки/наушники в параметрах звука Windows.",
-      recommendation: "Откройте «Параметры звука» Windows и выберите ваши основные колонки или наушники по умолчанию.",
-    },
-    STEAM_INPUT_CONFLICT: {
-      title: "Конфликт системы ввода Steam (Steam Input)",
-      summary: "Steam Input перехватывает DualSense и отключает нативные адаптивные курки и HD-вибрацию.",
-      recommendation: "Откройте свойства игры в Steam → Контроллер → выберите «Отключить систему ввода Steam».",
-    },
-    DUALSENSE_MIC_ZERO_VOLUME: {
-      title: "Микрофон DualSense на 0% или отключён",
-      summary: "В Windows уровень микрофона контроллера равен 0% или включён Mute.",
-      recommendation: "Нажмите «Исправить микрофон» или поднимите уровень записи в параметрах звука Windows.",
-    },
-    USB_AFTER_BT_AUDIO_LOCKED: {
-      title: "USB-аудио DualSense заблокировано после Bluetooth",
-      summary: "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.",
-      recommendation: "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows.",
-    },
-    DUALSENSE_HAPTICS_ENDPOINT_HEALTH: {
-      title: "Канал HD-вибрации DualSense приглушён в Windows",
-      summary: "Громкость аудиоустройства Wireless Controller (DualSense) снижена или отключена (Mute), из-за чего HD-вибрация не ощущается.",
-      recommendation: "Нажмите «Поднять громкость DualSense» или выставьте 100% на устройстве Wireless Controller в звуке Windows.",
-    },
-    HID_OPEN_BLOCKED: {
-      title: "Доступ к DualSense занят другой программой",
-      summary: "Другое приложение (например, DS4Windows, DSX, reWASD, Steam или HidHide) удерживает монопольный доступ к контроллеру.",
-      recommendation: "Закройте сторонние менеджеры геймпада или добавьте DS5SenseLink.exe в белый список HidHide, затем переподключите DualSense.",
-    },
+    AUDIO_DEFAULT_HIJACK: { title: "Windows переключила звук на DualSense", summary: "Геймпад перехватил роль основного устройства вывода — верните колонки/наушники в параметрах звука Windows.", recommendation: "Откройте «Параметры звука» Windows и выберите ваши основные колонки или наушники по умолчанию." },
+    STEAM_INPUT_CONFLICT: { title: "Конфликт системы ввода Steam (Steam Input)", summary: "Steam Input перехватывает DualSense и отключает нативные адаптивные курки и HD-вибрацию.", recommendation: "Откройте свойства игры в Steam → Контроллер → выберите «Отключить систему ввода Steam»." },
+    DUALSENSE_MIC_ZERO_VOLUME: { title: "Микрофон DualSense на 0% или отключён", summary: "В Windows уровень микрофона контроллера равен 0% или включён Mute.", recommendation: "Нажмите «Исправить микрофон» или поднимите уровень записи в параметрах звука Windows." },
+    USB_AFTER_BT_AUDIO_LOCKED: { title: "USB-аудио DualSense заблокировано после Bluetooth", summary: "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.", recommendation: "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows." },
+    DUALSENSE_HAPTICS_ENDPOINT_HEALTH: { title: "Канал HD-вибрации DualSense приглушён в Windows", summary: "Громкость аудиоустройства Wireless Controller (DualSense) снижена или отключена (Mute), из-за чего HD-вибрация не ощущается.", recommendation: "Нажмите «Поднять громкость DualSense» или выставьте 100% на устройстве Wireless Controller в звуке Windows." },
+    HID_OPEN_BLOCKED: { title: "Доступ к DualSense занят другой программой", summary: "Другое приложение (например, DS4Windows, DSX, reWASD, Steam или HidHide) удерживает монопольный доступ к контроллеру.", recommendation: "Закройте сторонние менеджеры геймпада или добавьте DS5SenseLink.exe в белый список HidHide, затем переподключите DualSense." },
     HIDHIDE_ACTIVE_HINT: {
       title: "Установлен драйвер HidHide (скрытие контроллеров)",
       summary: "DualSense сейчас не обнаружен, но в Windows установлена служба HidHide — она может скрывать контроллер от DS5SenseLink.",
@@ -137,15 +113,22 @@
       recommendation: "Исключите 4-канальное устройство Wireless Controller (DualSense) из маршрутизации Voicemeeter или SteelSeries Sonar.",
     },
   };
-
+  const CONFLICT_EN = {
+    USB_AFTER_BT_AUDIO_LOCKED: { title: "DualSense USB Audio Locked After Bluetooth", summary: "DualSense is connected via USB-C, but the 4-channel audio endpoint did not appear.", recommendation: "Hold the PS button for 10 seconds until the controller turns off, then reconnect USB-C and check Wireless Controller in Windows Sound." },
+    HID_OPEN_BLOCKED: { title: "DualSense HID Access Blocked by Another App", summary: "Another app (DS4Windows, DSX, reWASD, Steam, or HidHide) holds exclusive access to the controller.", recommendation: "Close competing gamepad managers or whitelist DS5SenseLink.exe in HidHide, then reconnect DualSense." },
+    HIDHIDE_ACTIVE_HINT: { title: "HidHide Driver Installed (Controller Cloaking)", summary: "No DualSense is visible, but the Windows HidHide service is installed and may be hiding the controller.", recommendation: "Add DS5SenseLink.exe to the HidHide allowlist or pause controller hiding." },
+    VIRTUAL_AUDIO_MIXER: { title: "Virtual Audio Mixer Detected (Voicemeeter / Sonar)", summary: "An active virtual audio mixer may downmix the 4-channel DualSense USB audio bus to stereo.", recommendation: "Exclude the 4-channel Wireless Controller (DualSense) endpoint from Voicemeeter or SteelSeries Sonar." },
+  };
   const PATTERN_RU = [
     [/csrf/i, ERROR_CODE_RU.CSRF_INVALID],
     [/builtin.*protect|cannot delete.*builtin/i, ERROR_CODE_RU.PROFILE_BUILTIN_PROTECTED],
     [/already exists|duplicate.*profile/i, ERROR_CODE_RU.PROFILE_ALREADY_EXISTS],
     [/already installed/i, ERROR_CODE_RU.MOD_ALREADY_INSTALLED],
     [/manual install/i, ERROR_CODE_RU.MANUAL_INSTALL_REQUIRED],
+    [/anti-?cheat/i, "Архив ZIP заблокирован: содержит защищённый каталог или файл античита (EasyAntiCheat / BattlEye)."],
     [/program files|protected.*dir|protected.*path|system.*dir|appdata/i, ERROR_CODE_RU.PROTECTED_PROGRAM_FILES],
     [/port\s*3240|rudesktop/i, ERROR_CODE_RU.PORT_FORBIDDEN],
+    [/empty 0-byte/i, "Скачанный файл пуст (0 байт) — проверьте соединение и повторите попытку."],
     [/missing sha-?256|unverified.*github zip/i, "Релиз GitHub не содержит проверочную SHA-256 подпись — автоустановка заблокирована для безопасности."],
     [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH],
     [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.INVALID_ZIP],
@@ -266,12 +249,13 @@
   }
 
   function translateConflict(item) {
-    if (!item || typeof item !== "object") return { title: "Предупреждение", summary: "", recommendation: "" };
-    const code = String(item.code || "").trim(), mapped = CONFLICT_RU[code] || null;
+    if (!item || typeof item !== "object") return { title: currentLang === "en" ? "Warning" : "Предупреждение", summary: "", recommendation: "" };
+    const code = String(item.code || "").trim();
+    if (currentLang === "en" && CONFLICT_EN[code]) return { ...item, ...CONFLICT_EN[code] };
+    const mapped = CONFLICT_RU[code] || null;
     const title = item.title && hasCyrillic(item.title) ? String(item.title) : ((mapped && mapped.title) || String(item.title || code || "Предупреждение"));
     const summary = item.summary && hasCyrillic(item.summary) ? String(item.summary) : ((mapped && mapped.summary) || String(item.summary || ""));
-    const recommendation = item.recommendation && hasCyrillic(item.recommendation)
-      ? String(item.recommendation) : ((mapped && mapped.recommendation) || String(item.recommendation || ""));
+    const recommendation = item.recommendation && hasCyrillic(item.recommendation) ? String(item.recommendation) : ((mapped && mapped.recommendation) || String(item.recommendation || ""));
     return { ...item, title, summary, recommendation };
   }
 
@@ -347,13 +331,16 @@
   // --- DEEP RU <-> EN I18N ENGINE (ZERO-RELOAD, STRICT CSP, LOSSLESS WEAKMAP) ---
   let currentLang = "ru";
   try {
-    const qLang = new URLSearchParams((window.location && window.location.search) || "").get("lang");
+    const qLang = typeof URLSearchParams === "function"
+      ? new URLSearchParams((window.location && window.location.search) || "").get("lang") : null;
     if (VALID_LANGS.has(qLang)) currentLang = qLang;
-    else {
+  } catch (_e) { /* ignore query */ }
+  if (currentLang === "ru") {
+    try {
       const sv = window.localStorage && window.localStorage.getItem(LS_LANG_KEY);
       if (VALID_LANGS.has(sv)) currentLang = sv;
-    }
-  } catch (_e) { /* fail closed to ru */ }
+    } catch (_e) { /* fail closed to ru */ }
+  }
 
   function translateHealthAdvice(msg) {
     const raw = String(msg || "");
@@ -439,14 +426,11 @@
     "Сервер гироскопа CemuHook / DSU UDP (:26760)": "CemuHook / DSU Motion UDP Server (:26760)", "Запустить сервер DSU": "Start DSU Server", "Остановить": "Stop",
     "Остановлен": "Stopped", "Порт UDP": "UDP Port", "Активных клиентов": "Active Clients", "Отправлено пак.": "Packets Sent", "Отброшено (ошибка CRC)": "Dropped (Bad CRC)",
     "Активировать": "Activate", "Клонировать": "Clone", "Активен": "Active", "Встроенный": "Built-in", "Изменён": "Modified", "Свой": "Custom",
-    "Таймаут удержания DSX (TTL)": "DSX Lease Timeout (TTL)",
-    "5 с (по умолчанию)": "5 s (default)", "15 с": "15 s", "60 с": "60 s",
-    "Sticky (до выхода из игры)": "Sticky (until game exit)",
-    "USB-аудио DualSense заблокировано после Bluetooth": "DualSense USB Audio Locked After Bluetooth",
+    "Таймаут удержания DSX (TTL)": "DSX Lease Timeout (TTL)", "5 с (по умолчанию)": "5 s (default)", "15 с": "15 s", "60 с": "60 s", "Sticky (до выхода из игры)": "Sticky (until game exit)",
+    "⚙ Открыть звук Windows": "⚙ Open Windows Sound", "DSX UDP TTL: Sticky (удерживается до выхода из игры или сброса).": "DSX UDP TTL: Sticky (held until game exit or reset).",
+    "USB-аудио DualSense заблокировано после Bluetooth": "DualSense USB Audio Locked After Bluetooth", "Доступ к DualSense занят другой программой": "DualSense HID Access Blocked by Another App", "Установлен драйвер HidHide (скрытие контроллеров)": "HidHide Driver Installed (Controller Cloaking)",
     "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.": "After switching from Bluetooth to USB-C, the 4-channel DualSense audio endpoint did not appear.",
     "Удерживайте кнопку PS 10 секунд до полного выключения геймпада, затем заново подключите кабель USB-C и проверьте устройство Wireless Controller в звуке Windows.": "Hold the PS button for 10 seconds until the controller turns off, then reconnect USB-C and verify Wireless Controller in Windows Sound.",
-    "Доступ к DualSense занят другой программой": "DualSense HID Access Blocked by Another App",
-    "Установлен драйвер HidHide (скрытие контроллеров)": "HidHide Driver Installed (Controller Cloaking)",
     "Родной DualSense (USB)": "Native DualSense (USB)", "Прямой HID-мод": "Direct-HID Mod", "Гироскоп DSU": "DSU Motion", "Автопрофиль": "Auto-Profile",
     "Проверен": "Verified", "Сообщество": "Community", "Официальный NexusMods": "Nexus Compliant", "Релиз GitHub ↗": "GitHub Release ↗",
     "Открыть NexusMods ↗": "Open NexusMods ↗", "Запрос статуса (Тип 11)": "Ping Status (Type 11)", "Сброс (Тип 7)": "Reset (Type 7)",
@@ -628,7 +612,7 @@
     [/^Микрофон:\s*Вкл$/i, "Mic: On"], [/^Микрофон:\s*Выкл$/i, "Mic: Muted"], [/^Микрофон:\s*—$/i, "Mic: —"],
     [/^Слот\s+(.+)$/i, "Slot $1"], [/^Стопор\s+(L2|R2):\s*(.+)$/i, "$1 Stop: $2"],
     [/^Лепесток\s+(L|R)$/i, "Paddle-$1"], [/^DSU\s*:(\d+)\s*активен$/i, "DSU :$1 Active"],
-    [/^UDP\s*:(\d+)\s*активен$/i, "UDP :$1 Active"], [/^UDP\s*выкл$/i, "UDP Disabled"],
+    [/^UDP\s*:(\d+)\s*активен$/i, "UDP :$1 Active"], [/^UDP\s*:(\d+)\s*·\s*Sticky$/i, "UDP :$1 · Sticky"], [/^UDP\s*выкл$/i, "UDP Disabled"], [/^DSX UDP TTL обновлён:\s*(.+)\s*с\.$/i, "DSX UDP TTL updated: $1 s."],
     [/^Шумодав:\s*открыт$/i, "Gate: OPEN"], [/^Шумодав:\s*закрыт\s*\((.+)\)$/i, "Gate: Closed ($1)"],
     [/^Проверено в\s+(\d{2}:\d{2}:\d{2})$/i, "Checked at $1"],
     [/^([0-9–-]+)\s*ч\s*·\s*Рекомендуем$/i, "$1 h · Recommended"], [/^([0-9–-]+)\s*ч\s*·\s*Запасной$/i, "$1 h · Fallback"],

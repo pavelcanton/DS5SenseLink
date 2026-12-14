@@ -759,7 +759,7 @@ class _ProSettingsEngineMixin:
         resolve_engine_settings_store(self).save_default_profile(profile_id)
 
     def reset_pro_settings(self: Any) -> dict[str, Any]:
-        """Reset all 10 Pro subsystems and default_profile_id to safe defaults."""
+        """Reset all 11 Pro subsystems and default_profile_id to safe defaults."""
         return reset_engine_pro_settings(self)
 
     def apply_recipe_overrides(self: Any, source: Any) -> None:
@@ -782,11 +782,11 @@ class _ProSettingsEngineMixin:
             self._dsx_ttl_seconds = float(getattr(dsx_server, "ttl_seconds", 5.0))
 
     def is_hid_open_blocked(self: Any) -> bool:
-        return bool(
-            (getattr(self, "_hid_open_blocked", False)
-             or getattr(getattr(self, "_transport", None), "_hid_open_blocked", False))
-            and self.is_mock
-        )
+        if not self.is_mock or bool(getattr(self, "_explicit_mock", False)):
+            return False
+        if "_hid_open_blocked" in self.__dict__:
+            return bool(self._hid_open_blocked)
+        return bool(getattr(getattr(self, "_transport", None), "_hid_open_blocked", False))
 
 
 __all__ = [

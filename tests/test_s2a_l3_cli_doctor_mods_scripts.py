@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import pathlib
+import shutil
 import socket
 import sys
 import threading
@@ -1997,6 +1998,10 @@ def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear(
                 assert saved_doc["dsx_udp"]["ttl_seconds"] == 0.0
                 r_bad = await client.post("/api/dsx/config", json={"ttl_seconds": -5}, headers=hdrs)
                 assert r_bad.status == 400
+                r_str = await client.post(
+                    "/api/dsx/config", json={"ttl_seconds": "15"}, headers=hdrs
+                )
+                assert r_str.status == 400
                 # Trigger sticky MOD_UDP while active game is tracked, then exit game -> auto-clear!
                 fake_game = next(g for g in eng.game_catalog if g.game_id == "rdr2")
                 eng._policy.sync_foreground_game(
@@ -2008,6 +2013,13 @@ def test_qwf_03_configurable_dsx_udp_ttl_sticky_mode_cli_and_game_exit_clear(
                     "explorer.exe", None, connection_mode="usb", now=120.0
                 )
                 assert eng.get_snapshot()["arbitration"]["active_source"] == "DEFAULT"
+
+            # Verify GET /api/state exposes persisted ttl_seconds even when dsx_server=None
+            app_no_dsx = create_web_app(eng, None)
+            async with TestClient(TestServer(app_no_dsx)) as client_no_dsx:
+                st = (await (await client_no_dsx.get("/api/state")).json())["data"]
+                assert st["dsx_udp"]["ttl_seconds"] == 0.0
+                assert st["dsx_udp"]["sticky_ttl"] is True
 
         asyncio.run(_verify_web_and_listener())
 
@@ -2135,13 +2147,38 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
         res = chains.evaluate_debounced_conflicts(now=50.0, force=True)
         codes = {it["code"] for it in res["items"]}
         assert "HID_OPEN_BLOCKED" in codes and "USB_AFTER_BT_AUDIO_LOCKED" in codes
+
+        # Demo Mode (_explicit_mock=True) clears HID_OPEN_BLOCKED
+        eng.set_explicit_mock(True)
+        assert eng.is_hid_open_blocked() is False
+        eng.set_explicit_mock(False)
+        assert eng.is_hid_open_blocked() is True
+
+        # Unplugging DualSense (empty enumeration on hot-plug discovery) clears stale latch
+        from dualsense_bridge.core._runtime import _hid_async
+
+        asyncio.run(
+            _hid_async._discover_hotplug_candidate(
+                eng,
+                lambda: [],
+                _BlockedHid,
+                require_mode=None,
+                exclude_paths=(),
+                preferred_serial="",
+                preferred_mac="",
+            )
+        )
+        assert eng.is_hid_open_blocked() is False
+        assert getattr(fallback_tx, "_hid_open_blocked", False) is False
+        res_unplugged = chains.evaluate_debounced_conflicts(now=60.0, force=True)
+        assert "HID_OPEN_BLOCKED" not in {it["code"] for it in res_unplugged["items"]}
     finally:
         tx_mod.enumerate_dualsense_hid_devices = orig_enum
         tx_mod.Win32HidTransport = orig_cls
         if fallback_tx is not None:
             fallback_tx.close()
 
-    # (g) ru_errors.js (10s PS hold RU + EN_EXACT) & easy_ui.js inline banners
+    # (g) ru_errors.js (10s PS hold RU + EN_EXACT, live EN translateConflict, SEC-009 msg) & easy_ui
     static_dir = pathlib.Path(__file__).resolve().parents[1] / "src/dualsense_bridge/web/static"
     ru_txt = (static_dir / "ru_errors.js").read_text(encoding="utf-8")
     easy_txt = (static_dir / "easy_ui.js").read_text(encoding="utf-8")
@@ -2149,3 +2186,51 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
     assert "Hold the PS button for 10 seconds" in ru_txt
     assert "easy-waiting-alerts" in easy_txt and "easy-usb-bt-banner" in easy_txt
     assert "HID_OPEN_BLOCKED" in easy_txt and "HIDHIDE_ACTIVE_HINT" in easy_txt
+
+    node_exe = shutil.which("node")
+    if node_exe:
+        probe_js = (
+            "const fs=require('fs'),vm=require('vm');"
+            "const run=(lang)=>{"
+            "const ctx={window:{localStorage:{getItem:()=>lang,setItem:()=>{}},"
+            "addEventListener:()=>{},dispatchEvent:()=>{}},document:{documentElement:{lang,"
+            "setAttribute:()=>{}},readyState:'loading',addEventListener:()=>{}},"
+            "CustomEvent:function(n,o){return{type:n,detail:o&&o.detail};}};"
+            "ctx.globalThis=ctx;vm.createContext(ctx);"
+            "vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx);"
+            "return ctx.window.DSB_RU;};"
+            "const en=run('en'),ru=run('ru');"
+            "const stub=(c)=>({code:c,title:'t',summary:'s',recommendation:'r'});"
+            "console.log(JSON.stringify({"
+            "en1:en.translateConflict(stub('USB_AFTER_BT_AUDIO_LOCKED')),"
+            "en2:en.translateConflict(stub('HID_OPEN_BLOCKED')),"
+            "en3:en.translateConflict(stub('HIDHIDE_ACTIVE_HINT')),"
+            "ac:ru.translateError('Protected anti-cheat directory or file blocked in ZIP: EAC')"
+            "}));"
+        )
+        async def _run_node_probe() -> str:
+            proc = await asyncio.create_subprocess_exec(
+                node_exe,
+                "-e",
+                probe_js,
+                str(static_dir / "ru_errors.js"),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    await proc.wait()
+                raise
+            assert proc.returncode == 0, stderr_b.decode("utf-8", errors="replace")
+            return stdout_b.decode("utf-8")
+
+        parsed = json.loads(asyncio.run(_run_node_probe()))
+        assert "10 seconds" in parsed["en1"]["recommendation"]
+        assert "exclusive" in parsed["en2"]["summary"].lower()
+        assert "HidHide" in parsed["en3"]["title"]
+        assert "античит" in parsed["ac"].lower()
+        assert "Program Files" not in parsed["ac"]

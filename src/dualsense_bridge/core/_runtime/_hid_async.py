@@ -453,10 +453,10 @@ async def _discover_hotplug_candidate(
     new_tx, evt = await discover_hid_cancellable(
         _enum, _open, host._active_hotplug_cancels, require_mode=require_mode,
         exclude_paths=exclude_paths, preferred_serial=preferred_serial, preferred_mac=preferred_mac)
-    if new_tx is not None:
-        host._hid_open_blocked = False
-    elif not evt.is_set() and require_mode is None:
-        host._hid_open_blocked = seen[0]
+    if new_tx is not None or (not evt.is_set() and require_mode is None):
+        host._hid_open_blocked = (val := False if new_tx is not None else seen[0])
+        if hasattr(host._transport, "_hid_open_blocked"):
+            host._transport._hid_open_blocked = val
     return new_tx, evt
 async def try_hotplug_reconnect(
     host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
@@ -548,13 +548,11 @@ async def run_engine_loop(host: _Host, interval_s: float) -> None:
                 ):
                     await host._poll_physical_input()
                 g_chg, g_mute = False, False
-                if detect_counter % 15 == 0 and callable(
-                    pg_async := getattr(host, "_poll_game_step_async", None)
-                ):
+                pg_async = getattr(host, "_poll_game_step_async", None)
+                if detect_counter % 15 == 0 and callable(pg_async):
                     g_chg, g_mute = await pg_async(defer_speaker_mute=True)
                 needs_flush, needs_mute = host._sync_arbiter_step_ex(
-                    poll_game=(detect_counter % 15 == 0 and not callable(
-                        getattr(host, "_poll_game_step_async", None))),
+                    poll_game=(detect_counter % 15 == 0 and not callable(pg_async)),
                     read_transport=host.is_mock, defer_speaker_mute=True)
                 needs_flush, needs_mute = needs_flush or g_chg, needs_mute or g_mute
                 if needs_mute:
@@ -591,10 +589,10 @@ def discover_and_open_hid_transport(
     """Enumerate DualSense HID devices and open the first available physical interface."""
     if cancel_event is not None and cancel_event.is_set():
         return None
-    devs = _ac.filter_hotplug_candidates(
+    for dev in _ac.filter_hotplug_candidates(
         enumerate_fn(), require_mode=require_mode, exclude_paths=exclude_paths,
-        preferred_serial=preferred_serial, preferred_mac=preferred_mac)
-    for dev in devs:
+        preferred_serial=preferred_serial, preferred_mac=preferred_mac,
+    ):
         if cancel_event is not None and cancel_event.is_set():
             return None
         cand: _Tx = transport_cls(dev)

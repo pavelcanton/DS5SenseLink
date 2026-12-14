@@ -620,11 +620,13 @@ class AutoAutomationChains:
 
     def _is_hid_open_blocked(self) -> bool:
         eng = self._engine
-        return bool(
-            (getattr(eng, "_hid_open_blocked", False)
-             or getattr(getattr(eng, "_transport", None), "_hid_open_blocked", False))
-            and eng.is_mock
-        )
+        if callable(fn := getattr(eng, "is_hid_open_blocked", None)):
+            return bool(fn())
+        if not getattr(eng, "is_mock", False) or bool(getattr(eng, "_explicit_mock", False)):
+            return False
+        if "_hid_open_blocked" in getattr(eng, "__dict__", {}):
+            return bool(eng._hid_open_blocked)
+        return bool(getattr(getattr(eng, "_transport", None), "_hid_open_blocked", False))
 
     def evaluate_debounced_conflicts(
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None

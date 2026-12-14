@@ -725,8 +725,10 @@ class DsxConfigRequest(BaseModel):
     @classmethod
     def _reject_nulls_and_bools(cls, data: Any) -> Any:
         cleaned = reject_null_fields(data)
-        if isinstance(cleaned, Mapping) and isinstance(cleaned.get("ttl_seconds"), bool):
-            raise ValueError("ttl_seconds must be a finite number, not bool")
+        if isinstance(cleaned, Mapping) and "ttl_seconds" in cleaned:
+            raw = cleaned["ttl_seconds"]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError("ttl_seconds must be a finite number")
         return cleaned
 def _apply_dsx_config_sync(engine: Any, dsx: DsxUdpServer | None, ttl: float) -> dict[str, Any]:
     from dualsense_bridge.mods._dsx_codec import _validate_ttl_seconds

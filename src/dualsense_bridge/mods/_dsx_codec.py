@@ -262,7 +262,10 @@ def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
 def _validate_ttl_seconds(ttl_seconds: float) -> float:
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
         raise ValueError(f"ttl_seconds must be a finite number, got {ttl_seconds!r}")
-    val = float(ttl_seconds)
+    try:
+        val = float(ttl_seconds)
+    except OverflowError as exc:
+        raise ValueError(f"ttl_seconds numeric overflow: {ttl_seconds!r}") from exc
     if not math.isfinite(val) or val < 0.0 or val > MAX_TTL_SECONDS:
         raise ValueError(
             f"ttl_seconds must be 0 or in [{MIN_TTL_SECONDS}, {MAX_TTL_SECONDS}], "
@@ -272,7 +275,7 @@ def _validate_ttl_seconds(ttl_seconds: float) -> float:
         raise ValueError(
             f"ttl_seconds positive value must be >= {MIN_TTL_SECONDS}s, got {ttl_seconds!r}"
         )
-    return val
+    return 0.0 if val == 0.0 else val
 
 
 def _reject_json_constant(token: str) -> Any:

@@ -232,10 +232,14 @@
   function renderHeroInlineBanners() {
     const c = state.conflicts || { items: [], hints: [] };
     const tr = (rawIt) => (window.DSB_RU && typeof window.DSB_RU.translateConflict === "function" ? window.DSB_RU.translateConflict(rawIt) : rawIt);
-    const makeRecheck = () => {
-      const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "↻ Перепроверить" });
-      b.addEventListener("click", safeBtn(b, () => refreshEasyStatus(true)));
-      return b;
+    const makeRecheck = () => { const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "↻ Перепроверить" }); b.addEventListener("click", safeBtn(b, () => refreshEasyStatus(true))); return b; };
+    const mkCard = (rawIt, acts) => {
+      const it = tr(rawIt), lvl = String(it.level || "info").toLowerCase();
+      return el("div", { className: "list-item", "data-conflict-code": it.code }, [
+        el("div", { className: "list-item-head" }, [el("strong", { textContent: it.title || it.code }), el("span", { className: `badge ${lvl === "warn" ? "badge-warn" : "badge-info"}`, textContent: CONFLICT_LEVEL_RU[lvl] || "ИНФО" })]),
+        el("p", { textContent: it.summary || "" }), it.recommendation ? el("p", { className: "warn-note", textContent: it.recommendation }) : null,
+        el("div", { className: "btn-row wrap" }, acts),
+      ]);
     };
     const wHost = $("easy-waiting-alerts");
     if (wHost) {
@@ -243,14 +247,7 @@
       const waitCodes = new Set(["HID_OPEN_BLOCKED", "COMPETING_HID_APPS", "HIDHIDE_ACTIVE_HINT"]);
       const waitItems = [...(c.items || []), ...(c.hints || [])].filter((x) => x && waitCodes.has(x.code));
       wHost.classList.toggle("hidden", !waitItems.length);
-      waitItems.forEach((rawIt) => {
-        const it = tr(rawIt), lvl = String(it.level || "info").toLowerCase();
-        wHost.append(el("div", { className: "list-item", "data-conflict-code": it.code }, [
-          el("div", { className: "list-item-head" }, [el("strong", { textContent: it.title || it.code }), el("span", { className: `badge ${lvl === "warn" ? "badge-warn" : "badge-info"}`, textContent: CONFLICT_LEVEL_RU[lvl] || "ИНФО" })]),
-          el("p", { textContent: it.summary || "" }), it.recommendation ? el("p", { className: "warn-note", textContent: it.recommendation }) : null,
-          el("div", { className: "btn-row wrap" }, [makeRecheck()]),
-        ]));
-      });
+      waitItems.forEach((rawIt) => wHost.append(mkCard(rawIt, [makeRecheck()])));
     }
     const usbHost = $("easy-usb-bt-banner");
     if (usbHost) {
@@ -259,16 +256,9 @@
       usbHost.classList.toggle("hidden", !usbIt);
       if (usbIt) {
         const it = tr(usbIt), acts = [];
-        if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.buildDoctorActionButton === "function") {
-          const btn = window.DSB_WIDGETS.buildDoctorActionButton(it, () => refreshEasyStatus(true));
-          if (btn) acts.push(btn);
-        }
+        if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.buildDoctorActionButton === "function") { const btn = window.DSB_WIDGETS.buildDoctorActionButton(it, () => refreshEasyStatus(true)); if (btn) acts.push(btn); }
         acts.push(makeRecheck());
-        usbHost.append(el("div", { className: "list-item", "data-conflict-code": "USB_AFTER_BT_AUDIO_LOCKED" }, [
-          el("div", { className: "list-item-head" }, [el("strong", { textContent: it.title || it.code }), el("span", { className: "badge badge-warn", textContent: "ВНИМАНИЕ" })]),
-          el("p", { textContent: it.summary || "" }), it.recommendation ? el("p", { className: "warn-note", textContent: it.recommendation }) : null,
-          el("div", { className: "btn-row wrap" }, acts),
-        ]));
+        usbHost.append(mkCard(usbIt, acts));
       }
     }
   }
@@ -288,12 +278,8 @@
       const lvlRu = CONFLICT_LEVEL_RU[rawLvl] || "ВНИМАНИЕ";
       const acts = [], uri = String(it.action_uri || "");
       const sUri = /^steam:\/\/nav\/games\/details\/\d{1,10}$/.test(uri) ? uri : (it.steam_app_id && /^\d{1,10}$/.test(String(it.steam_app_id)) ? `steam://nav/games/details/${it.steam_app_id}` : "");
-      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.buildDoctorActionButton === "function") {
-        const guidedBtn = window.DSB_WIDGETS.buildDoctorActionButton(it, () => refreshEasyStatus(true)); if (guidedBtn) acts.push(guidedBtn);
-      }
-      if (it.code === "DS5_DONGLE_READINESS") {
-        acts.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: DONGLE_WEB_CONFIG_URL, target: "_blank", rel: "noopener noreferrer", textContent: "Веб-настройка DS5Dongle ↗" }));
-      }
+      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.buildDoctorActionButton === "function") { const gBtn = window.DSB_WIDGETS.buildDoctorActionButton(it, () => refreshEasyStatus(true)); if (gBtn) acts.push(gBtn); }
+      if (it.code === "DS5_DONGLE_READINESS") acts.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: DONGLE_WEB_CONFIG_URL, target: "_blank", rel: "noopener noreferrer", textContent: "Веб-настройка DS5Dongle ↗" }));
       if (uri === "ms-settings:sound" || it.code === "AUDIO_DEFAULT_HIJACK") {
         const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "Скопировать ms-settings:sound" });
         b.addEventListener("click", () => copyText("ms-settings:sound", "Параметры звука Windows")); acts.push(b);
@@ -505,37 +491,25 @@
   function buildHeroCard() {
     const snapOrEmpty = () => (api().getLastSnapshot && api().getLastSnapshot()) || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} };
     const demoBtn = el("button", { id: "easy-btn-demo-mock", type: "button", className: "btn btn-secondary btn-xs", textContent: "🧪 Попробовать без геймпада (Демо)" });
-    demoBtn.addEventListener("click", safeBtn(demoBtn, async () => { await setMockModeUnified(true, "simple");
-      renderHeroFromSnapshot(snapOrEmpty());
-    }));
+    demoBtn.addEventListener("click", safeBtn(demoBtn, async () => { await setMockModeUnified(true, "simple"); renderHeroFromSnapshot(snapOrEmpty()); }));
     const dL2 = el("input", { id: "easy-demo-l2", type: "range", min: "0", max: "255", value: "0", "aria-label": "Демо курок L2" });
     const dR2 = el("input", { id: "easy-demo-r2", type: "range", min: "0", max: "255", value: "0", "aria-label": "Демо курок R2" });
     const flushDemoMockInput = () => {
       if (!state.isMock || !state.demoActive) return;
       if (state.demoPostInFlight) { state.demoPostPending = true; return; }
       state.demoPostInFlight = true; state.demoPostPending = false;
-      api().apiJson("/api/mock/input", "POST", { l2: state.demoL2, r2: state.demoR2, lx: 128, ly: 128 })
-        .catch(() => {})
-        .finally(() => { state.demoPostInFlight = false;
-          if (state.demoPostPending) flushDemoMockInput();
-        });
+      api().apiJson("/api/mock/input", "POST", { l2: state.demoL2, r2: state.demoR2, lx: 128, ly: 128 }).catch(() => {})
+        .finally(() => { state.demoPostInFlight = false; if (state.demoPostPending) flushDemoMockInput(); });
     };
-    const scheduleDemoMockInput = () => {
-      if (!state.isMock) return; if (state.demoPostTimer !== null) return;
-      state.demoPostTimer = setTimeout(() => { state.demoPostTimer = null;
-        flushDemoMockInput();
-      }, 60);
-    };
-    const pushDemo = () => { state.demoL2 = clamp(dL2.value, 0, 255, 0); state.demoR2 = clamp(dR2.value, 0, 255, 0);
-      renderHeroFromSnapshot(snapOrEmpty()); scheduleDemoMockInput();
-    }; dL2.addEventListener("input", pushDemo); dR2.addEventListener("input", pushDemo);
+    const scheduleDemoMockInput = () => { if (!state.isMock || state.demoPostTimer !== null) return; state.demoPostTimer = setTimeout(() => { state.demoPostTimer = null; flushDemoMockInput(); }, 60); };
+    const pushDemo = () => { state.demoL2 = clamp(dL2.value, 0, 255, 0); state.demoR2 = clamp(dR2.value, 0, 255, 0); renderHeroFromSnapshot(snapOrEmpty()); scheduleDemoMockInput(); };
+    dL2.addEventListener("input", pushDemo); dR2.addEventListener("input", pushDemo);
     const dPress = el("button", { id: "easy-demo-btn-press", type: "button", className: "btn btn-secondary btn-xs", textContent: "Нажать ✕ / R1" });
     dPress.addEventListener("click", () => { state.demoButtons0 = state.demoButtons0 ? 0 : 0x20; state.demoButtons1 = state.demoButtons1 ? 0 : 0x02; pushDemo(); });
     const dExit = el("button", { id: "easy-demo-exit", type: "button", className: "btn btn-secondary btn-xs", textContent: "Выйти из демо" });
     dExit.addEventListener("click", safeBtn(dExit, async () => {
       if (state.demoPostTimer !== null) { clearTimeout(state.demoPostTimer); state.demoPostTimer = null; }
-      state.demoPostPending = false;
-      state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0";
+      state.demoPostPending = false; state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0";
       await setMockModeUnified(false, "simple"); renderHeroFromSnapshot(snapOrEmpty());
     }));
     const probeBtn = el("button", { id: "easy-btn-probe-dongle", type: "button", className: "btn btn-secondary btn-xs", textContent: "🔄 Проверить адаптер" });
@@ -545,8 +519,7 @@
     }));
     const dlUf2Btn = el("button", { id: "easy-btn-dl-uf2", type: "button", className: "btn btn-secondary btn-xs", textContent: "⬇ Скачать прошивку адаптера" });
     dlUf2Btn.addEventListener("click", safeBtn(dlUf2Btn, async () => {
-      const res = await api().apiJson("/api/mods/download", "POST", { mod_ids: ["awalol_ds5dongle"] });
-      const ok = (res && res.staged && res.staged.length) > 0;
+      const res = await api().apiJson("/api/mods/download", "POST", { mod_ids: ["awalol_ds5dongle"] }), ok = (res && res.staged && res.staged.length) > 0;
       if (ok) window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "easy" } }));
       notify(ok ? "Прошивка DS5Dongle (.uf2) скачана и проверена в папке downloads/mods/." : "Не удалось скачать прошивку — используйте ссылку GitHub.", ok ? "info" : "warn");
     }));
@@ -555,9 +528,9 @@
       el("div", { id: "easy-waiting-box", className: "easy-waiting-box" }, [el("h3", { textContent: "Подключите геймпад DualSense" }),
         el("p", { className: "hint", textContent: "Подключите DualSense по USB-C, через DS5Dongle или Bluetooth — мост подхватит его сам." }),
         el("div", { className: "badge-row" }, [el("span", { className: "badge badge-info", textContent: "USB-C: HD-вибрация" }), el("span", { className: "badge badge-info", textContent: "BT: PS + Create (3с)" }), el("span", { className: "badge badge-info", textContent: "DS5Dongle · Сброс BT: PS 10с" })]),
-        el("div", { id: "easy-waiting-alerts", className: "easy-inline-alerts hidden" }),
+        el("div", { id: "easy-waiting-alerts", className: "easy-inline-alerts hidden", role: "status", "aria-live": "polite" }),
         el("div", { className: "btn-row wrap mt-xs" }, [demoBtn]), ]),
-      el("div", { id: "easy-usb-bt-banner", className: "easy-inline-alerts hidden" }),
+      el("div", { id: "easy-usb-bt-banner", className: "easy-inline-alerts hidden", role: "status", "aria-live": "polite" }),
       el("div", { className: "easy-svg-frame" }, [buildLiveDualSenseSvg()]), el("div", { className: "easy-trig-grid" }, [
         el("div", { className: "easy-trig-box" }, [el("div", { className: "easy-trig-head" }, [el("span", { textContent: "L2 (Прицел / Тормоз)" }), el("strong", { id: "easy-l2-pct", textContent: "0%" })]), el("progress", { id: "easy-l2-bar", max: "255", value: "0", "aria-label": "Ход курка L2" }), el("span", { id: "easy-l2-stop", className: "easy-stop-badge", textContent: "Свободен" })]),
         el("div", { className: "easy-trig-box" }, [el("div", { className: "easy-trig-head" }, [el("span", { textContent: "R2 (Спуск / Газ)" }), el("strong", { id: "easy-r2-pct", textContent: "0%" })]), el("progress", { id: "easy-r2-bar", max: "255", value: "0", "aria-label": "Ход курка R2" }), el("span", { id: "easy-r2-stop", className: "easy-stop-badge", textContent: "Свободен" })]),
@@ -624,17 +597,11 @@
       } else notify("Короткий безопасный импульс отправлен на DualSense!");
     }));
     const pgBtns = PLAYGROUND_BTNS.map(([sens, lbl]) => {
-      const b = el("button", { id: `easy-pg-${sens}`, type: "button",
-        className: sens === "stop" ? "btn btn-ghost btn-xs" : "btn btn-secondary btn-xs", "data-sensation": sens,
-        "aria-pressed": sens === "stop" ? undefined : "false", textContent: lbl,
-      });
+      const b = el("button", { id: `easy-pg-${sens}`, type: "button", className: sens === "stop" ? "btn btn-ghost btn-xs" : "btn btn-secondary btn-xs", "data-sensation": sens, "aria-pressed": sens === "stop" ? undefined : "false", textContent: lbl });
       b.addEventListener("click", safeBtn(b, async () => {
         const res = await api().apiJson("/api/easy/feel-playground", "POST", { sensation: sens });
         if (res && res.active === false && sens !== "stop") notify(reasonMsg(res.reason || "no_controller"), "warn");
-        else { state.playgroundActive = sens === "stop" ? null : sens;
-          updatePresetUi();
-          notify(sens === "stop" ? "Эффекты полигона остановлены." : `Эффект «${lbl}» активен на 6 сек (отпустите курок для сброса).`);
-        }
+        else { state.playgroundActive = sens === "stop" ? null : sens; updatePresetUi(); notify(sens === "stop" ? "Эффекты полигона остановлены." : `Эффект «${lbl}» активен на 6 сек (отпустите курок для сброса).`); }
       })); return b;
     });
     const pgDrawer = el("details", { id: "easy-playground-drawer", className: "add-drawer mt-sm" }, [
@@ -643,8 +610,7 @@
     const resetAutoBtn = el("button", { id: "easy-btn-return-auto", type: "button", className: "btn btn-ghost btn-xs", textContent: "Вернуть Авто" });
     resetAutoBtn.addEventListener("click", () => { state.preset = "auto"; state.customProOverride = false; state.restoredPreset = ""; updatePresetUi(); postEasyPreset({ preset: "auto" }); });
     const presetNotice = el("div", { id: "easy-preset-notice", className: "easy-inline-form hidden mb-sm" }, [el("span", { id: "easy-preset-notice-text", className: "badge badge-warn", textContent: "" }), resetAutoBtn]);
-    const r2DeferredNotice = el("p", { id: "easy-r2-deferred-notice", className: "easy-r2-notice hidden", role: "status", "aria-live": "polite",
-      textContent: "⏳ Курок R2 сейчас нажат — новый режим применится автоматически, как только вы его отпустите.", });
+    const r2DeferredNotice = el("p", { id: "easy-r2-deferred-notice", className: "easy-r2-notice hidden", role: "status", "aria-live": "polite", textContent: "⏳ Курок R2 сейчас нажат — новый режим применится автоматически, как только вы его отпустите." });
     const couchBtn = el("button", { id: "easy-btn-couch", type: "button", className: "btn btn-secondary", "aria-expanded": "false", "aria-controls": "easy-couch-panel", textContent: "🛋️ Управление с дивана (выкл)" });
     const chkChords = el("input", { id: "easy-chk-couch-chords", type: "checkbox", checked: false });
     const chkNav = el("input", { id: "easy-chk-couch-nav", type: "checkbox", checked: false });
@@ -771,43 +737,26 @@
   }
   async function refreshEasyStatus(forceConflicts = false) {
     const a = api(); if (state.mode !== "simple" || !a || typeof a.apiJson !== "function") return;
-    if (state.statusInFlight) {
-      if (forceConflicts) state.pendingForceConflicts = true;
-      return;
-    }
+    if (state.statusInFlight) { if (forceConflicts) state.pendingForceConflicts = true; return; }
     state.statusInFlight = true;
     try { applyStatusPayload(await a.apiJson(forceConflicts ? "/api/easy/status?force_conflicts=1" : "/api/easy/status")); } catch (_e) { /* tolerate unmounted /api/easy/status */ }
-    finally {
-      state.statusInFlight = false;
-      if (state.pendingForceConflicts) {
-        state.pendingForceConflicts = false;
-        refreshEasyStatus(true);
-      }
-    }
+    finally { state.statusInFlight = false; if (state.pendingForceConflicts) { state.pendingForceConflicts = false; refreshEasyStatus(true); } }
   }
   const startStatusPoll = () => { if (state.statusTimer === null) state.statusTimer = window.setInterval(() => { if (state.mode === "simple" && !document.hidden) refreshEasyStatus(); }, 3000); };
   const stopStatusPoll = () => { if (state.statusTimer !== null) { window.clearInterval(state.statusTimer); state.statusTimer = null; } };
   async function refreshEasyAll() {
     if (state.mode !== "simple") return;
-    state.loadedEasyOnce = true;
-    const root = $("easy-root");
-    if (root) root.setAttribute("aria-busy", "true");
+    state.loadedEasyOnce = true; const root = $("easy-root"); if (root) root.setAttribute("aria-busy", "true");
     try {
       const jobs = [refreshEasyStatus()];
       if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.refresh === "function") jobs.push(window.DSB_EASY_GAMES.refresh());
       await Promise.allSettled(jobs);
-    } finally {
-      if (root) root.setAttribute("aria-busy", "false");
-    }
+    } finally { if (root) root.setAttribute("aria-busy", "false"); }
   }
-  if (osLightMq && typeof osLightMq.addEventListener === "function") {
-    osLightMq.addEventListener("change", () => { if (state.themePref === "auto") setTheme("auto", false); });
-  }
+  if (osLightMq && typeof osLightMq.addEventListener === "function") osLightMq.addEventListener("change", () => { if (state.themePref === "auto") setTheme("auto", false); });
   window.DSB_EASY = {
     onSnapshot(snap) {
-      if (!snap) return;
-      syncProStandbyBtn(snap);
-      if (!$("easy-root")) return;
+      if (!snap) return; syncProStandbyBtn(snap); if (!$("easy-root")) return;
       if (snap.easy && typeof snap.easy === "object") applyEasyConfig(snap.easy, true);
       renderHeroFromSnapshot(snap); handleCouchGamepadNav(snap);
       const arb = snap.arbitration || {}, sig = `${arb.foreground_exe || ""}|${arb.active_game_id || ""}|${Boolean(snap.connected && !snap.is_mock)}`;
@@ -816,16 +765,13 @@
     },
     setMode, setTheme, setPresetLocal(preset) { if (PRESET_LBL[preset]) { state.preset = preset; updatePresetUi(); } },
     refresh: refreshEasyAll, refreshStatus: refreshEasyStatus,
-    getState: () => ({
-      mode: state.mode, theme: state.theme, themePref: state.themePref, preset: state.preset, triggerStrength: state.triggerStrength,
-      hapticsStrength: state.hapticsStrength, autoAdjust: state.autoAdjust, autostart: state.autostart,
-      chordsEnabled: state.chordsEnabled, couchNavEnabled: state.couchNavEnabled, demoActive: state.demoActive,
-      proDemoActive: state.proDemoActive, dongleCheckedAt: state.dongleCheckedAt,
-      dongleState: state.dongle.connection_kind || "none", gpFocusId: state.gpFocusEl ? state.gpFocusEl.id || state.gpFocusEl.tagName : null,
-    }),
+    getState: () => ({ mode: state.mode, theme: state.theme, themePref: state.themePref, preset: state.preset, triggerStrength: state.triggerStrength,
+      hapticsStrength: state.hapticsStrength, autoAdjust: state.autoAdjust, autostart: state.autostart, chordsEnabled: state.chordsEnabled,
+      couchNavEnabled: state.couchNavEnabled, demoActive: state.demoActive, proDemoActive: state.proDemoActive, dongleCheckedAt: state.dongleCheckedAt,
+      dongleState: state.dongle.connection_kind || "none", gpFocusId: state.gpFocusEl ? state.gpFocusEl.id || state.gpFocusEl.tagName : null }),
   };
-  window.addEventListener("blur", clearGpFocus);
-  window.addEventListener("hashchange", checkRecipeHash);
+  window.addEventListener("blur", clearGpFocus); window.addEventListener("hashchange", checkRecipeHash);
+  window.addEventListener("dsb:lang-change", () => { if ($("easy-root")) renderConflicts(); });
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearGpFocus(); else if (state.mode === "simple") refreshEasyStatus(); });
   const bootEasyUi = () => {
     mountTopbarControls(); mountEasyRoot(); mountProStandbyControl(); attachProTabTooltips();
@@ -833,6 +779,5 @@
     if (lastSnap) { syncProStandbyBtn(lastSnap); renderHeroFromSnapshot(lastSnap); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); }
     if (state.mode === "simple") { startStatusPoll(); refreshEasyAll(); }
   };
-  if (document.readyState === "interactive" || document.readyState === "complete") bootEasyUi();
-  else window.addEventListener("DOMContentLoaded", bootEasyUi);
+  if (document.readyState === "interactive" || document.readyState === "complete") bootEasyUi(); else window.addEventListener("DOMContentLoaded", bootEasyUi);
 })();

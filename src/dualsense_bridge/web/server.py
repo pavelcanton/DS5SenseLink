@@ -94,13 +94,21 @@ def validate_recording_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _serialize_telemetry_frame(snap: dict[str, Any], dsx: dsx_udp.DsxUdpServer | None) -> str:
-    """Serialize one telemetry broadcast frame once for fan-out across all WS clients."""
+def _dsx_stats_for(
+    eng: _eng.DualSenseWorkbenchEngine | None, dsx: dsx_udp.DsxUdpServer | None
+) -> dict[str, Any]:
+    if dsx is not None:
+        return dsx.get_stats()
+    ttl = eng.get_dsx_ttl_seconds() if (
+        eng is not None and hasattr(eng, "get_dsx_ttl_seconds")) else 5.0
+    return {"running": False, "ttl_seconds": ttl, "sticky_ttl": ttl == 0.0}
+def _serialize_telemetry_frame(
+    snap: dict[str, Any], dsx: dsx_udp.DsxUdpServer | None,
+    eng: _eng.DualSenseWorkbenchEngine | None = None,
+) -> str:
     data = dict(snap)
-    data["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
+    data["dsx_udp"] = _dsx_stats_for(eng, dsx)
     return json.dumps({"type": "telemetry", "data": data}, separators=(",", ":"), allow_nan=False)
-
-
 async def _close_ws(
     ws: web.WebSocketResponse, *, code: WSCloseCode = WSCloseCode.GOING_AWAY,
     message: bytes = b"Server shutdown", close_timeout: float = _WS_CLOSE_TIMEOUT_S,
@@ -115,8 +123,6 @@ async def _close_ws(
             if isinstance(transport, asyncio.WriteTransport):
                 transport.abort()
             transport.close()
-
-
 @dataclasses.dataclass(slots=True)
 class _WsClientSlot:
     """Per-client 1-slot coalescing writer state for non-blocking WS fan-out."""
@@ -242,7 +248,7 @@ class _WsBroadcaster:
         if not targets:
             return
         try:
-            payload = _serialize_telemetry_frame(snap, self._dsx)
+            payload = _serialize_telemetry_frame(snap, self._dsx, self._engine)
         except Exception as exc:
             _LOGGER.warning("Skipping telemetry WS frame: %s", _hu.sanitize_error_message(exc))
             return
@@ -373,18 +379,15 @@ def _static_handler(filename: str | None = None) -> _RouteHandler:
 
 
 async def _handle_state(request: web.Request) -> web.Response:
-    dsx = request.app.get(APP_DSX_KEY)
+    eng, dsx = _eng_of(request), request.app.get(APP_DSX_KEY)
     try:
-        snap = await asyncio.to_thread(_eng_of(request).get_snapshot)
+        snap = await asyncio.to_thread(eng.get_snapshot)
     except (OSError, RuntimeError) as exc:
         return _hu.error_response_for(exc, status=503)
-    snap["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
+    snap["dsx_udp"] = _dsx_stats_for(eng, dsx)
     snap["csrf_token"] = request.app[_hu.APP_CSRF_TOKEN_KEY]
     return _hu.strict_json_response(
-        {"ok": True, "data": snap}, headers={"Cache-Control": "no-store"}
-    )
-
-
+        {"ok": True, "data": snap}, headers={"Cache-Control": "no-store"})
 @_api_route
 async def _handle_shutdown(request: web.Request) -> Any:
     await _hu.require_empty_json_object(request)
@@ -393,8 +396,6 @@ async def _handle_shutdown(request: web.Request) -> Any:
         return _hu.error_json("Graceful shutdown is not enabled", status=503)
     asyncio.get_running_loop().call_soon(hook.callback)
     return {"shutting_down": True}
-
-
 @_api_route
 async def _handle_doctor(request: web.Request) -> dict[str, Any]:
     eng, dsx = _eng_of(request), request.app.get(APP_DSX_KEY)
@@ -581,7 +582,7 @@ async def _ws_session_body(
 ) -> None:
     snap = await asyncio.to_thread(eng.get_snapshot)
     try:
-        initial_payload: str | None = _serialize_telemetry_frame(snap, dsx)
+        initial_payload: str | None = _serialize_telemetry_frame(snap, dsx, eng)
     except Exception as exc:
         _LOGGER.warning("Skipping initial telemetry WS frame: %s", _hu.sanitize_error_message(exc))
         initial_payload = None
