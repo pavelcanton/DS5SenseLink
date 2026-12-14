@@ -325,6 +325,8 @@ def _snapshot_and_swap_v1_locked(
         if eff_staging:
             _copy_regular_tree_safe(stage_dir, tx_dir / "old_staging")
     _record_swap_ctx(tx_ctx, target_root, tx_dir, eff_staging, game_id, snap_rels)
+    v1_marker = tx_dir / "v1_uninstalling.flag"
+    v1_marker.write_text(safe_id, encoding="utf-8")
     _remove_live_commit_marker(backup_dir)
     rollback_fn(
         target_root, backup_dir / "files", plan.direct_created, plan.direct_backed_up,
@@ -334,6 +336,8 @@ def _snapshot_and_swap_v1_locked(
         plan, backup_copy_fn=_backup_existing_target, write_json=write_json, is_sym=is_sym
     )
     rmtree_fn(backup_dir)
+    with contextlib.suppress(OSError):
+        v1_marker.unlink()
     return snap_rels, eff_staging, True
 
 
@@ -788,7 +792,7 @@ def _cleanup_v2_pending_created_files(
         raise ValueError(f"Pending install marker mod_id mismatch for mod {safe_id!r}")
     if safe_resolve_manifest_target_dir(data.get("target_dir")) != safe_target:
         raise ValueError(f"Pending install marker target_dir mismatch for mod {safe_id!r}")
-    planned = data.get("planned_files", [])
+    planned = data.get("planned_created_files", [])
     if not isinstance(planned, list) or len(planned) > MAX_ZIP_FILES:
         return
     for raw_rel in reversed(planned):
@@ -861,8 +865,9 @@ def _restore_peer_snapshots_locked(
                 f"Missing or unsafe install_manifest.json in peer snapshot {safe_peer!r}"
             )
         live_peer_dir = _safe_child_dir(installer._backup_root, safe_peer, "backup")
-        if live_peer_dir.exists():
-            rmtree_fn(live_peer_dir)
+        if not live_peer_dir.exists():
+            continue
+        rmtree_fn(live_peer_dir)
         _copy_regular_tree_safe(
             peer_snap, live_peer_dir, exclude_root_names=("install_manifest.json",)
         )
@@ -887,8 +892,12 @@ def restore_update_snapshot_locked(
         target_root, extra_blocked_roots=(installer._staging_root, installer._backup_root)
     )
     backup_dir = _safe_child_dir(installer._backup_root, safe_id, "backup")
+    v1_marker = tx_dir / "v1_uninstalling.flag"
+    if is_sym(v1_marker):
+        raise ValueError(f"Refusing symlink/junction v1 phase marker for mod {safe_id!r}")
     if backup_dir.exists():
-        _rollback_live_v2_state_locked(safe_id, backup_dir, safe_target, is_sym)
+        if not v1_marker.exists():
+            _rollback_live_v2_state_locked(safe_id, backup_dir, safe_target, is_sym)
         rmtree_fn(backup_dir)
     _restore_peer_snapshots_locked(installer, tx_dir, tx_resolved, is_sym, rmtree_fn)
     _copy_regular_tree_safe(old_backup, backup_dir, exclude_root_names=("install_manifest.json",))

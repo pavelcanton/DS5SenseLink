@@ -226,19 +226,40 @@ def verify_orphan_backup_affinity_locked(
             )
 
 
-def prepare_install_backup_dir_locked(
+def _compute_planned_created_files(
     safe_id: str,
     target_root: pathlib.Path,
-    zip_fh: BinaryIO,
-    backup_dir: pathlib.Path,
-    backup_files_dir: pathlib.Path,
-    manifest_path: pathlib.Path,
-    *,
-    max_uncompressed_bytes: int,
+    members: Sequence[tuple[zipfile.ZipInfo, pathlib.Path]],
+    preserved: dict[str, pathlib.Path],
+    pending_path: pathlib.Path,
+    read_manifest_fn: Callable[[pathlib.Path, str], dict[str, object]],
+) -> list[str]:
+    prior_created: set[str] = set()
+    if pending_path.is_file():
+        prev_data = read_manifest_fn(pending_path, f"pending install marker for {safe_id!r}")
+        raw_prev = prev_data.get("planned_created_files", [])
+        if isinstance(raw_prev, list):
+            prior_created = {p.casefold() for p in raw_prev if isinstance(p, str)}
+    planned_created: list[str] = []
+    for _info, rel in members:
+        rel_posix = rel.as_posix()
+        fold = rel_posix.casefold()
+        if fold in preserved:
+            continue
+        if (
+            fold in prior_created
+            or not _resolve_within_root(target_root, rel, "Plan created check").exists()
+        ):
+            planned_created.append(rel_posix)
+    return planned_created
+
+
+def prepare_install_backup_dir_locked(
+    safe_id: str, target_root: pathlib.Path, zip_fh: BinaryIO, backup_dir: pathlib.Path,
+    backup_files_dir: pathlib.Path, manifest_path: pathlib.Path, *, max_uncompressed_bytes: int,
     inspect_fn: Callable[..., list[tuple[zipfile.ZipInfo, pathlib.Path]]],
     collect_preserved_fn: Callable[[pathlib.Path, pathlib.Path], dict[str, pathlib.Path]],
-    is_sym: Callable[[pathlib.Path], bool],
-    rmtree_fn: Callable[[pathlib.Path], None],
+    is_sym: Callable[[pathlib.Path], bool], rmtree_fn: Callable[[pathlib.Path], None],
     write_json: Callable[[pathlib.Path, dict[str, Any]], None],
     read_manifest_fn: Callable[[pathlib.Path, str], dict[str, object]],
 ) -> tuple[dict[str, pathlib.Path], pathlib.Path]:
@@ -260,12 +281,20 @@ def prepare_install_backup_dir_locked(
             safe_id, target_root, backup_dir, preserved, zip_folds,
             is_sym=is_sym, read_manifest_fn=read_manifest_fn,
         )
-        if not preserved:
-            rmtree_fn(backup_dir)
+    planned_created = _compute_planned_created_files(
+        safe_id, target_root, members, preserved, pending_path, read_manifest_fn
+    )
+    if backup_dir.exists() and not preserved:
+        rmtree_fn(backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
     write_json(
         pending_path,
-        {"mod_id": safe_id, "target_dir": str(target_root), "planned_files": planned_files},
+        {
+            "mod_id": safe_id,
+            "target_dir": str(target_root),
+            "planned_files": planned_files,
+            "planned_created_files": planned_created,
+        },
     )
     return preserved, pending_path
 

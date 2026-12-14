@@ -282,6 +282,43 @@ def test_bug_001_non_lifo_overlapping_update_and_reinstall_handoff(
     assert (tmp_path / "bk_c" / "mod_a" / "files" / "shared.dll").read_bytes() == b"VANILLA_C0"
     assert (game_c / "shared.dll").read_bytes() == b"B1_C"
 
+    # Case D: Swap-phase WinError 32 on exclusive mod_a file MUST NOT overwrite peer mod_b live file
+    game_d = tmp_path / "game_d"
+    game_d.mkdir()
+    (game_d / "shared.dll").write_bytes(b"VANILLA_D0")
+    inst_d = ModInstaller(staging_root=tmp_path / "st_d", backup_root=tmp_path / "bk_d")
+    inst_d.stage_local_zip(
+        "mod_a", "a1.zip", _make_zip_bytes({"shared.dll": b"A1_D", "a_locked.dll": b"A1_LOCKED"})
+    )
+    inst_d.stage_local_zip("mod_b", "b1.zip", _make_zip_bytes({"shared.dll": b"MOD_B_LIVE_D"}))
+    inst_d.install_staged_zip("mod_a", game_d, version="1.0", game_id="rdr2")
+    inst_d.install_staged_zip("mod_b", game_d, version="1.0", game_id="rdr2")
+    inst_d.stage_local_zip("mod_a", "a2.zip", _make_zip_bytes({"shared.dll": b"A2_D"}))
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    # FILE_SHARE_READ (0x1): snapshot open('rb') succeeds, then rollback unlink raises WinError 32
+    h_share_read = k32.CreateFileW(
+        str(game_d / "a_locked.dll"), _GENERIC_READ, 1, None, _OPEN_EXISTING,
+        _FILE_ATTRIBUTE_NORMAL, None,
+    )
+    assert h_share_read is not None and h_share_read != _INVALID_HANDLE_VALUE
+    try:
+        with pytest.raises(PermissionError):
+            asyncio.run(inst_d.atomic_reinstall_staged_zip("mod_a", game_d, version="2.0"))
+    finally:
+        k32.CloseHandle(h_share_read)
+    inst_d.recover_orphaned_updates()
+    assert (game_d / "shared.dll").read_bytes() == b"MOD_B_LIVE_D"
+    assert (game_d / "a_locked.dll").read_bytes() == b"A1_LOCKED"
+    health_d = inst_d.verify_installed_health("mod_b")
+    assert len(health_d) == 1 and health_d[0].healthy is True
+
 
 # =============================================================================
 # BUG-002: restore_update_snapshot_locked restores v2 backups before deleting backup_dir
@@ -298,6 +335,8 @@ def test_bug_002_restore_update_snapshot_preserves_and_restores_v2_vanilla_backu
     game_a.mkdir()
     (game_a / "v1_file.dll").write_bytes(b"VANILLA_1")
     (game_a / "v2_file.dll").write_bytes(b"VANILLA_2")
+    (game_a / "v2_untouched_vanilla.dll").write_bytes(b"UNTOUCHED_VANILLA")
+    (game_a / "peer_shared.dll").write_bytes(b"PEER_MOD_LIVE")
     st_a, bk_a = tmp_path / "st_a", tmp_path / "bk_a"
     inst_a = ModInstaller(staging_root=st_a, backup_root=bk_a)
     inst_a.stage_local_zip("mod_a", "v1.zip", _make_zip_bytes({"v1_file.dll": b"MOD_V1"}))
@@ -312,7 +351,13 @@ def test_bug_002_restore_update_snapshot_preserves_and_restores_v2_vanilla_backu
             {
                 "mod_id": "mod_a",
                 "target_dir": str(game_a.resolve()),
-                "planned_files": ["v2_file.dll", "v2_new.dll"],
+                "planned_files": [
+                    "v2_file.dll",
+                    "v2_new.dll",
+                    "v2_untouched_vanilla.dll",
+                    "peer_shared.dll",
+                ],
+                "planned_created_files": ["v2_new.dll"],
             }
         ),
         encoding="utf-8",
@@ -324,10 +369,39 @@ def test_bug_002_restore_update_snapshot_preserves_and_restores_v2_vanilla_backu
     assert [m["mod_id"] for m in restarted_a.list_installed()] == ["mod_a"]
     assert (game_a / "v2_file.dll").read_bytes() == b"VANILLA_2"
     assert not (game_a / "v2_new.dll").exists()
+    assert (game_a / "v2_untouched_vanilla.dll").read_bytes() == b"UNTOUCHED_VANILLA"
+    assert (game_a / "peer_shared.dll").read_bytes() == b"PEER_MOD_LIVE"
     assert (game_a / "v1_file.dll").read_bytes() == b"MOD_V1"
     restarted_a.uninstall_mod("mod_a")
     assert (game_a / "v1_file.dll").read_bytes() == b"VANILLA_1"
     assert (game_a / "v2_file.dll").read_bytes() == b"VANILLA_2"
+
+    # Case A2: Real prepare_install_backup_dir_locked + WinError 32 on member 1 preserves untouched
+    game_a2 = tmp_path / "game_a2"
+    game_a2.mkdir()
+    (game_a2 / "v1.dll").write_bytes(b"V1_ORIG")
+    (game_a2 / "v2_first.dll").write_bytes(b"V2_FIRST_ORIG")
+    (game_a2 / "v2_second_unreached.dll").write_bytes(b"V2_SECOND_UNREACHED")
+    inst_a2 = ModInstaller(staging_root=tmp_path / "st_a2", backup_root=tmp_path / "bk_a2")
+    inst_a2.stage_local_zip("mod_a", "v1.zip", _make_zip_bytes({"v1.dll": b"V1_MOD"}))
+    inst_a2.install_staged_zip("mod_a", game_a2, version="1.0", game_id="rdr2")
+    inst_a2.stage_local_zip(
+        "mod_a",
+        "v2.zip",
+        _make_zip_bytes(
+            {
+                "v2_first.dll": b"V2_FIRST_MOD",
+                "v2_second_unreached.dll": b"V2_SECOND_MOD",
+                "v2_brand_new.dll": b"V2_NEW",
+            }
+        ),
+    )
+    with _hold_exclusive_win32_lock(game_a2 / "v2_first.dll"), pytest.raises(PermissionError):
+        asyncio.run(inst_a2.atomic_reinstall_staged_zip("mod_a", game_a2, version="2.0"))
+    inst_a2.recover_orphaned_updates()
+    assert (game_a2 / "v2_second_unreached.dll").read_bytes() == b"V2_SECOND_UNREACHED"
+    assert (game_a2 / "v2_first.dll").read_bytes() == b"V2_FIRST_ORIG"
+    assert not (game_a2 / "v2_brand_new.dll").exists()
 
     # Case B: Synthetic mid-v2 crash without pending_install.json + WinError 32 lock guard
     game_b = tmp_path / "game_b"
@@ -929,6 +1003,8 @@ def test_sec_019_manifest_target_dir_rejects_unc_and_device_paths_before_resolve
         {"mod_id": "m_drvrel", "target_dir": "C:drive_relative_game", "install_seq": 6},
         {"mod_id": "m_ads", "target_dir": str(game_dir) + ":stream", "install_seq": 7},
         {"mod_id": "m_ctrl", "target_dir": str(game_dir) + "\x00evil", "install_seq": 8},
+        {"mod_id": "m_unc_bs", "target_dir": r"\\unc-probe.invalid\share\game", "install_seq": 9},
+        {"mod_id": "m_unc_fs", "target_dir": "//unc-probe.invalid/share/game", "install_seq": 10},
     ]
 
     prof = cProfile.Profile()

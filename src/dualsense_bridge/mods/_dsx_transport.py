@@ -164,7 +164,15 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
                 loop = self._worker_loop
             if not self._active or _transport_is_closing(transport):
                 continue
-            reply = self._server.handle_datagram(data, addr)
+            try:
+                reply = self._server.handle_datagram(data, addr)
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Unhandled DSX UDP datagram error from %s: %s",
+                    _format_peer(addr),
+                    scrub_windows_paths(str(exc)),
+                )
+                continue
             if reply is None or _transport_is_closing(transport):
                 continue
             if loop is not None and not loop.is_closed() and loop.is_running():
