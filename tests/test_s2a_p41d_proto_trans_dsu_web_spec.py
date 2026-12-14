@@ -844,6 +844,33 @@ def test_sec016_http_error_sanitizer_scrubs_windows_and_unc_paths_before_env_pii
 
         prefixed_ph = sanitize_error_message(ValueError("password=<path>realSecretPass"))
         assert "realSecretPass" not in prefixed_ph and "<redacted>" in prefixed_ph
+
+        # Spaced Windows/UNC/Unicode paths before prose colons MUST scrub full path cleanly
+        for raw_colon, exp_colon in (
+            (
+                r"Cannot open C:\Users\AliceGamerSec016\Private Folder: access denied",
+                "Cannot open <path>: access denied",
+            ),
+            (
+                r"Failed to load C:\Users\AliceGamerSec016\My Profiles\My Secret Profile.json: "
+                "invalid JSON",
+                "Failed to load <path>: invalid JSON",
+            ),
+            (
+                "Ошибка чтения C:\\Users\\Иван Петров\\AppData\\Local\\DS5SenseLink"
+                "\\profiles\\мой профиль.json: доступ запрещён",
+                "Ошибка чтения <path>: доступ запрещён",
+            ),
+            (
+                r"Error reading \\MyServer\Shared Docs\Quarterly Report.pdf: timeout",
+                "Error reading <path>: timeout",
+            ),
+            (
+                r"Refusing scan C:\Program Files: protected",
+                "Refusing scan <path>: protected",
+            ),
+        ):
+            assert sanitize_error_message(ValueError(raw_colon)) == exp_colon
     finally:
         if orig_user is None:
             os.environ.pop("USERNAME", None)

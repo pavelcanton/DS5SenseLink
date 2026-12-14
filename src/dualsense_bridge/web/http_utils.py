@@ -50,12 +50,15 @@ _CSP_POLICY = (
 )
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), hid=()"
 
+_REDACTED_KEY_NAMES = (
+    r"x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
+    r"|serial_number|serial|mac_address|mac|token|password|secret"
+)
 _AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)[ \t]++[^\s'\",;)]++")
 _SECRET_KV_RE = re.compile(
-    r"(?i)(['\"]?+\b(?:x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
-    r"|serial_number|serial|mac_address|mac|token|password|secret)\b['\"]?+"
-    r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+"
-    r"(?:<(?:path|redacted|mac|ip|user|host|email)>(?=[^\s'\",;&})>]))?+"
+    rf"(?i)(['\"]?+\b(?:{_REDACTED_KEY_NAMES})\b['\"]?+[ \t]*+[:=][ \t]*+)"
+    r"(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+"
+    r"(?:<(?:path|redacted|mac|ip|user|host|email)>(?=[^\s'\",;&})>]))*+"
     r"(?!<(?:path|redacted|mac|ip|user|host|email)>(?=$|[\s'\",;&})>]))[^\s'\",;&})>]++)"
 )
 MOCK_STATE_LOCK = threading.Lock()
@@ -63,8 +66,9 @@ _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
 _URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
 _WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"
 _WIN_STOP = (
-    r"(?![^\r\n,;:|<>?*\s\\/=]*+(?:[:=]|[ \t]++[:=])"
-    r"|[(\[{'\"]*+(?i:Bearer|Basic)[ \t])"
+    r"(?![A-Za-z]:|[A-Za-z][A-Za-z0-9+.-]*+://|[\{\[]['\"]"
+    rf"|[(\[\{{'\"]*+(?:(?i:{_REDACTED_KEY_NAMES})\b['\"]?+[ \t]*+[:=]"
+    r"|(?i:Bearer|Basic)[ \t]|[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){4}\b))"
 )
 _WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++{_WIN_STOP}{_WIN_SEG})*+"
 _POSIX_WORD = r"(?:[A-Za-z0-9._-]++|'(?=[A-Za-z0-9._-]))++"
@@ -203,8 +207,6 @@ def sanitize_error_message(exc: BaseException, *, default: str = "Invalid reques
 def _single_header(request: web.Request, name: str) -> tuple[str | None, bool]:
     values = request.headers.getall(name, [])
     return (None, True) if len(values) > 1 else ((values[0] if values else None), False)
-
-
 def _parse_local_host_port(host_header: str | None) -> tuple[bool, int | None]:
     if not host_header or any(ch in host_header for ch in "\r\n\t "):
         return False, None
@@ -216,26 +218,18 @@ def _parse_local_host_port(host_header: str | None) -> tuple[bool, int | None]:
         return True, None
     port = int(port_str)
     return (True, port) if 1 <= port <= 65535 else (False, None)
-
-
 def _is_local_host(host_header: str | None) -> bool:
     ok, _port = _parse_local_host_port(host_header)
     return ok
-
-
 def _socket_server_port(request: web.Request) -> int | None:
     if request.transport is not None:
         sockname: Any = request.transport.get_extra_info("sockname")
         if isinstance(sockname, tuple) and len(sockname) >= 2 and isinstance(sockname[1], int):
             return sockname[1]
     return None
-
-
 def _expected_server_port(request: web.Request) -> int | None:
     sock_port = _socket_server_port(request)
     return sock_port if sock_port is not None else request.url.port
-
-
 def _request_scheme(request: web.Request) -> str:
     if request.transport is None:
         return (request.scheme or "http").lower()

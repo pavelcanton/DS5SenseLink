@@ -167,8 +167,6 @@ def _validate_host_and_port(host: str, port: int, allow_non_loopback: bool) -> t
     if port == DSU_FORBIDDEN_PORT:
         raise ValueError(f"Port {DSU_FORBIDDEN_PORT} is forbidden (reserved for RuDesktop)")
     return clean_host, port
-
-
 def _validate_server_config(
     host: str, port: int, allow_non_loopback: bool, max_clients: int, client_ttl_s: float,
     max_clients_per_ip: int | None = None,
@@ -195,8 +193,6 @@ def _validate_server_config(
             raise ValueError(f"max_clients_per_ip must be in [1, {max_clients}]")
         per_ip = max_clients_per_ip
     return clean_host, clean_port, max_clients, ttl, per_ip
-
-
 def _safe_f32(value: float) -> float:
     if not math.isfinite(value):
         return 0.0
@@ -236,10 +232,7 @@ def _close_transport_safely(
             transport.close()
             return False
         loop.call_soon_threadsafe(transport.close)
-        if loop.is_running():
-            return True
-        _close_raw_socket(transport)
-        return False
+        return True
     except RuntimeError:
         _close_raw_socket(transport)
         return False
@@ -247,10 +240,12 @@ def _wait_foreign_close(
     transport: asyncio.DatagramTransport, old_loop: asyncio.AbstractEventLoop,
     sync_evt: threading.Event, timeout_s: float,
 ) -> None:
-    deadline = time.monotonic() + timeout_s
+    deadline, stopped_polls = time.monotonic() + timeout_s, 0
+    is_closed = getattr(old_loop, "is_closed", None)
     while not sync_evt.is_set():
         remaining = deadline - time.monotonic()
-        if remaining <= 0.0 or not old_loop.is_running():
+        stopped_polls = 0 if old_loop.is_running() else stopped_polls + 1
+        if remaining <= 0.0 or (callable(is_closed) and is_closed()) or stopped_polls >= 3:
             _close_raw_socket(transport)
             return
         sync_evt.wait(min(0.02, remaining))
@@ -480,6 +475,8 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
         transport, self._transport = self._transport, None
         if exc is not None:
             logger.debug("DSU UDP transport closed with error: %s", exc)
+        if transport is not None:
+            _close_raw_socket(transport)
         self._server._on_transport_closed(transport)
         if self._closed_event is not None:
             self._closed_event.set()
@@ -647,6 +644,8 @@ class DsuMotionServer:
         for evt in pending:
             if not evt.is_set():
                 await asyncio.to_thread(evt.wait, _TRANSPORT_CLOSE_TIMEOUT_S)
+                if not evt.is_set():
+                    self._finish_close_event(evt)
     def _publish_or_invalidate(
         self, my_gen: int, tx: asyncio.DatagramTransport, proto: _DsuDatagramProtocol,
         loop: asyncio.AbstractEventLoop, b_host: str, b_port: int,
