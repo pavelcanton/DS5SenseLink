@@ -106,18 +106,18 @@ def _reject_forbidden_keys(mapping: Mapping[str, Any], *, label: str) -> None:
         if depth > 16 or visited > 4096:
             raise ValueError(f"{label} nesting or size exceeds safety cap")
         visited += 1
-        if isinstance(cur, Mapping):
-            for raw_k, val in cur.items():
-                if not isinstance(raw_k, str):
-                    raise ValueError(f"{label} keys must be strings")
-                if _is_forbidden_key(raw_k):
-                    raise ValueError(f"Refusing forbidden secret or PII key in {label}: {raw_k!r}")
-                if isinstance(val, (Mapping, list, tuple)):
-                    stack.append((val, depth + 1))
-        elif isinstance(cur, (list, tuple)):
-            for item in cur:
-                if isinstance(item, (Mapping, list, tuple)):
-                    stack.append((item, depth + 1))
+        if isinstance(cur, (list, tuple)):
+            stack.extend((it, depth + 1) for it in cur if isinstance(it, (Mapping, list, tuple)))
+            continue
+        if not isinstance(cur, Mapping):
+            continue
+        for raw_k, val in cur.items():
+            if not isinstance(raw_k, str):
+                raise ValueError(f"{label} keys must be strings")
+            if _is_forbidden_key(raw_k):
+                raise ValueError(f"Refusing forbidden secret or PII key in {label}: {raw_k!r}")
+            if isinstance(val, (Mapping, list, tuple)):
+                stack.append((val, depth + 1))
 
 
 def _default_connection_policy_dict() -> dict[str, Any]:
@@ -572,7 +572,7 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
 
 
 def apply_pro_settings_live(
-    engine: Any, doc: Mapping[str, Any], *, select_default: bool = True
+    engine: Any, doc: Mapping[str, Any], *, select_default: bool = True, flush: bool = True
 ) -> None:
     """Apply validated Pro subsystem configs + optional default_profile_id into live engine."""
     _apply_haptics_and_mic(engine, doc)
@@ -591,10 +591,11 @@ def apply_pro_settings_live(
                     engine._default_profile_id = prof.id
                     engine._fw3.sync_primary_slot_profile(prof.id)
                     engine._sync_profile_haptics_dsp(prof)
-    tx = getattr(engine, "_transport", None)
-    flush_safe = getattr(engine, "_flush_output_safe", None)
-    if tx is not None and getattr(tx, "is_connected", False) and callable(flush_safe):
-        flush_safe(note="pro_settings_live")
+    if flush:
+        tx = getattr(engine, "_transport", None)
+        flush_safe = getattr(engine, "_flush_output_safe", None)
+        if tx is not None and getattr(tx, "is_connected", False) and callable(flush_safe):
+            flush_safe(note="pro_settings_live")
 
 
 def hydrate_pro_settings(engine: Any) -> dict[str, Any]:

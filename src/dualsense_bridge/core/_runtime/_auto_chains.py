@@ -335,7 +335,9 @@ class AutoAutomationChains:
             return None
         if (
             active_game is not None and owned and st.paused
-            and st.pause_reason in ("idle", "auto", "native_usb_yield")
+            and st.pause_reason in (
+                "idle", "auto", "native_usb_yield", "native_bt_yield", "direct_hid_mod_yield"
+            )
         ):
             lh.set_paused(False, reason="")
             _pe.reconcile_engine_live_haptics_pause_locked(self._engine)

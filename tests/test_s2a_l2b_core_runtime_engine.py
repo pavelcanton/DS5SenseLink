@@ -731,10 +731,32 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     assert eng_ml._arbiter.resolve().label == "easy:fps"
     assert eng_ml._fw2.get_led_effects_status()["config"]["mode"] == "battery"
 
+    # Partial merge updating 'default' profile refreshes DEFAULT in-place without popping MANUAL_LAB
+    upd_def_m = ProfileConfigModel(
+        id="default",
+        name="Default Merge",
+        lightbar_rgb=(44, 55, 66),
+        haptics_dsp={"haptics_gain": 2.5},
+    ).model_dump(mode="json")
+    svc_ml.import_bundle(
+        {"schema_version": 1, "kind": _cb.BACKUP_KIND, "profiles": [upd_def_m]},
+        mode="merge",
+        dry_run=False,
+    )
+    assert eng_ml._arbiter.resolve().active_source == "MANUAL_LAB"
+    assert eng_ml._arbiter.resolve().label == "easy:fps"
+    assert eng_ml._arbiter._slots["DEFAULT"].command.lightbar_rgb == (44, 55, 66)
+
+    # Set Easy live haptics gain to 0.8 (50%) and confirm rollback preserves 0.8 & 0 trigger-off TX
+    ctrl_ml.apply_preset("fps", haptics_strength_pct=50, now=2.0)
+    assert eng_ml._audio.haptics_config.haptics_gain == pytest.approx(0.8)
+
+    rb_start_idx = [0]
+
     def _boom_easy_write(*_args: Any, **_kwargs: Any) -> None:
+        rb_start_idx[0] = len(tx_ml.sent_reports)
         raise OSError("simulated easy_prefs write failure")
 
-    tx_before_rb = len(tx_ml.sent_reports)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_eprefs.EasyPrefsStore, "_write_doc_locked", _boom_easy_write)
         with pytest.raises(OSError, match="simulated easy_prefs"):
@@ -745,7 +767,13 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
             )
     assert eng_ml._arbiter.resolve().active_source == "MANUAL_LAB"
     assert eng_ml._arbiter.resolve().label == "easy:fps"
-    assert len(tx_ml.sent_reports) > tx_before_rb
+    assert eng_ml._audio.haptics_config.haptics_gain == pytest.approx(0.8)
+    new_rb_reports = tx_ml.sent_reports[rb_start_idx[0]:]
+    assert len(new_rb_reports) >= 1
+    assert all(
+        rep.command.right_trigger is not None and rep.command.right_trigger.mode != "off"
+        for rep in new_rb_reports
+    )
 
     # (11) Transitioning from 'eco' -> 'fps' via replace/merge honors imported power_guardian
     eng_eco, _ = _make_engine(tmp_path / "b11_eco")
@@ -1514,8 +1542,57 @@ def test_concurrency_021_dock_sleep_exit_respects_yield_and_manual_pause(
         assert len(usb_tx.sent) == tx_before
         assert eng_usb._live_haptics.get_status().paused is True
         assert eng_usb._live_haptics.get_status().pause_reason == "system_suspend"
+        # Headphones transition while suspended must emit 0 USB HID TX
+        _pe.handle_engine_fw2_side_effects(
+            eng_usb, usb_tx, InputState(headphones_connected=True), _pe.Fw2TickEffect(
+                False, False, False, False
+            )
+        )
+        assert len(usb_tx.sent) == tx_before
+        # set_manual_pause(True) while already suspended emits 0 redundant disarm TX
+        eng_usb.set_manual_pause(True)
+        assert len(usb_tx.sent) == tx_before
+        eng_usb.set_manual_pause(False)
     finally:
         eng_usb.stop_live_haptics()
+
+    # Lattice 6: start_live_haptics('auto') during suspend/dock emits 0 USB TX & pre-pauses worker
+    usb_tx2 = _FakePhysicalTransport("usb", connected=True)
+    eng_usb2 = DualSenseWorkbenchEngine(
+        usb_tx2, profile_dir=tmp_path / "usb_sus_start", explicit_mock=False
+    )
+    paused_at_start: list[tuple[bool, str]] = []
+    orig_lh_start = eng_usb2._live_haptics.start
+
+    def _spy_start(**kw: Any) -> LiveHapticsStatus:
+        pre = eng_usb2._live_haptics.get_status()
+        paused_at_start.append((pre.paused, pre.pause_reason))
+        return orig_lh_start(**kw)
+
+    try:
+        _pe.apply_engine_suspend(eng_usb2)
+        tx_after_sus = len(usb_tx2.sent)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(eng_usb2._live_haptics, "start", _spy_start)
+            st_s = eng_usb2.start_live_haptics("auto")
+        assert len(usb_tx2.sent) == tx_after_sus
+        assert paused_at_start == [(True, "system_suspend")]
+        assert st_s.paused is True and st_s.pause_reason == "system_suspend"
+        # Dock sleep headphones toggle must also emit 0 USB TX
+        _pe.apply_engine_resume(eng_usb2)
+        eng_usb2._fw2._dock_sleep._active = True
+        eff_dk = _pe.Fw2TickEffect(
+            False, False, False, False, dock_sleep_active=True, dock_sleep_changed=True
+        )
+        tx_before_dk = len(usb_tx2.sent)
+        _pe.handle_engine_fw2_side_effects(
+            eng_usb2, usb_tx2, InputState(headphones_connected=True), eff_dk
+        )
+        assert len(usb_tx2.sent) == tx_before_dk
+        assert eng_usb2._live_haptics.get_status().paused is True
+        assert eng_usb2._live_haptics.get_status().pause_reason == "dock_sleep"
+    finally:
+        eng_usb2.stop_live_haptics()
 
     # Stopped live_haptics resume clears stale system_suspend status cleanly
     eng_stop, _ = _make_engine(tmp_path / "stop_sus")

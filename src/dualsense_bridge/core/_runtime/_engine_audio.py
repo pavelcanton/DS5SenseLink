@@ -333,7 +333,9 @@ class EngineAudioCoordinator:
         if callable(setter):
             with contextlib.suppress(Exception):
                 setter(bool(headphones_connected))
-        if connection_mode == "usb" and not yield_active and live_haptics.get_status().running:
+        st = live_haptics.get_status()
+        suppressed = yield_active or (is_yielding is not None and is_yielding())
+        if connection_mode == "usb" and not suppressed and st.running and not st.paused:
             self.mute_usb_speaker_for_haptics(
                 transport, connection_mode=connection_mode, yield_active=yield_active,
                 is_yielding=is_yielding, flush_lock=flush_lock,

@@ -441,6 +441,21 @@ _ENGINE_REASSIGNABLE_REASONS: frozenset[str] = (
 )
 
 
+def is_engine_tx_suppressed(engine: Any) -> bool:
+    """Return True when USB/HID TX must be suppressed (yield, manual_pause, suspend, dock)."""
+    pol = getattr(engine, "_policy", None)
+    if pol is not None:
+        is_y = getattr(pol, "is_yielding", None)
+        if (callable(is_y) and is_y()) or getattr(pol, "yield_active", False):
+            return True
+        if getattr(pol, "manual_pause", False):
+            return True
+    if getattr(engine, "_suspended", False):
+        return True
+    fw2 = getattr(engine, "_fw2", None)
+    return bool(fw2 is not None and getattr(fw2, "dock_sleep_active", False))
+
+
 def _desired_engine_pause_reason(
     engine: Any,
     pol: Any,
@@ -768,9 +783,15 @@ def push_secondary_dsu_slots(
 def handle_engine_fw2_side_effects(
     engine: Any, tx: Any, inp: InputState, effect: Any
 ) -> None:
-    """Apply headset audio routing, dock-sleep haptics pause, and battery tray notifications."""
+    """Apply dock-sleep haptics pause, headset audio routing, and battery tray notifications."""
+    if getattr(effect, "dock_sleep_changed", False):
+        dock_act = bool(getattr(effect, "dock_sleep_active", False))
+        pol = getattr(engine, "_policy", None)
+        pol_lock = getattr(pol, "lock", None)
+        with (pol_lock if pol_lock is not None else contextlib.nullcontext()):
+            reconcile_engine_live_haptics_pause_locked(engine, force_dock_sleep=dock_act)
     hp = bool(inp.headphones_connected)
-    if not engine._policy.yield_active:
+    if not is_engine_tx_suppressed(engine):
         prev_hp = getattr(engine, "_last_headphones_connected", None)
         should_sync_hp = (prev_hp is None and hp) or (prev_hp is not None and hp != prev_hp)
         if should_sync_hp:
@@ -779,18 +800,12 @@ def handle_engine_fw2_side_effects(
             engine._audio.sync_headphones_routing(
                 engine._live_haptics, tx,
                 headphones_connected=hp, connection_mode=("mock" if is_mock else mode),
-                yield_active=engine._policy.yield_active, is_yielding=engine._policy.is_yielding,
+                yield_active=is_engine_tx_suppressed(engine),
+                is_yielding=lambda: is_engine_tx_suppressed(engine),
                 flush_lock=engine._flush_lock,
             )
-        if not engine._policy.yield_active:
+        if not is_engine_tx_suppressed(engine):
             engine._last_headphones_connected = hp
-    dock_chg = getattr(effect, "dock_sleep_changed", False)
-    if dock_chg:
-        dock_act = bool(getattr(effect, "dock_sleep_active", False))
-        pol = getattr(engine, "_policy", None)
-        pol_lock = getattr(pol, "lock", None)
-        with (pol_lock if pol_lock is not None else contextlib.nullcontext()):
-            reconcile_engine_live_haptics_pause_locked(engine, force_dock_sleep=dock_act)
     alert = getattr(effect, "battery_alert", None)
     if alert is not None and (chains := getattr(engine, "_auto_chains", None)) is not None:
         key, title, msg, level = alert
@@ -927,13 +942,16 @@ def start_engine_live_haptics_unlocked(engine: Any, sink_mode: Any, *, _auto: bo
     """Start engine live haptics without holding _policy.lock across blocking worker startup."""
     with engine._policy.lock:
         tx, mode, is_mock = engine._tx_context()
-        y_act, y_rsn = engine._policy.yield_active, engine._policy.yield_reason
+        want_pause, _ = _desired_engine_pause_reason(
+            engine, engine._policy, getattr(engine, "_fw2", None),
+            force_suspended=None, force_dock_sleep=None,
+        )
         hp = bool(engine._latest_input.headphones_connected)
     st = engine._audio.start_live_haptics(
         engine._live_haptics, tx, sink_mode=sink_mode, connection_mode=mode,
-        yield_active=y_act, yield_reason=y_rsn, is_mock=is_mock,
-        is_yielding=engine._policy.is_yielding, flush_lock=engine._flush_lock,
-        headphones_connected=hp,
+        yield_active=(want_pause is not None), yield_reason=(want_pause or ""),
+        is_mock=is_mock, is_yielding=lambda: is_engine_tx_suppressed(engine),
+        flush_lock=engine._flush_lock, headphones_connected=hp,
     )
     with engine._policy.lock:
         st = reconcile_engine_live_haptics_pause_locked(engine, st)
@@ -957,6 +975,7 @@ __all__ = [
     "Win32PowerEventsWatcher",
     "apply_engine_resume",
     "apply_engine_suspend",
+    "is_engine_tx_suppressed",
     "reconcile_engine_live_haptics_pause_locked",
     "register_wts_session_notifications",
     "unregister_wts_session_notifications",

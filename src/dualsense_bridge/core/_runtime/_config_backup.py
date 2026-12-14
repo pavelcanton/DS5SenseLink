@@ -32,7 +32,7 @@ from dualsense_bridge.core._runtime._profile_overrides import (
 )
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.game_detector import GameCatalogEntry
-from dualsense_bridge.core.profiles import BUILTIN_PROFILES, ProfileConfigModel
+from dualsense_bridge.core.profiles import BUILTIN_PROFILES, ArbitrationSlot, ProfileConfigModel
 from dualsense_bridge.mods.catalog import ModCatalogEntry
 
 BACKUP_SCHEMA_VERSION: int = 1
@@ -490,7 +490,41 @@ class ConfigBackupService:
                 with contextlib.suppress(KeyError):
                     self._engine.reset_builtin_profile(existing.id)
 
-    def _apply_profiles(self, profs: list[ProfileConfigModel], mode: BackupImportMode) -> None:
+    def _refresh_default_slot_in_place(self, profile_id: str, *, flush: bool = True) -> None:
+        with contextlib.suppress(KeyError, OSError, RuntimeError, ValueError):
+            prof = self._engine.get_profile(profile_id)
+            pol = getattr(self._engine, "_policy", None)
+            arb = getattr(self._engine, "_arbiter", None)
+            with getattr(pol, "lock", contextlib.nullcontext()):
+                if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_slots"):
+                    with arb._lock:
+                        arb._slots["DEFAULT"] = ArbitrationSlot(
+                            source="DEFAULT",
+                            label=prof.id,
+                            command=prof.to_output_command(),
+                            expires_at=None,
+                            explicit_led_brightness=None,
+                        )
+                self._engine._default_profile_id = prof.id
+                fw3 = getattr(self._engine, "_fw3", None)
+                if fw3 is not None and callable(getattr(fw3, "sync_primary_slot_profile", None)):
+                    fw3.sync_primary_slot_profile(prof.id)
+                sync_effective_profile_overrides(self._engine)
+            if flush:
+                flush_fn = getattr(self._engine, "_flush_output_safe", None) or getattr(
+                    self._engine, "flush_output", None
+                )
+                if callable(flush_fn):
+                    flush_fn(note="backup_default_profile")
+
+    def _apply_profiles(
+        self,
+        profs: list[ProfileConfigModel],
+        mode: BackupImportMode,
+        *,
+        preserve_manual_lab: bool = False,
+        flush: bool = True,
+    ) -> None:
         incoming_ids = {p.id for p in profs}
         if mode == "replace":
             self._prune_replaced_profiles(incoming_ids)
@@ -498,9 +532,13 @@ class ConfigBackupService:
             self._engine.save_custom_profile(prof)
         cur_def = getattr(self._engine, "default_profile_id", None)
         if isinstance(cur_def, str) and cur_def in incoming_ids:
-            with contextlib.suppress(KeyError, OSError, RuntimeError):
-                self._engine.select_profile(cur_def)
-        self._refresh_active_game_profile(incoming_ids, mode)
+            if mode == "merge" or preserve_manual_lab:
+                self._refresh_default_slot_in_place(cur_def, flush=flush)
+            else:
+                with contextlib.suppress(KeyError, OSError, RuntimeError):
+                    self._engine.select_profile(cur_def)
+        if flush:
+            self._refresh_active_game_profile(incoming_ids, mode)
 
     def _hydrate_live_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
         chords = easy.get("chords_enabled")
@@ -658,6 +696,9 @@ class ConfigBackupService:
                 manual_slot = arb._slots.get("MANUAL_LAB")
                 if hasattr(arb, "_restore_slots"):
                     manual_restore_slot = arb._restore_slots.get("MANUAL_LAB")
+        audio = getattr(self._engine, "_audio", None)
+        live_hap = getattr(audio, "haptics_config", None)
+        hap_base = getattr(self._engine, "_haptics_baseline", None)
         return {
             "yield_games": yield_games,
             "force_games": force_games,
@@ -666,6 +707,8 @@ class ConfigBackupService:
             "easy_meta": easy_meta,
             "manual_slot": manual_slot,
             "manual_restore_slot": manual_restore_slot,
+            "live_haptics_cfg": live_hap,
+            "haptics_baseline": hap_base,
         }
 
     def _capture_rollback_state(self, *, mode: BackupImportMode = "merge") -> dict[str, Any]:
@@ -700,6 +743,21 @@ class ConfigBackupService:
             **self._capture_live_runtime_rollback(),
         }
 
+    def _restore_manual_lab_slots(self, snap: dict[str, Any]) -> None:
+        arb = getattr(self._engine, "_arbiter", None)
+        if arb is None or not (hasattr(arb, "_lock") and hasattr(arb, "_slots")):
+            return
+        with arb._lock:
+            if snap.get("manual_slot") is not None:
+                arb._slots["MANUAL_LAB"] = snap["manual_slot"]
+            else:
+                arb._slots.pop("MANUAL_LAB", None)
+            if hasattr(arb, "_restore_slots"):
+                if snap.get("manual_restore_slot") is not None:
+                    arb._restore_slots["MANUAL_LAB"] = snap["manual_restore_slot"]
+                else:
+                    arb._restore_slots.pop("MANUAL_LAB", None)
+
     def _restore_live_runtime_rollback(self, snap: dict[str, Any]) -> None:
         with contextlib.suppress(OSError, ValueError, RuntimeError):
             self._engine.set_connection_policy(
@@ -723,28 +781,12 @@ class ConfigBackupService:
                 ):
                     with easy_ctrl._lock:
                         easy_ctrl._prev_eco_throttle, easy_ctrl._prev_pg_enabled = em_meta
-        arb = getattr(self._engine, "_arbiter", None)
-        if arb is not None and hasattr(arb, "_lock") and hasattr(arb, "_slots"):
-            with arb._lock:
-                if snap.get("manual_slot") is not None:
-                    arb._slots["MANUAL_LAB"] = snap["manual_slot"]
-                else:
-                    arb._slots.pop("MANUAL_LAB", None)
-                if hasattr(arb, "_restore_slots"):
-                    if snap.get("manual_restore_slot") is not None:
-                        arb._restore_slots["MANUAL_LAB"] = snap["manual_restore_slot"]
-                    else:
-                        arb._restore_slots.pop("MANUAL_LAB", None)
-            flush_fn = getattr(self._engine, "_flush_output_safe", None) or getattr(
-                self._engine, "flush_output", None
-            )
-            if callable(flush_fn):
-                with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    flush_fn(note="backup_rollback")
+        self._restore_manual_lab_slots(snap)
 
     def _rollback_apply(self, snap: dict[str, Any]) -> None:
+        self._restore_manual_lab_slots(snap)
         with contextlib.suppress(OSError, ValueError, RuntimeError, KeyError):
-            self._apply_profiles(snap["profs"], "replace")
+            self._apply_profiles(snap["profs"], "replace", preserve_manual_lab=True, flush=False)
         if self._catalog is not None:
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 self._catalog.import_user_entries(snap["games"], snap["mods"], replace=True)
@@ -754,13 +796,31 @@ class ConfigBackupService:
                 main_raw, bak_raw = snap["pro_files"]
                 pro_store.restore_raw_files(main_raw, bak_raw)
         with contextlib.suppress(OSError, ValueError, RuntimeError):
-            apply_pro_settings_live(self._engine, snap["pro_live"])
-            self._sync_active_profile_locked()
+            apply_pro_settings_live(
+                self._engine, snap["pro_live"], select_default=False, flush=False
+            )
+            def_id = snap["pro_live"].get("default_profile_id")
+            if isinstance(def_id, str) and def_id:
+                self._refresh_default_slot_in_place(def_id, flush=False)
         if not snap.get("easy_corrupt"):
             easy_store = self._engine.get_easy_prefs_store()
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 easy_store.restore_raw_bytes(snap["easy_raw"])
         self._restore_live_runtime_rollback(snap)
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self._sync_active_profile_locked()
+            if (live_hap := snap.get("live_haptics_cfg")) is not None:
+                upd_hap = getattr(self._engine, "update_haptics_config", None)
+                if callable(upd_hap):
+                    upd_hap(live_hap)
+                if hasattr(self._engine, "_haptics_baseline"):
+                    self._engine._haptics_baseline = snap.get("haptics_baseline")
+        flush_fn = getattr(self._engine, "_flush_output_safe", None) or getattr(
+            self._engine, "flush_output", None
+        )
+        if callable(flush_fn):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                flush_fn(note="backup_rollback")
 
     def import_bundle(
         self,
