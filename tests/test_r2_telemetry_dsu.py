@@ -18,6 +18,7 @@ import zlib
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 import dualsense_bridge.telemetry as telemetry_pkg
 from dualsense_bridge.protocol.calibration import ImuCalibration
@@ -227,6 +228,7 @@ def _pick_free_udp_port() -> int:
 # ===========================================================================
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.unit
 def test_r2_telemetry_manager_port_3240_firewall_and_ephemeral_bind_guard(
     monkeypatch: pytest.MonkeyPatch,
@@ -251,6 +253,7 @@ def test_r2_telemetry_manager_port_3240_firewall_and_ephemeral_bind_guard(
         opened.append(s)
         return s
 
+    @allow_mock("WAIVER-050")
     async def _run() -> None:
         mgr = TelemetryManager(
             forza_port=0, f1_port=0, beamng_port=-1, codemasters_port=-1,
@@ -549,6 +552,7 @@ def test_r2_dsu_peer_firewall_port_3240_self_reflection_multicast_trailing_garba
 # ===========================================================================
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.unit
 def test_r2_dsu_client_flood_ttl_eviction_mac_slot_spoofing_and_counter_u32_wrap(
     monkeypatch: pytest.MonkeyPatch,
@@ -758,6 +762,7 @@ def test_r2_dsu_cross_thread_push_counter_monotonicity_and_stop_race() -> None:
 # ===========================================================================
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.integration
 def test_r2_telemetry_manager_lifecycle_cancel_orphan_task_and_socket_leak_oracle(
     monkeypatch: pytest.MonkeyPatch,
@@ -784,6 +789,7 @@ def test_r2_telemetry_manager_lifecycle_cancel_orphan_task_and_socket_leak_oracl
             shm_reader=lambda _n, _s: None,
         )
 
+    @allow_mock("WAIVER-050")
     async def _part1() -> None:
         # (i) Cancelling in-progress stop() propagates CancelledError & still closes sockets
         mgr = _mk_mgr()
@@ -876,6 +882,7 @@ def test_r2_telemetry_manager_lifecycle_cancel_orphan_task_and_socket_leak_oracl
 # ===========================================================================
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.integration
 def test_r2_persistent_shm_concurrent_read_close_race_torn_read_and_ac_truncation(
     monkeypatch: pytest.MonkeyPatch,
@@ -1053,6 +1060,7 @@ def test_r2_persistent_shm_concurrent_read_close_race_torn_read_and_ac_truncatio
 # ===========================================================================
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.integration
 def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_stale_shm_timeout(
     monkeypatch: pytest.MonkeyPatch,
@@ -1325,6 +1333,7 @@ def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_st
 # ===========================================================================
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.unit
 def test_w2_fix01_dsu_multi_slot_subscription_and_independent_ttl(
     monkeypatch: pytest.MonkeyPatch,
@@ -1490,6 +1499,7 @@ def test_w2_fix02_dsu_monotonic_state_seq_no_ghost_resurrection_or_ts_regression
     assert srv.push_input_state(InputState(sensor_timestamp=15000), connected=True) == 0
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.integration
 def test_w2_fix03_dsu_localhost_ipv4_bind_and_pre_ready_datagram_gate(
     monkeypatch: pytest.MonkeyPatch,
@@ -1501,6 +1511,7 @@ def test_w2_fix03_dsu_localhost_ipv4_bind_and_pre_ready_datagram_gate(
     assert _resolve_bind_target("::1%lo0") == ("::1%lo0", socket.AF_INET6)
     assert _resolve_bind_target("custom-host.local") == ("custom-host.local", None)
 
+    @allow_mock("WAIVER-050")
     async def _run() -> None:
         port = _pick_free_udp_port()
         srv = DsuMotionServer(host="localhost", port=port)
@@ -1797,6 +1808,7 @@ def test_w2_fix05_telemetry_manager_closed_cross_loop_lifecycle_and_gc() -> None
         probe.bind(("127.0.0.1", port_gc))
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.unit
 def test_w2_fix06_sustained_shm_seqlock_torn_reads_honor_stale_timeout(
     monkeypatch: pytest.MonkeyPatch,
@@ -2020,6 +2032,7 @@ def test_w2_r2_b1_foreign_loop_sync_close_wait_and_immediate_rebind() -> None:
     def _hold_bg_busy(delay_s: float = 0.025) -> None:
         entered = threading.Event()
 
+        @allow_mock("WAIVER-049")
         def _stall() -> None:
             entered.set()
             time.sleep(delay_s)
@@ -2126,6 +2139,7 @@ def test_w2_r2_b1_foreign_loop_sync_close_wait_and_immediate_rebind() -> None:
         bg_loop.close()
 
 
+@allow_mock("WAIVER-050")
 @pytest.mark.unit
 def test_w2_r2_b2_push_early_return_advances_last_emitted_seq(
     monkeypatch: pytest.MonkeyPatch,

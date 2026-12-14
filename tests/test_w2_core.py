@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.dsp import MicDspConfig, MicDspTelemetry
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -218,6 +219,7 @@ class _FakeUsbSink:
                 self._tracker[1] = max(self._tracker[1], self._tracker[0])
         return self.render_format
 
+    @allow_mock("WAIVER-087")
     def write_frames(
         self,
         stereo_frames: list[tuple[float, float]],
@@ -543,6 +545,7 @@ class TestA2A3A4ConcurrencyAndLifecycle:
         assert snap_p["arbitration"]["active_source"] == "DEFAULT"
         assert snap_p["arbitration"]["label"] == "fps_shooter"
 
+    @allow_mock("WAIVER-088")
     def test_a4_stop_isolation_cancel_hotplug_handle_leak_and_run_loop_errors(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -614,6 +617,7 @@ class TestA2A3A4ConcurrencyAndLifecycle:
         asyncio.run(_test_cancel_hotplug())
 
         # 3. _run_loop catches RuntimeError inside tick and clears _running in finally on exit
+        @allow_mock("WAIVER-088")
         async def _test_run_loop() -> None:
             eng3 = DualSenseWorkbenchEngine(
                 MockDualSenseTransport(), profile_dir=tmp_path / "p3", explicit_mock=True
@@ -640,6 +644,7 @@ class TestA2A3A4ConcurrencyAndLifecycle:
 class TestA5ToA13AudioFlusherRecorderValidationSnapshot:
     """A5 burst/channel race, A6 flusher, A7 recorder, A8 validators, A9-A13."""
 
+    @allow_mock("WAIVER-087")
     def test_a5_burst_runner_no_stranded_job_and_playback_serialization(
         self, tmp_path: pathlib.Path
     ) -> None:
@@ -998,6 +1003,7 @@ class TestC1AndProfilesRecipesAudioTrigger:
         )
         assert arb3.resolve(now=1.0).command.led_brightness == LedBrightness.LOW
 
+    @allow_mock("WAIVER-088")
     def test_b3_profile_store_symlink_spoof_size_and_base_exception_cleanup(
         self,
         tmp_path: pathlib.Path,
@@ -1143,6 +1149,7 @@ class TestB1B2B4B5B6B9B10B12B14CatalogDataDetectorScanner:
         with pytest.raises(ValueError):
             validate_catalog_sync_url(bad_url)
 
+    @allow_mock("WAIVER-088")
     def test_b2_b6_b12_catalog_sync_recursion_nan_deepcopy_override_order_and_trust_env(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1353,6 +1360,7 @@ class TestB1B2B4B5B6B9B10B12B14CatalogDataDetectorScanner:
         assert exe == "cyberpunk2077.exe" and matched is not None
         assert _parse_passthrough_mode("telemetry") == "telemetry"
 
+    @allow_mock("WAIVER-088")
     def test_b4_b10_b14_game_scanner_junctions_acf_nesting_epic_o1_and_oserror(
         self,
         tmp_path: pathlib.Path,
@@ -1447,6 +1455,7 @@ class TestB1B2B4B5B6B9B10B12B14CatalogDataDetectorScanner:
 class TestRound2AuditOracles:
     """Hard-oracle tests for all 10 Round 2 re-audit fixes (R2-A1..A6, R2-B1..B4)."""
 
+    @allow_mock("WAIVER-087")
     def test_r2_a1_mock_usb_no_hw_leak_and_disconnected_physical_no_open_race(
         self, tmp_path: pathlib.Path
     ) -> None:
@@ -1502,6 +1511,7 @@ class TestRound2AuditOracles:
         finally:
             eng_disc.stop_live_haptics()
 
+    @allow_mock("WAIVER-088")
     def test_r2_a2_discover_hid_cancellable_late_cancel_closes_handle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1643,6 +1653,7 @@ class TestRound2AuditOracles:
         bc.broadcast({"v": 1})
         assert len(bc) == 0
 
+    @allow_mock("WAIVER-087", "WAIVER-088")
     def test_r2_a6_lifecycle_start_idempotent_loop_guard_channel_drain_and_replayer(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1739,6 +1750,7 @@ class TestRound2AuditOracles:
 
         asyncio.run(_test_replayer_loop())
 
+    @allow_mock("WAIVER-088")
     def test_r2_b1_b3_b4_catalog_sync_overflow_rollback_reset_epoch_and_port_0443(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1817,6 +1829,7 @@ class TestRound2AuditOracles:
 
         asyncio.run(_test_reset_race())
 
+    @allow_mock("WAIVER-088")
     def test_r2_b2_game_scanner_junction_steamapps_ancestor_and_scandir(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 import dualsense_bridge.cli as cli_mod
 import dualsense_bridge.core._runtime._easy_prefs as easy_prefs_mod
@@ -84,6 +85,7 @@ def _run_node(script: str) -> dict[str, Any]:
     return asyncio.run(_run_node_async(script))
 
 
+@allow_mock("WAIVER-108")
 def _make_engine(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -104,6 +106,7 @@ def _make_engine(
     return engine, data_dir
 
 
+@allow_mock("WAIVER-108")
 def _make_app(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -135,6 +138,7 @@ async def _csrf_headers(client: TestClient[Any, Any]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug031_easy_hydration_migration_snapshot_and_winerror32(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -200,6 +204,7 @@ def test_bug031_easy_hydration_migration_snapshot_and_winerror32(
     assert after["chords_enabled"] is True
 
     # (d) Persistent WinError 32 on POST /api/easy/preset returns HTTP 503 (never 200 ok:true)
+    @allow_mock("WAIVER-108")
     async def _run_api() -> None:
         _, app, _ = _make_app(tmp_path, monkeypatch, data_subdir="bug031_api")
         async with TestClient(TestServer(app)) as client:
@@ -224,6 +229,7 @@ def test_bug031_easy_hydration_migration_snapshot_and_winerror32(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug048_cold_standby_consistency_vs_explicit_mock(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -308,6 +314,7 @@ def test_bug048_cold_standby_consistency_vs_explicit_mock(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug046_and_bug052_forward_compat_bom_retry_backups_cyrillic_and_tmp_sweep(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -532,6 +539,7 @@ def test_bug046_and_bug052_forward_compat_bom_retry_backups_cyrillic_and_tmp_swe
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug047_pro_feature_configs_persist_across_cold_restart(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +621,7 @@ def test_bug047_pro_feature_configs_persist_across_cold_restart(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug063_client_wait_ready_soft_fail_yield_policy_discovery_and_ctl_ux(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -623,6 +632,7 @@ def test_bug063_client_wait_ready_soft_fail_yield_policy_discovery_and_ctl_ux(
     cli = web_client_mod.BridgeLocalClient("127.0.0.1", 59999, timeout=30.0)
     seen_timeouts: list[float] = []
 
+    @allow_mock("WAIVER-107")
     def _slow_raw(
         method: str,
         path: str,
@@ -766,9 +776,11 @@ def test_bug063_client_wait_ready_soft_fail_yield_policy_discovery_and_ctl_ux(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug061_mod_install_timeout_504_compat_bundle_404_yield_rollback_and_offer_deps(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    @allow_mock("WAIVER-108")
     async def _run() -> None:
         _, app, data_dir = _make_app(tmp_path, monkeypatch, data_subdir="bug061_data")
         game_dir = tmp_path / "game_install_dir"
@@ -951,9 +963,11 @@ def test_bug061_mod_install_timeout_504_compat_bundle_404_yield_rollback_and_off
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug062_route_503_resilience_single_snapshot_and_conflict_debounce_cache(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    @allow_mock("WAIVER-108")
     async def _run() -> None:
         eng, app, _ = _make_app(tmp_path, monkeypatch, explicit_mock=True, data_subdir="bug062")
         async with TestClient(TestServer(app)) as client:
@@ -1181,6 +1195,7 @@ def test_bug065_fetch_abort_timeout_and_ws_busy_button_lock() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug067_profile_clone_bounds_nexusmods_target_dir_and_edge_null_slot(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1402,6 +1417,7 @@ def test_bug068_simple_pro_sync_add_game_confirm_503_and_force_conflicts() -> No
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_bug060_domain_error_codes_and_ru_errors_translation(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1479,6 +1495,7 @@ def test_bug060_domain_error_codes_and_ru_errors_translation(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_arch003_public_owner_apis_app_keys_catalog_refs_and_nested_static(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1630,6 +1647,7 @@ def test_arch003_public_owner_apis_app_keys_catalog_refs_and_nested_static(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-108")
 def test_hw009_autostart_exe_validation_and_registry_error_503(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1675,6 +1693,7 @@ def test_hw009_autostart_exe_validation_and_registry_error_503(
             False, _platform="win32", _winreg_mod=perm_denied_winreg
         )
 
+    @allow_mock("WAIVER-108")
     async def _run_api() -> None:
         _, app, _ = _make_app(tmp_path, monkeypatch, data_subdir="hw009_api")
         async with TestClient(TestServer(app)) as client:

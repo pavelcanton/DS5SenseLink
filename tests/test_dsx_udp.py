@@ -16,6 +16,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods.dsx_udp import (
@@ -632,6 +633,7 @@ class TestDsxAdversarialTorture:
             vcm_rms = engine.get_snapshot()["audio"]["vcm_rms"]
             assert vcm_rms[0] > 0.0 and vcm_rms[1] > 0.0
 
+    @allow_mock("WAIVER-004")
     def test_loopback_bind_validation_path_scrubbing_sendto_error_and_stats(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -830,12 +832,14 @@ class TestDsxAdversarialTorture:
 class TestDsxW2HardeningOracles:
     """Hard oracles verifying Wave 2 lifecycle, concurrency, DoS, firewall & PII fixes."""
 
+    @allow_mock("WAIVER-004")
     def test_a7_stop_yield_point_race_leaves_zero_orphan_audio_tasks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         wav_b64 = encode_pcm_wav_b64(num_frames=32, tone_hz=80.0)
         pkt = encode_dsx_wire([{"type": 10, "parameters": [0, wav_b64]}])
 
+        @allow_mock("WAIVER-004")
         async def _run() -> None:
             engine, _ = _make_engine()
             entered = asyncio.Event()
@@ -911,6 +915,7 @@ class TestDsxW2HardeningOracles:
 
         asyncio.run(_run())
 
+    @allow_mock("WAIVER-004")
     def test_a9_dos_upfront_caps_coalescing_recent_errors_and_rate_limiter(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -990,6 +995,7 @@ class TestDsxW2HardeningOracles:
         assert srv.handle_datagram(ok_pkt, ("127.0.0.1", 55004)) is None
         assert srv.get_stats()["packets_rejected"] == rej_before + 1
 
+    @allow_mock("WAIVER-004")
     def test_a10_a16_strict_types_custom_opcode_firewall_and_0x21_zero_strength(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1049,11 +1055,13 @@ class TestDsxW2HardeningOracles:
         eff_zero = translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x21, 2, 0])
         assert eff_zero.mode == "feedback" and eff_zero.strength == 0
 
+    @allow_mock("WAIVER-004")
     def test_a11_a12_concurrent_start_protocol_callbacks_and_audio_worker_resilience(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         wav_b64 = encode_pcm_wav_b64(num_frames=64, tone_hz=80.0)
 
+        @allow_mock("WAIVER-004")
         async def _run() -> None:
             engine, _ = _make_engine()
             srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
@@ -1106,6 +1114,7 @@ class TestDsxW2HardeningOracles:
 
         asyncio.run(_run())
 
+    @allow_mock("WAIVER-004")
     def test_a13_a14_a15_ttl_port_3240_pii_free_status_and_ipv6_zone_scrubbing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1167,6 +1176,7 @@ class TestDsxW2HardeningOracles:
         ) is not None
         assert srv.get_stats()["recent_events"][0]["peer"] == "[::1]:50385"
 
+    @allow_mock("WAIVER-004")
     def test_r3_a1_a2_a3_a4_a7_step3_debate_regressions(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1247,6 +1257,7 @@ class TestDsxW2HardeningOracles:
         # done failed task exception consumed cleanly during stop()
         wav_b64 = encode_pcm_wav_b64(num_frames=32, tone_hz=80.0)
 
+        @allow_mock("WAIVER-004")
         async def _run_worker_exc() -> None:
             srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
             await srv.start()

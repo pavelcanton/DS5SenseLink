@@ -32,9 +32,7 @@ def _validate_frame_size(name: str, size: int) -> int:
 def compute_bt_crc32(payload: bytes | bytearray | memoryview, seed: int) -> int:
     """Compute IEEE 802.3 CRC-32 starting from a DualSense HIDP header pre-seed."""
     buf = payload if type(payload) is bytes else snapshot_byte_buffer(payload, "payload")
-    seed_val = (
-        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
-    )
+    seed_val = _validate_seed(seed)
     return zlib.crc32(buf, seed_val) & 0xFFFFFFFF
 
 
@@ -57,9 +55,7 @@ def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes
     """Write trailing 4-byte little-endian CRC-32 in-place into buf and return immutable bytes."""
     if not isinstance(buf, bytearray):
         raise TypeError(f"buf must be bytearray, got {type(buf).__name__}")
-    seed_val = (
-        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
-    )
+    seed_val = _validate_seed(seed)
     with memoryview(buf) as mv:
         buf_len = len(mv)
         body_len = buf_len - 4
@@ -84,9 +80,7 @@ def append_bt_crc32(
         if type(report_without_crc) is bytes
         else snapshot_byte_buffer(report_without_crc, "report_without_crc")
     )
-    seed_val = (
-        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
-    )
+    seed_val = _validate_seed(seed)
     if len(buf) < 1:
         raise ValueError("BT report body must be >= 1 byte before appending CRC-32")
     crc = zlib.crc32(buf, seed_val) & 0xFFFFFFFF
@@ -103,9 +97,7 @@ def verify_bt_crc32(
         if type(full_report) is bytes
         else snapshot_byte_buffer(full_report, "full_report")
     )
-    seed_val = (
-        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
-    )
+    seed_val = _validate_seed(seed)
     n = len(buf)
     if n < 5:
         return False
@@ -122,14 +114,8 @@ def verify_bt_frame_crc32(
 ) -> bool:
     """Verify the trailing 4-byte CRC-32 of a fixed-size BT frame prefix (zero TOCTOU)."""
     buf = data if type(data) is bytes else snapshot_byte_buffer(data, "data")
-    size = (
-        frame_size
-        if type(frame_size) is int and frame_size >= 5
-        else _validate_frame_size("frame_size", frame_size)
-    )
-    seed_val = (
-        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
-    )
+    size = _validate_frame_size("frame_size", frame_size)
+    seed_val = _validate_seed(seed)
     if len(buf) < size:
         return False
     body_len = size - 4

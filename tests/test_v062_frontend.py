@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 from aiohttp import web
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -506,6 +507,7 @@ class _StandbyLiveServer:
     dongle_state: dict[str, Any]
 
 
+@allow_mock("WAIVER-058")
 @contextlib.contextmanager
 def _live_standby_server(tmp_path: pathlib.Path) -> Iterator[_StandbyLiveServer]:
     ready = threading.Event()
@@ -593,6 +595,7 @@ def _live_standby_server(tmp_path: pathlib.Path) -> Iterator[_StandbyLiveServer]
             th.join(timeout=8.0)
 
 
+@allow_mock("WAIVER-058", "WAIVER-059")
 @pytest.mark.e2e
 def test_v062_e2e_simple_and_pro_standby_live_edge(tmp_path: pathlib.Path) -> None:
     """Live Edge E2E (explicit_mock=False): hidden WS pill, dongle probe, RDR2 deps, Pro Standby."""

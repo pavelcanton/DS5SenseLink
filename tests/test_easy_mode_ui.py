@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import pytest
 from aiohttp import web
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -123,6 +124,7 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+@allow_mock("WAIVER-006")
 @contextlib.contextmanager
 def _live_mock_server() -> Iterator[str]:
     port = _find_free_port()
@@ -195,6 +197,7 @@ class _FixedFgProbe:
         return self.exe
 
 
+@allow_mock("WAIVER-007")
 @contextlib.contextmanager
 def _live_isolated_easy_server(
     tmp_path: pathlib.Path,
@@ -587,6 +590,7 @@ def test_easy_theme_wcag_forced_colors_and_reduced_motion() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-008")
 @pytest.mark.e2e
 def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch(
     tmp_path: pathlib.Path,
@@ -727,6 +731,7 @@ def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch(
             browser.close()
 
 
+@allow_mock("WAIVER-007", "WAIVER-008")
 @pytest.mark.e2e
 def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
     tmp_path: pathlib.Path,
@@ -937,6 +942,7 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
             browser.close()
 
 
+@allow_mock("WAIVER-008")
 @pytest.mark.e2e
 def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate(
     tmp_path: pathlib.Path,
@@ -1014,6 +1020,7 @@ def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate(
             browser.close()
 
 
+@allow_mock("WAIVER-007", "WAIVER-008")
 @pytest.mark.e2e
 def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
     tmp_path: pathlib.Path,
@@ -1206,6 +1213,7 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
             browser.close()
 
 
+@allow_mock("WAIVER-008")
 @pytest.mark.e2e
 def test_easy_mode_expandable_mod_cards_reviews_loaders_and_wcag(
     tmp_path: pathlib.Path,

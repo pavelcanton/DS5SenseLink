@@ -22,6 +22,7 @@ import pytest
 from aiohttp import WSCloseCode, web
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import live_stream as live_stream_mod
 from dualsense_bridge.audio import wasapi_com as wasapi_com_mod
@@ -109,6 +110,7 @@ from dualsense_bridge.web.client import (
 from dualsense_bridge.web.server import _WsBroadcaster, create_web_app
 
 
+@allow_mock("WAIVER-117")
 def _wait_until(pred: Any, *, timeout_s: float = 2.0, step_s: float = 0.01) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -269,6 +271,7 @@ def test_w6_multipad_stale_primary_path_and_hotplug_promotion_race(
     assert all(cnt == 0 for cnt in active_counts.values())
 
 
+@allow_mock("WAIVER-118")
 def test_w6_ws_broadcaster_64frame_burst_coalescing_and_stop_eviction_race(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -366,6 +369,7 @@ def test_w6_ws_broadcaster_64frame_burst_coalescing_and_stop_eviction_race(
         asyncio.run(eng.stop())
 
 
+@allow_mock("WAIVER-118")
 def test_w6_dsu_dsx_simultaneous_teardown_cancel_and_raw_socket_close(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -375,6 +379,7 @@ def test_w6_dsu_dsx_simultaneous_teardown_cancel_and_raw_socket_close(
     eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "udp_td", explicit_mock=True)
     wav_b64 = _make_wav_b64()
 
+    @allow_mock("WAIVER-118")
     async def _run() -> None:
         # Part A: Live DSU + DSX simultaneous flood & concurrent gather teardown
         probe_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -388,6 +393,7 @@ def test_w6_dsu_dsx_simultaneous_teardown_cancel_and_raw_socket_close(
 
         stop_flood = threading.Event()
 
+        @allow_mock("WAIVER-117")
         def _flood_dsu() -> None:
             i = 0
             while not stop_flood.is_set() and i < 200:
@@ -883,6 +889,7 @@ def test_w6_fuzz_conflicts_adversarial_vdf_symlink_and_zero_pii(tokens: list[str
     assert set(ov).issubset({1091500, 1593500})
 
 
+@allow_mock("WAIVER-118")
 def test_w6_conflicts_symlink_containment_and_zero_pii_diagnostics(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1041,6 +1048,7 @@ def test_w6_fuzz_web_client_port3240_loopback_crlf_and_csrf(
     assert _has_csrf_key(stripped) is False
 
 
+@allow_mock("WAIVER-118")
 def test_w6_web_client_csrf_crlf_and_dsu_port3240_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1196,6 +1204,7 @@ def test_w6_fuzz_perf01_planar_dsp_parity_nan_inf_subnormals(
 # =============================================================================
 
 
+@allow_mock("WAIVER-119")
 def test_w6_edge_playwright_feat02_feat04_overlay_zero_csp_errors(
     tmp_path: pathlib.Path,
 ) -> None:

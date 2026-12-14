@@ -23,6 +23,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 import dualsense_bridge.audio as _audio_pkg
 import dualsense_bridge.core as _core_pkg
@@ -85,6 +86,7 @@ def _rec(log: list[Any], item: Any, ret: _T) -> _T:
 # =============================================================================
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_cli_runtime_safe_print_console_attach_and_toolhelp(
     monkeypatch: pytest.MonkeyPatch,
@@ -280,6 +282,7 @@ def test_cli_runtime_safe_print_console_attach_and_toolhelp(
     assert opened_targets[-2:] == [os.devnull, os.devnull]
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_cli_runtime_probe_double_click_error_dialog_and_mutex(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -296,6 +299,7 @@ def test_cli_runtime_probe_double_click_error_dialog_and_mutex(
         def read(self, n: int = -1) -> bytes:
             return self._body[:n] if n >= 0 else self._body
 
+    @allow_mock("WAIVER-070")
     def _patch_http(resp: _FakeResp | Exception, *, ctor_err: bool = False) -> None:
         class _FakeConn:
             def __init__(self, _h: str, _p: int, timeout: float = 1.5) -> None:
@@ -460,6 +464,7 @@ def test_cli_runtime_probe_double_click_error_dialog_and_mutex(
     assert _cli_runtime.SingleInstanceMutex(data_dir=tmp_path, _platform="win32").acquire() is True
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -652,6 +657,7 @@ def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
     assert _cli_runtime.run_autostart_cli("status") == 1
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
     monkeypatch: pytest.MonkeyPatch,
@@ -732,6 +738,7 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
     pw = _cli_runtime.start_power_events_watcher(mock_eng)  # type: ignore[arg-type]
     assert isinstance(pw, _pe.Win32PowerEventsWatcher)
 
+    @allow_mock("WAIVER-070")
     async def _run_async() -> None:
         loop = asyncio.get_running_loop()
         shutdown_ev = asyncio.Event()
@@ -932,6 +939,7 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
 # =============================================================================
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_doctor_actions_all_dispatch_and_error_branches(
     monkeypatch: pytest.MonkeyPatch,
@@ -1104,6 +1112,7 @@ async def _csrf(client: TestClient[Any, Any]) -> dict[str, str]:
     }
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.integration
 def test_routes_catalog_error_and_edge_handlers(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1140,6 +1149,7 @@ def test_routes_catalog_error_and_edge_handlers(
 
     unignored: list[str] = []
 
+    @allow_mock("WAIVER-070")
     async def _run() -> None:
         watcher = SimpleNamespace(unignore=unignored.append)
         async with _open_test_server(tmp_path, extra_app_obj=watcher) as (
@@ -1345,6 +1355,7 @@ def test_routes_catalog_error_and_edge_handlers(
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.integration
 def test_routes_features_error_and_edge_handlers(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1374,6 +1385,7 @@ def test_routes_features_error_and_edge_handlers(
     dummy_app[APP_DSX_KEY] = _RunningDsx.__new__(_RunningDsx)
     assert _rf._running_dsx_port(dummy_app) == 6969
 
+    @allow_mock("WAIVER-070")
     async def _run() -> None:
         async with _open_test_server(tmp_path) as (client, engine, _mgr, inst, app):
             h = await _csrf(client)
@@ -1635,6 +1647,7 @@ def test_routes_features_error_and_edge_handlers(
 # =============================================================================
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_lazy_package_exports_and_client_discovery_edges(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1695,6 +1708,7 @@ def test_lazy_package_exports_and_client_discovery_edges(
 # =============================================================================
 
 
+@allow_mock("WAIVER-070")
 @pytest.mark.unit
 def test_tray_icon_cache_theme_submenu_and_command_guards(
     monkeypatch: pytest.MonkeyPatch,

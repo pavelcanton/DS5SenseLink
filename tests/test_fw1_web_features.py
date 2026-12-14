@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.channel_test import VALID_CHANNEL_TEST_TARGETS
 from dualsense_bridge.audio.live_stream import UsbRenderSink
@@ -377,6 +378,7 @@ def test_recipe_export_import_roundtrip_save_and_apply_with_mixer(tmp_path: path
 def test_recipe_endpoints_reject_invalid_bool_zipbomb_opcode_and_oserror(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-013")
     async def _run() -> None:
         async with _open_server(tmp_path) as (client, engine, _mock):
             headers = await _csrf_headers(client)
@@ -582,6 +584,7 @@ def test_direct_pydantic_edge_validators_reject_nan_and_non_str_keys() -> None:
 
 @pytest.mark.e2e
 def test_channel_test_all_five_targets_mock_and_fake_usb_sink(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-013")
     async def _run() -> None:
         # Mock mode (no USB render factory)
         async with _open_server(tmp_path) as (client, engine, _mock):
@@ -938,6 +941,7 @@ def test_telemetry_simulate_codemasters_and_scs(tmp_path: pathlib.Path) -> None:
 
 @pytest.mark.e2e
 def test_overlay_and_new_static_assets_serve_200_with_strict_csp(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-013")
     async def _run() -> None:
         async with _open_server(tmp_path) as (client, _eng, _mock):
             for path, expected_ct in (

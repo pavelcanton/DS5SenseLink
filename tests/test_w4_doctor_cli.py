@@ -33,6 +33,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import _cli_runtime, cli
 from dualsense_bridge.audio.endpoint_volume import DualSenseEndpointVolumeInfo
@@ -73,6 +74,7 @@ class _CustomSecretBox:
 # =============================================================================
 
 
+@allow_mock("WAIVER-099")
 @pytest.mark.unit
 def test_bug_008_autostart_cli_port_validation_and_mutation_errors(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -409,6 +411,7 @@ def test_sec_009_report_export_cycles_depth_raw_keys_sets_and_md_injection() -> 
 # =============================================================================
 
 
+@allow_mock("WAIVER-099")
 @pytest.mark.unit
 def test_sec_011_steam_registry_unc_junction_and_catalog_games_forwarding(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -578,6 +581,7 @@ def test_sec_011_steam_registry_unc_junction_and_catalog_games_forwarding(
 # =============================================================================
 
 
+@allow_mock("WAIVER-099")
 @pytest.mark.unit
 def test_bug_050_doctor_probes_net_inf_protocol_nan_exe_and_actions(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -760,6 +764,7 @@ def test_bug_050_doctor_probes_net_inf_protocol_nan_exe_and_actions(
 # =============================================================================
 
 
+@allow_mock("WAIVER-098")
 @pytest.mark.unit
 def test_bug_010_mutex_access_denied_handoff_retry_and_tray_abort_cleanup(
     tmp_path: pathlib.Path,
@@ -796,6 +801,7 @@ def test_bug_010_mutex_access_denied_handoff_retry_and_tray_abort_cleanup(
     server_holder: list[http.server.HTTPServer] = []
     bound_port_holder: list[int] = []
 
+    @allow_mock("WAIVER-098")
     def _delayed_instance_a() -> None:
         time.sleep(0.25)
         srv = http.server.HTTPServer(("127.0.0.1", 0), _StateHandler)
@@ -873,6 +879,7 @@ def test_bug_010_mutex_access_denied_handoff_retry_and_tray_abort_cleanup(
 
         hb_task = asyncio.create_task(_heartbeat())
 
+        @allow_mock("WAIVER-098")
         def _release_later() -> None:
             time.sleep(0.25)
             init_release.set()
@@ -939,6 +946,7 @@ def test_bug_010_mutex_access_denied_handoff_retry_and_tray_abort_cleanup(
 # =============================================================================
 
 
+@allow_mock("WAIVER-099")
 @pytest.mark.unit
 def test_hw_005_hard_block_port_3240_in_cli_runtime_probes(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

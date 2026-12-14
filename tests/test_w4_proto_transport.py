@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.protocol.calibration import (
     DEFAULT_ACCEL_SCALE_G_PER_LSB,
@@ -553,6 +554,7 @@ def test_bug002_concurrent_start_failing_loader_and_base_exception_rollback() ->
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-106")
 @pytest.mark.unit
 def test_bug003_bind_cfgmgr32_lru_cache_and_no_cached_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -590,6 +592,7 @@ def test_bug003_bind_cfgmgr32_lru_cache_and_no_cached_failure(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-106")
 @pytest.mark.unit
 def test_hw004_proto007_individual_feature_caps_fail_closed_and_2byte_0xf9(
     monkeypatch: pytest.MonkeyPatch,
@@ -719,6 +722,7 @@ def test_hw004_proto007_individual_feature_caps_fail_closed_and_2byte_0xf9(
     assert "DONGLE_WEAK_RSSI" not in snap3_fresh.warnings
 
 
+@allow_mock("WAIVER-106")
 @pytest.mark.unit
 def test_bug004_quarantine_resets_ds5_dongle_and_poll_guards_session_identity(
     monkeypatch: pytest.MonkeyPatch,

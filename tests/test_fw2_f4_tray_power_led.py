@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core import led_effects, power_guardian, win32_tray
 from dualsense_bridge.core.led_effects import (
@@ -414,6 +415,7 @@ def test_tooltip_formatting_comprehensive_pii_scrubbing_and_utf16_truncation() -
     assert nid.szTip == "CleanTipOK"
 
 
+@allow_mock("WAIVER-017")
 def test_w3_fix05_tray_tooltip_ansi_and_local_identity_scrubbing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -442,6 +444,7 @@ def test_w3_fix05_tray_tooltip_ansi_and_local_identity_scrubbing(
     assert "Profile for" in id_tip
 
 
+@allow_mock("WAIVER-016")
 def test_win32_tray_backend_tool_window_pump_marshaling_menu_and_cleanup() -> None:
     libs, u32, s32 = _make_fake_tray_libs()
     backend = Win32TrayBackend(libs=libs)
@@ -563,6 +566,7 @@ def test_win32_tray_backend_tool_window_pump_marshaling_menu_and_cleanup() -> No
     assert cleanup_seq == [f"NIM_{NIM_DELETE}", "DestroyWindow", "UnregisterClassW"]
 
 
+@allow_mock("WAIVER-016")
 def test_win32_tray_lifecycle_races_concurrent_start_timeout_and_stop_during_init() -> None:
     # 1. Concurrent start() while initialize() in flight -> single init, both succeed
     init_entered = threading.Event()
@@ -705,6 +709,7 @@ def test_win32_tray_lifecycle_races_concurrent_start_timeout_and_stop_during_ini
     assert not ctrl_retry.is_running and be_retry._wndproc_ref is None
 
 
+@allow_mock("WAIVER-016")
 def test_win32_tray_on_quit_calling_stop_from_pump_thread_no_deadlock() -> None:
     libs, u32, _ = _make_fake_tray_libs()
     backend = Win32TrayBackend(libs=libs)
@@ -727,6 +732,7 @@ def test_win32_tray_on_quit_calling_stop_from_pump_thread_no_deadlock() -> None:
     assert ctrl.is_running is False
 
 
+@allow_mock("WAIVER-016", "WAIVER-017")
 def test_win32_tray_direct_init_rollback_error_resilience_and_pii_free_logs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -862,6 +868,7 @@ def test_win32_tray_direct_init_rollback_error_resilience_and_pii_free_logs(
             _ = (s, cb, g)
             return True
 
+        @allow_mock("WAIVER-016")
         def run_message_loop(self) -> None:
             time.sleep(0.03)
             raise RuntimeError("C:\\Users\\Alice\\secret_crash")
@@ -1118,6 +1125,7 @@ def test_power_guardian_eco_hysteresis_fuel_bar_scoped_reset_and_disable_reenabl
     assert pg.evaluate(s_bt, connection_mode="mock", connected=True).idle_seconds == 0.0
 
 
+@allow_mock("WAIVER-017")
 def test_bt_mac_masking_parsing_invalid_handle_and_fallback_ops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1246,6 +1254,7 @@ def test_bt_mac_masking_parsing_invalid_handle_and_fallback_ops(
     assert ops_boom.closed_radios == [401] and ops_boom.closed_finds == [9001]
 
 
+@allow_mock("WAIVER-017")
 def test_win32_bt_disconnect_ops_dll_bindings_and_bluetoothapis_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

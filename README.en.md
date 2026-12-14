@@ -69,7 +69,7 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
 | Hardware / Connection | Capabilities |
 | --- | --- |
 | **Sony DualSense** (`BDM-010` – `BDM-060`, incl. `CFI-ZCT2W`) | Adaptive triggers, HD haptics, Lightbar, gyro/accelerometer, 3.5 mm headset, microphone |
-| **DualSense Edge** (`CFI-ZCP1`) | Everything above + read-only rear paddles, `Fn` buttons, profile slots, and trigger stop status |
+| **DualSense Edge** (`CFI-ZCP1`) | Everything above + read-only rear paddles and `Fn` buttons *(standard HID `0x01`/`0x31` telemetry; onboard profile slots and mechanical trigger stop positions are not exposed by standard HID frames)* |
 | **USB-C Cable** | Full fidelity: 4-channel HD haptics, native game yield, 3.5 mm headset passthrough |
 | **`DS5Dongle`** *(Raspberry Pi Pico 2 W, v0.8.0)* | Wireless USB-class experience + read-only dongle telemetry *(live-verified on `BDM-060M` + `DS5Dongle v0.8.0`)* |
 | **Standard Bluetooth** | Adaptive triggers, auto-profiles, gyro, and wireless audio-to-haptics |

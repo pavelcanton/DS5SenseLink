@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.protocol.constants import (
     BT_CRC_HEADER_INPUT,
@@ -136,6 +137,7 @@ def test_t1_hw03_bdm_010_to_060_board_revision_decoder(
     assert rev["is_edge"] is False
 
 
+@allow_mock("WAIVER-075")
 def test_cj37_unplug_mid_write_disconnect_codes_and_transient_121_streak() -> None:
     assert {21, 22, 1117}.issubset(wapi._DISCONNECT_ERRORS)
     assert wapi._TRANSIENT_TIMEOUT_ERROR == 121
@@ -215,6 +217,7 @@ def _make_fake_hid_caps(feature_report_ids: tuple[int, ...]) -> Any:
     )
 
 
+@allow_mock("WAIVER-075")
 def test_t1_hw01_zero_transfer_sony_vs_rp2350_ds5dongle_probe_and_1hz_poll() -> None:
     assert ctypes.sizeof(wapi._HidpValueCaps) == 72
 

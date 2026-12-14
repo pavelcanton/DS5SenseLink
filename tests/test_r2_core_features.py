@@ -16,6 +16,7 @@ from dataclasses import replace
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.endpoint_volume import (
     EndpointVolumeStatus,
@@ -353,6 +354,7 @@ def test_trigger_detents_backward_jitter_hysteresis_live_update_and_input_bounds
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-042")
 def test_wiretap_pii_keys_hid_serials_spaced_paths_bytes_and_cycles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -471,6 +473,7 @@ def test_wiretap_bounded_hid_report_and_dsx_types_dos_cap() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-042")
 def test_health_bench_zero_pii_quoted_serials_hid_paths_ips_and_bidi(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -695,6 +698,7 @@ def test_win32_tray_context_menu_state_getter_failure_zero_hmenu_leak() -> None:
     be.cleanup()
 
 
+@allow_mock("WAIVER-041")
 def test_win32_tray_start_during_stop_race_nonfinite_timeouts_and_tooltip_pii() -> None:
     cleanup_entered = threading.Event()
     release_cleanup = threading.Event()
@@ -1000,6 +1004,7 @@ def test_multi_pad_pii_scrubbing_tilde_home_dotmac_and_led_effects_1s_window_cap
     assert res_next.should_emit is True
 
 
+@allow_mock("WAIVER-041")
 def test_win32_tray_t1_exit_t2_restart_interleaving_and_timeout_retry_recovery() -> None:
     # (a) Deterministic T1 exit / T2 restart interleaving: _ready_event.set() MUST stay lock-held
     t1_loop_release = threading.Event()
@@ -1132,6 +1137,7 @@ def test_win32_tray_t1_exit_t2_restart_interleaving_and_timeout_retry_recovery()
     assert ctrl_r.is_running is False and be_r.cleanup_calls == 2
 
 
+@allow_mock("WAIVER-041", "WAIVER-042")
 def test_win32_tray_spawn_stop_race_and_thread_start_error_never_wedge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1228,6 +1234,7 @@ def test_win32_tray_spawn_stop_race_and_thread_start_error_never_wedge(
     assert ctrl2.is_running is False
 
 
+@allow_mock("WAIVER-042")
 def test_w3_fix05_hardware_deck_email_ansi_and_local_identity_scrubbing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

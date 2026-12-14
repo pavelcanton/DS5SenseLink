@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker
@@ -86,6 +87,7 @@ class _SilentCaptureSource:
     def open(self) -> None:
         self.opened = True
 
+    @allow_mock("WAIVER-024")
     def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
         del timeout_ms
         if not self.opened:
@@ -456,6 +458,7 @@ def test_fw3_all_11_rest_routes_and_t2_haptics_happy_path(tmp_path: pathlib.Path
 
 @pytest.mark.e2e
 def test_fw3_rest_security_validation_query_404_and_503_matrix(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-025")
     async def _run() -> None:
         async with _open_fw3_server(tmp_path, os_build=22631) as (client, engine, _dsx, auth):
             # CSRF 403 (missing + wrong) & Content-Type 415 on all mutating routes
@@ -906,6 +909,7 @@ def test_f8_wiretap_disabled_noop_dsx_yield_and_zero_pii(tmp_path: pathlib.Path)
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-024")
 @pytest.mark.integration
 def test_t4_trigger_detents_live_vcm_injection_yield_and_transport_reset(
     tmp_path: pathlib.Path,
@@ -981,6 +985,7 @@ def test_t4_trigger_detents_live_vcm_injection_yield_and_transport_reset(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-025")
 @pytest.mark.integration
 def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.Path) -> None:
     # 1. Mock mode WITHOUT custom enumerator never touches OS HID handles
@@ -1064,6 +1069,7 @@ def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.P
     active_sec = [tx for tx in opened_sec if tx.is_connected]
     assert len(active_sec) == 1 and active_sec[0].device_info.path == bt_sec1.path
 
+    @allow_mock("WAIVER-025")
     async def _stop_with_cancel() -> None:
         with patch(
             "dualsense_bridge.core._runtime._hid_async.stop_engine_lifecycle",
@@ -1100,6 +1106,7 @@ def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.P
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-024", "WAIVER-025")
 @pytest.mark.integration
 def test_fw3_round1_f7_errors_mock_zero_com_and_concurrency(tmp_path: pathlib.Path) -> None:
     # 1. --mock mode on Win11 uses _MockProcessLoopbackCapture with ZERO Win32 COM calls
@@ -1220,6 +1227,7 @@ def test_fw3_round1_f7_errors_mock_zero_com_and_concurrency(tmp_path: pathlib.Pa
         ),
     )
 
+    @allow_mock("WAIVER-024")
     def _slow_apply(fac: Callable[[], Any] | None) -> None:
         time.sleep(0.002)
         applied_fac[0] = fac
@@ -1244,6 +1252,7 @@ def test_fw3_round1_f7_errors_mock_zero_com_and_concurrency(tmp_path: pathlib.Pa
     assert (final_st["target_pid"] is None) == (applied_fac[0] is None)
 
 
+@allow_mock("WAIVER-024")
 @pytest.mark.integration
 def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
     tmp_path: pathlib.Path,
@@ -1294,6 +1303,7 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
         def open(self) -> None:
             return None
 
+        @allow_mock("WAIVER-024")
         def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
             del timeout_ms
             time.sleep(0.008)
@@ -1392,6 +1402,7 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
         asyncio.run(eng_bt.stop())
 
 
+@allow_mock("WAIVER-025")
 @pytest.mark.integration
 def test_fw3_round1_dsx_o1_wiretap_yield_mutations_and_fresh_controllers_get(
     tmp_path: pathlib.Path,
@@ -1497,6 +1508,7 @@ def test_fw3_round1_dsx_o1_wiretap_yield_mutations_and_fresh_controllers_get(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-025")
 @pytest.mark.unit
 def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib.Path) -> None:
     # _fw3_runtime validators & _resolve_os_build branches

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.protocol import calibration as calib_mod
 from dualsense_bridge.protocol import crc32 as crc_mod
@@ -466,6 +467,7 @@ def test_r2_close_writer_missed_cancel_and_hung_write_drain_timeout_no_deadlock(
     tr.join(2.0)
     assert not k32_r.open_handles and not k32_r.double_closes
     assert not k32_r.handle_closed_during_io and set(k32_r.closed_handles) == {rh, rr, rw}
+@allow_mock("WAIVER-047")
 def _verify_concurrent_close_takeover() -> None:
     tx, k32 = _open_usb()
     in_cancel, go_ki = threading.Event(), threading.Event()
@@ -560,6 +562,7 @@ def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience()
     tx3.close()
     assert not tx3.is_connected and h2 in k32_3.closed_handles and h3 in k32_3.closed_handles
     _verify_concurrent_close_takeover()
+@allow_mock("WAIVER-048")
 def _verify_failover_and_metadata_guard(err_code: int, monkeypatch: pytest.MonkeyPatch) -> None:
     d_dead, d_good = _usb_dev(r"\\?\hid#dead"), _usb_dev(r"\\?\hid#good")
     libs_d, _, k32_d, _ = _make_libs()
@@ -580,6 +583,7 @@ def _verify_failover_and_metadata_guard(err_code: int, monkeypatch: pytest.Monke
     assert not hasattr(tx_s, "_query_device_metadata")
     tx_s.close()
     assert tx_s.device_info.mac_address == ""
+@allow_mock("WAIVER-048")
 @pytest.mark.unit
 @pytest.mark.parametrize("err_code", [6, 55, 433, 1167, 31, 5])
 @pytest.mark.parametrize("async_pending", [False, True])
@@ -675,6 +679,7 @@ def test_r2_led_brightness_high_restore_without_player_leds_usb_and_bt() -> None
     for bad in (1, 0, "true", None):
         with pytest.raises(TypeError, match="explicit_led_brightness"):
             rep_mod.OutputCommand(explicit_led_brightness=cast(Any, bad))
+@allow_mock("WAIVER-048")
 @pytest.mark.unit
 @pytest.mark.parametrize("allow_unofficial", [True, False])
 def test_r2_trigger_firewall_toctou_race_and_non_bypassable_snapshot(
@@ -692,6 +697,7 @@ def test_r2_trigger_firewall_toctou_race_and_non_bypassable_snapshot(
     monkeypatch.setattr(trig_mod, "validate_trigger_opcode", orig_val)
     race_ba, stop = bytearray([0x05] + [0] * 10), threading.Event()
     bad_ops = (0xFC, 0xFD, 0xFE, 0x01)
+    @allow_mock("WAIVER-047")
     def _mutator() -> None:
         idx = 0
         while not stop.is_set():
@@ -783,6 +789,7 @@ def test_r2_crc32_bytearray_subclass_spoof_and_released_memoryview_matrix() -> N
         rep_mod.InputState(), pid=DUALSENSE_EDGE_PID, raw_report=rel
     )
     assert d_r.active_profile_slot is None and d_r.left_trigger_stop == "unsupported"
+@allow_mock("WAIVER-048")
 @pytest.mark.unit
 def test_r2_mock_and_transport_contract_parity_type_bounds_and_wire_invariants(
     monkeypatch: pytest.MonkeyPatch,
@@ -861,6 +868,7 @@ def test_r2_zero_byte_read_no_drain_spin_and_high_64bit_handle_roundtrip() -> No
     tx64.close()
     assert set(k32_64.closed_handles) == {h_ef, h_of, h_re, h_we}
     assert all(h > 0xFFFFFFFF for h in k32_64.seen_handles) and not k32_64.open_handles
+@allow_mock("WAIVER-047")
 def _run_bt_storm(tx_b: Win32HidTransport, k32_b: _FakeK32, cmd: rep_mod.OutputCommand) -> None:
     stop, errs = threading.Event(), list[BaseException]()
     def _loop(fn: Callable[[], object]) -> None:

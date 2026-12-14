@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -93,6 +94,7 @@ def _frame_raw_v2(payload: dict[str, Any], *, prefix: str = "DSB2:") -> str:
 # ===========================================================================
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.unit
 def test_feat001_clean_install_preserves_opt_in_safety_defaults(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -123,6 +125,7 @@ def test_feat001_clean_install_preserves_opt_in_safety_defaults(
         mock.close()
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.e2e
 def test_feat001_all_9_subsystems_and_default_profile_persist_and_hydrate(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -277,6 +280,7 @@ def test_feat001_corrupt_bak_recovery_and_negative_security_guards(
         store.save_snapshot({"mac_address": "AA:BB:CC:DD:EE:FF"})
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.e2e
 def test_feat001_settings_reset_endpoint_restores_defaults(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -371,6 +375,7 @@ def test_feat004_profile_behavioral_override_schema_and_validation(
         )
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.unit
 def test_feat004_engine_applies_and_restores_behavioral_baselines_on_switch(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -549,6 +554,7 @@ def test_feat004_dsb1_compat_and_dsb2_lossless_roundtrip_and_firewall() -> None:
 # ===========================================================================
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.e2e
 def test_feat003_backup_export_import_merge_replace_and_zero_pii(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -686,6 +692,7 @@ def test_feat003_backup_export_import_merge_replace_and_zero_pii(
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.e2e
 def test_feat003_ctl_backup_export_import_and_ui_controls(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -760,6 +767,7 @@ def test_feat002_scrub_pii_text_strips_emails_ansi_and_control_chars() -> None:
     assert "FATAL" in cleaned
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.unit
 def test_feat002_rotating_log_ring_buffer_bounded_disk_and_crash_hooks(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -826,6 +834,7 @@ def test_feat002_rotating_log_ring_buffer_bounded_disk_and_crash_hooks(
         shutdown_diagnostic_logging()
 
 
+@allow_mock("WAIVER-109")
 @pytest.mark.e2e
 def test_feat002_support_bundle_route_cli_tray_and_ui(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

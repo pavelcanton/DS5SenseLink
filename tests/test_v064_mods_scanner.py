@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from scripts import check_catalog_updates
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core import catalog_sync as catalog_sync_mod
 from dualsense_bridge.core import game_scanner as scanner_mod
@@ -242,6 +243,7 @@ class TestInstallerV064HardOracles:
         assert (game_dir / "x.dll").read_bytes() == b"recovered-dll"
         assert not orphan_dir.exists()
 
+    @allow_mock("WAIVER-072")
     def test_cj48_spooled_zip_handle_streams_large_and_rejects_bad_hash(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -375,6 +377,7 @@ class TestScannerV064HardOracles:
         found2 = {g.game_id: g for g in scan_custom_dirs([vault])}
         assert pathlib.Path(found2["rdr2"].install_dir).name == "Red Dead Redemption 2"
 
+    @allow_mock("WAIVER-072")
     def test_cj31_locallow_user_data_dir_and_program_files_blocked(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -746,6 +749,7 @@ class TestCourt4ARegressions:
         assert plan_empty["missing_dependencies"] == ["dep_a"]
         assert plan_empty["ordered_steps"][0]["already_installed"] is False
 
+    @allow_mock("WAIVER-072")
     def test_cj32_failed_mid_swap_restore_preserves_tx_dir_for_recovery(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

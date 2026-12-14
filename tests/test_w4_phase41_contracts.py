@@ -15,6 +15,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from scripts import build_exe, check_catalog_updates
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES
 from dualsense_bridge.protocol.constants import MuteControl
@@ -131,6 +132,7 @@ def test_bug_005_monorepo_skips_unrelated_malformed_tag_before_validation() -> N
         check_catalog_updates._select_matching_release(bad_same_ns, "skyrim-se/v0.2.0")
 
 
+@allow_mock("WAIVER-105")
 def test_bug_005_main_persists_summary_and_github_output_on_cp866_strict_stdout(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -163,9 +165,11 @@ def test_bug_005_main_persists_summary_and_github_output_on_cp866_strict_stdout(
     assert gh_out.is_file() and "has_updates=true" in gh_out.read_text(encoding="utf-8")
 
 
+@allow_mock("WAIVER-105")
 def test_bug_005_transient_503_retries_and_100pct_outage_fails_nonzero(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    @allow_mock("WAIVER-105")
     async def _run_retry_case() -> Any:
         attempts = {"n": 0}
 
@@ -256,6 +260,7 @@ def test_sec_003_validate_mods_catalog_enforces_normalized_api_and_page_repo() -
         check_catalog_updates._validate_mods_catalog([bad_page])
 
 
+@allow_mock("WAIVER-105")
 def test_sec_003_verify_repo_blocks_before_dispatching_any_batch_fetch(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

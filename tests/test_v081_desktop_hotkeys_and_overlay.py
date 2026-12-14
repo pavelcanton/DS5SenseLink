@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__, _cli_runtime, cli
 from dualsense_bridge.core._runtime import _tray_icon as _ti
@@ -49,6 +50,7 @@ def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
     return asyncio.run(coro)
 
 
+@allow_mock("WAIVER-086")
 def _make_app(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
     monkeypatch.setenv("DUALSENSE_DATA_DIR", str(tmp_path))
     transport = MockDualSenseTransport(wire_mode="usb")
@@ -176,6 +178,7 @@ def test_easy_prefs_store_desktop_prefs_defaults_persistence_and_validation(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-086")
 @pytest.mark.unit
 def test_chromium_app_window_url_validation_discovery_and_launch(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -261,6 +264,7 @@ def test_chromium_app_window_url_validation_discovery_and_launch(
         assert _cd.launch_chromium_app_window("http://127.0.0.1:8765") is False
 
 
+@allow_mock("WAIVER-086")
 @pytest.mark.unit
 def test_cli_app_window_and_browser_flags_and_fallback(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -308,6 +312,7 @@ def test_cli_app_window_and_browser_flags_and_fallback(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-086")
 def _make_fake_win32_libs(
     *, fail_hotkeys: set[int] | None = None
 ) -> tuple[Win32TrayLibs, dict[str, list[Any]]]:
@@ -396,6 +401,7 @@ def test_win32_tray_opt_in_hotkeys_wm_hotkey_conflict_and_cleanup() -> None:
     assert backend.get_hotkey_status(wait_s=0.05) == dict.fromkeys(HOTKEY_ACTIONS, "disabled")
 
 
+@allow_mock("WAIVER-086")
 @pytest.mark.unit
 def test_tray_callbacks_and_build_tray_state_desktop_prefs(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -461,6 +467,7 @@ def test_tray_callbacks_and_build_tray_state_desktop_prefs(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-086")
 @pytest.mark.integration
 def test_manifest_and_desktop_prefs_api_with_live_tray_sync(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

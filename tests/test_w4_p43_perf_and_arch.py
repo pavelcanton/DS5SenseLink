@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import haptics
 from dualsense_bridge.core import game_scanner
@@ -42,6 +43,7 @@ def _legacy_read_quoted_vdf_token(text: str, pos: int) -> tuple[str, int]:
     return "".join(out), pos
 
 
+@allow_mock("WAIVER-104")
 @pytest.mark.unit
 def test_p43_perf001_vdf_str_find_tokenizer_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """PERF-001: str.find slice fast-path matches legacy char-by-char VDF scanner identically."""
@@ -60,6 +62,7 @@ def test_p43_perf001_vdf_str_find_tokenizer_exact_parity(monkeypatch: pytest.Mon
         assert fast_tokens == ref_tokens
 
 
+@allow_mock("WAIVER-104")
 @pytest.mark.unit
 def test_p43_perf002_game_scanner_single_scandir_and_symlink_safety(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

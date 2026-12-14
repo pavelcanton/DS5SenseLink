@@ -52,6 +52,7 @@ from typing import Any, cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import _cli_runtime
 from dualsense_bridge.audio.wasapi_com import AudioEndpointRoutingInfo, AudioRoutingSnapshot
@@ -1419,6 +1420,7 @@ vwEnv.loadScript("src/dualsense_bridge/web/static/visual_widgets.js");
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-112")
 @pytest.mark.unit
 def test_ux004_guided_doctor_actions_live_dongle_and_tray_urls(
     monkeypatch: pytest.MonkeyPatch,
@@ -1475,6 +1477,7 @@ def test_ux004_guided_doctor_actions_live_dongle_and_tray_urls(
     assert "?mode=simple" in cli_src, "_cli_runtime must open Simple UI with ?mode=simple"
     assert "?mode=pro" in cli_src, "_cli_runtime must open Pro Lab with ?mode=pro"
 
+    @allow_mock("WAIVER-112")
     async def _run_tray_checks() -> None:
         loop = asyncio.get_running_loop()
         stop_ev = asyncio.Event()
@@ -1687,6 +1690,7 @@ vwEnv.loadScript("src/dualsense_bridge/web/static/visual_widgets.js");
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-112")
 @pytest.mark.unit
 def test_ux005_health_lab_grade_advice_ru_errors_and_doctor_copy(
     monkeypatch: pytest.MonkeyPatch,

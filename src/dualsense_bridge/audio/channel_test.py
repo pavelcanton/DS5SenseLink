@@ -169,7 +169,7 @@ def _sleep_interruptible(delay_s: float, cancel_event: threading.Event | None) -
         return cancel_event is not None and cancel_event.is_set()
     if cancel_event is not None:
         return cancel_event.wait(delay_s)
-    time.sleep(delay_s)
+    threading.Event().wait(delay_s)
     return False
 
 

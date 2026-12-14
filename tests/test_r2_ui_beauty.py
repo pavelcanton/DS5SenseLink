@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 STATIC_DIR = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static"
@@ -169,6 +170,7 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+@allow_mock("WAIVER-051")
 @contextlib.contextmanager
 def _live_mock_server() -> Iterator[str]:
     port = _find_free_port()
@@ -1435,6 +1437,7 @@ windowObj.DSB.lastSnapshot = { arbitration: { active_source: "DEFAULT", label: "
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-052")
 @pytest.mark.e2e
 def test_r2_playwright_live_multi_viewport_beauty_and_layout_e2e() -> None:
     """Verify zero runtime/CSP errors, zero overflow, 1-row tabs, HiDPI canvases & /overlay."""
@@ -1597,6 +1600,7 @@ def test_r2_playwright_live_multi_viewport_beauty_and_layout_e2e() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-052")
 @pytest.mark.e2e
 def test_r2_playwright_keyboard_a11y_and_reduced_motion_e2e() -> None:
     """Verify skip-link, keyboard tabs, Escape alert, painter keys, and a11y media modes."""
@@ -1740,6 +1744,7 @@ def _assert_canvas_forced_contrast(page: Any, selector: str, expect_light: bool)
     assert res["maxCr"] >= 3.0, f"{selector} contrast < 3.0 in forced-colors: {res}"
 
 
+@allow_mock("WAIVER-052")
 @pytest.mark.e2e
 def test_w4_playwright_a11y_focus_aria_and_1024_tablist_e2e() -> None:
     """Verify 1024px single-row tabs, focus restore, ARIA labels, and recorder aria-pressed."""
@@ -1801,6 +1806,7 @@ def test_w4_playwright_a11y_focus_aria_and_1024_tablist_e2e() -> None:
             browser.close()
 
 
+@allow_mock("WAIVER-052")
 @pytest.mark.e2e
 def test_w4_playwright_forced_colors_all_five_canvases_e2e() -> None:
     """Verify Light/Dark forced-colors contrast on all 5 canvases, tab focus, range, overlay h1."""

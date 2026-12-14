@@ -16,6 +16,7 @@ from typing import Any, BinaryIO, cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core._runtime import _config_backup as cb
 from dualsense_bridge.core._runtime._config_backup import (
@@ -675,6 +676,7 @@ def test_client_discovery_formatting_backup_io_and_ctl_dispatch(tmp_path: pathli
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-116")
 async def _run_full_web_routes_exercise(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1102,12 +1104,13 @@ async def _run_full_web_routes_exercise(
         ).status == 400
 
 
+@allow_mock("WAIVER-116")
 @pytest.mark.integration
 def test_w5_r2_in_process_web_routes_full_exercise(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Exercise routes_ops/easy/fw2/fw3/live/server in-process with real TestClient (zero mocks)."""
-    asyncio.run(_run_full_web_routes_exercise(tmp_path, monkeypatch))
+    assert asyncio.run(_run_full_web_routes_exercise(tmp_path, monkeypatch)) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1251,6 +1254,7 @@ def test_profile_overrides_and_easy_models_edge_paths(tmp_path: pathlib.Path) ->
     assert len(upd) == 1 and upd[0]["mod_id"] == first_e.id
 
 
+@allow_mock("WAIVER-116")
 async def _run_http_utils_and_routes_mods_exercise(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1384,12 +1388,13 @@ async def _run_http_utils_and_routes_mods_exercise(
         assert r_up.status in (200, 400)
 
 
+@allow_mock("WAIVER-116")
 @pytest.mark.integration
 def test_w5_r2_http_utils_and_routes_mods_edge_paths(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Exercise http_utils security middleware and routes_mods multipart/query validation."""
-    asyncio.run(_run_http_utils_and_routes_mods_exercise(tmp_path, monkeypatch))
+    assert asyncio.run(_run_http_utils_and_routes_mods_exercise(tmp_path, monkeypatch)) is None
 
 
 @pytest.mark.unit

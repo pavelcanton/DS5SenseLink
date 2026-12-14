@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import live_stream
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -158,6 +159,7 @@ class _ScriptedCapture:
         if self._fail_open is not None:
             raise self._fail_open
 
+    @allow_mock("WAIVER-028")
     def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
         del timeout_ms
         time.sleep(0.002)
@@ -238,6 +240,7 @@ class _ScriptedUsbRender:
             raise OSError("render close error")
 
 
+@allow_mock("WAIVER-028")
 def _wait_until(pred: Any, timeout_s: float = 1.5) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -270,6 +273,7 @@ class _FakeDllFn:
 
 @pytest.mark.unit
 class TestHighResTimerScopePairing:
+    @allow_mock("WAIVER-029")
     def test_timer_scope_exact_pairing_normal_exception_error_and_platform(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -336,6 +340,7 @@ class TestHighResTimerScopePairing:
         with _high_res_timer_scope(1) as acquired:
             assert acquired is False
 
+    @allow_mock("WAIVER-029")
     def test_worker_thread_acquires_and_releases_timer_period_on_stop_and_fatal_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -387,6 +392,7 @@ class TestHighResTimerScopePairing:
 
 @pytest.mark.unit
 class TestBtDeadlinePacingAndQueueCaps:
+    @allow_mock("WAIVER-029")
     def test_bt_deadline_pacing_zero_cumulative_drift_and_stall_reanchor(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -470,6 +476,7 @@ class TestBtDeadlinePacingAndQueueCaps:
         worker._bt_sink = None
         assert worker._emit_bt_chunks([(0.1, -0.1)] * BT_HAPTICS_CHUNK_FRAMES) == 0
 
+    @allow_mock("WAIVER-029")
     def test_bt_pending_and_usb_pending_queue_caps_under_severe_backpressure(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -666,6 +673,7 @@ class TestExhaustiveConnectionYieldMatrix:
             engine.stop_live_haptics()
         assert _wait_until(lambda: not _live_worker_threads())
 
+    @allow_mock("WAIVER-029")
     def test_hotplug_usb_to_disconnect_to_bt_to_dongle_and_auto_resolution(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -933,6 +941,7 @@ class TestWasapiInvalidationRecoveryAndCleanup:
                 f"open_count={sink.open_count}, close_count={sink.close_count}"
             )
 
+    @allow_mock("WAIVER-028")
     def test_mock_loopback_bt_paused_resampling_silence_and_cleanup_errors(self) -> None:
         # 1. MockLoopbackCapture contract
         mc = MockLoopbackCapture(frame_count=64)
@@ -1033,6 +1042,7 @@ class TestWasapiInvalidationRecoveryAndCleanup:
 
 @pytest.mark.unit
 class TestArbitratedLiveConcurrencyOracles:
+    @allow_mock("WAIVER-028", "WAIVER-029")
     def test_tb1_resampler_concurrent_pause_reconfigure_no_attribute_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1081,6 +1091,7 @@ class TestArbitratedLiveConcurrencyOracles:
         wrote = fresh_w._write_usb_render(bad_rate_sink, [(0.1, -0.1)] * 8, [(0.1, -0.1)] * 8, 0.0)
         assert wrote == 8
 
+    @allow_mock("WAIVER-029")
     def test_tb2_generation_stop_event_isolation_and_thread_start_rollback(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1129,6 +1140,7 @@ class TestArbitratedLiveConcurrencyOracles:
             def open(self) -> None:
                 self.open_count += 1
 
+            @allow_mock("WAIVER-028")
             def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
                 del timeout_ms
                 if self.idx == 0:
@@ -1181,6 +1193,7 @@ class TestArbitratedLiveConcurrencyOracles:
         assert caps[1].open_count == caps[1].close_count == 1
         assert mmcss_events.count("enter") == mmcss_events.count("leave") == 2
 
+    @allow_mock("WAIVER-029")
     def test_tb3_reconfigure_transport_does_not_hold_lock_across_wasapi_enum(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1269,6 +1282,7 @@ class TestArbitratedLiveConcurrencyOracles:
         worker.stop()
         assert all(s.open_count == s.close_count for s in sinks)
 
+    @allow_mock("WAIVER-028")
     def test_tb6_bt_prime_race_with_pause_and_transport_swap(self) -> None:
         """TB6 (kills B6): Yield/transport-swap during prime_bt_audio() keeps _bt_primed False."""
         # (a) Pause triggered inside prime_bt_audio() during _open_backends("bt_0x32")
@@ -1332,6 +1346,7 @@ class TestArbitratedLiveConcurrencyOracles:
         assert events_b.index("tx2:prime") < events_b.index("tx2:send")
         w_b.stop()
 
+    @allow_mock("WAIVER-028", "WAIVER-029")
     def test_tb8_unplug_mid_open_unexpected_exception_and_pause_toctou(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1447,6 +1462,7 @@ class TestArbitratedLiveConcurrencyOracles:
         w_mock_disc.stop()
         assert not _live_worker_threads()
 
+    @allow_mock("WAIVER-028")
     def test_tb10_bt_saturation_concurrency_and_usb_pending_reconfig_guard(self) -> None:
         """TB10 (kills B11 + BT stress): Bounded BT queue under concurrency & clean USB reconfig."""
         # (a) Multi-threaded BT saturation stress with slow send + concurrent pause/status/stop
@@ -1457,6 +1473,7 @@ class TestArbitratedLiveConcurrencyOracles:
             def prime_bt_audio(self) -> bytes:
                 return b""
 
+            @allow_mock("WAIVER-028")
             def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
                 assert len(tlv_64b) == 64
                 time.sleep(0.003)
@@ -1464,6 +1481,7 @@ class TestArbitratedLiveConcurrencyOracles:
                 return b""
 
         class _BurstCapture(_ScriptedCapture):
+            @allow_mock("WAIVER-028")
             def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
                 del timeout_ms
                 time.sleep(0.001)

@@ -32,6 +32,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__
 from dualsense_bridge.core.game_detector import GAME_CATALOG
@@ -982,6 +983,7 @@ class TestDownloaderCryptographicAndNetworkOracle:
 
         asyncio.run(_run())
 
+    @allow_mock("WAIVER-030")
     def test_asset_selection_malformed_payloads_batch_sanitization_locks_and_list_staged(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1071,6 +1073,7 @@ class TestDownloaderCryptographicAndNetworkOracle:
         gh_ent = ModCatalog().get("osyka_inputnext")
         valid_zip = _build_real_zip({"ok.ini": b"1"})
 
+        @allow_mock("WAIVER-030")
         async def _run_malformed() -> None:
             for gh_body in (b"[]", b'{"assets": "not-list"}', (b"[" * 3000) + (b"]" * 3000)):
                 dl_m = ModDownloader(
@@ -1364,6 +1367,7 @@ class TestHostileZipAndInstallerOracle:
         assert list(game_dir.rglob("*")) == []
         assert not (tmp_path / "escape.dll").exists()
 
+    @allow_mock("WAIVER-030")
     def test_zip_bomb_high_ratio_and_spoofed_header_rejected_before_filling_disk(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1465,6 +1469,7 @@ class TestHostileZipAndInstallerOracle:
             inst.install_staged_zip("col_target_b", game_dir_b)
         assert _snapshot_tree(game_dir_b) == before_b
 
+    @allow_mock("WAIVER-030")
     def test_blocked_dangerous_extensions_and_sensitive_target_directories(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1621,6 +1626,7 @@ class TestHostileZipAndInstallerOracle:
                     "dot_ext", "dot.zip", _build_real_zip({dot_payload: b"import os\n"})
                 )
 
+    @allow_mock("WAIVER-030")
     def test_atomic_rollback_invariant_five_file_archive_on_file4_write_error(
         self,
         tmp_path: pathlib.Path,
@@ -1748,6 +1754,7 @@ class TestHostileZipAndInstallerOracle:
                 if p.is_file():
                     p.chmod(stat.S_IWRITE | stat.S_IREAD)
 
+    @allow_mock("WAIVER-030")
     def test_full_install_manifest_clean_uninstall_backup_restore_and_edge_cases(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1904,6 +1911,7 @@ class TestHostileZipAndInstallerOracle:
 class TestGameScannerHostileTreesAndZeroSmbEgress:
     """Multi-launcher mock trees, zero-egress SMB UNC rejection & symlink-loop safety."""
 
+    @allow_mock("WAIVER-030")
     def test_multi_launcher_mock_trees_dedup_nested_layouts_and_readonly_invariant(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2107,6 +2115,7 @@ class TestGameScannerHostileTreesAndZeroSmbEgress:
             assert [g.game_id for g in scan_rockstar_installs()] == ["gta5_legacy"]
             monkeypatch.undo()
 
+    @allow_mock("WAIVER-030")
     def test_vdf_and_epic_unc_smb_paths_rejected_with_zero_stat_egress(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2163,6 +2172,7 @@ class TestGameScannerHostileTreesAndZeroSmbEgress:
         smb_hits = [p for p in probed if "evil.local" in p.lower()]
         assert smb_hits == [], f"SMB egress attempted on UNC paths: {smb_hits}"
 
+    @allow_mock("WAIVER-030")
     def test_steam_acf_installdir_unc_smb_rejected_with_zero_stat_egress(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2210,6 +2220,7 @@ class TestGameScannerHostileTreesAndZeroSmbEgress:
         assert found == []
         assert not [p for p in probed if "evil.local" in p.lower()]
 
+    @allow_mock("WAIVER-030")
     def test_rockstar_and_registry_unc_smb_rejected_with_zero_stat_egress(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

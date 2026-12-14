@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import (
     MAX_USER_SCAN_DIRS,
@@ -141,6 +142,7 @@ class TestInstalledGameEnrichmentAndZeroPii:
 class TestSixNewLaunchersZeroPii:
     """Read-only Zero-PII scanners for Xbox, GOG, Ubisoft, EA, Heroic, and Battle.net."""
 
+    @allow_mock("WAIVER-033")
     def test_xbox_scanner_entity_safe_xml_and_permission_resilience(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -197,6 +199,7 @@ class TestSixNewLaunchersZeroPii:
         monkeypatch.setattr(os, "scandir", _deny_scandir)
         assert scan_xbox_games(xbox_roots=[locked]) == []
 
+    @allow_mock("WAIVER-033")
     def test_gog_scanner_info_json_and_never_touches_galaxy_db(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -238,6 +241,7 @@ class TestSixNewLaunchersZeroPii:
         assert found[0].steam_app_id == 1091500
         assert found[0].passthrough_mode == "native_usb_yield"
 
+    @allow_mock("WAIVER-033")
     def test_ubisoft_ea_and_battlenet_scanners(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -322,6 +326,7 @@ class TestSixNewLaunchersZeroPii:
             assert [g.game_id for g in scan_ea_games()] == ["dead_space_remake"]
             assert [g.game_id for g in scan_battlenet_games()] == ["cod_hq"]
 
+    @allow_mock("WAIVER-033")
     def test_heroic_scanner_installed_json_only_never_reads_user_or_config_json(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -396,6 +401,7 @@ class TestSixNewLaunchersZeroPii:
         bad_file.write_text("{corrupt", encoding="utf-8")
         assert len(scan_heroic_games(heroic_files=[list_file, bad_file])) == 1
 
+    @allow_mock("WAIVER-033")
     def test_xml_parser_and_winreg_discovery_edge_cases(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -502,6 +508,7 @@ class TestStandaloneCustomGameFoldersAndPersistence:
             assert "install_dir" not in pub
             assert str(tmp_path) not in json.dumps(pub)
 
+    @allow_mock("WAIVER-033")
     def test_validate_safe_scan_dir_rejects_system_unc_roots_and_junctions(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1307,6 +1314,7 @@ class TestModVersionPatchHealthAndAtomicUpdate:
 class TestJudgeSecurityAndRuntimeRegressions:
     """Regression oracles for all wave1-judge-1 (#267) and wave1-judge-2 (#268) findings."""
 
+    @allow_mock("WAIVER-033")
     def test_scan_dir_blocks_ancestors_appdata_special_dirs_and_caps_32_roots(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1364,6 +1372,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         (dirs33[-1] / "RDR2.exe").write_bytes(b"MZ")
         assert scan_custom_dirs(dirs33) == []
 
+    @allow_mock("WAIVER-033")
     def test_scan_custom_dirs_direntry_oserror_and_launcher_dedup(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1420,6 +1429,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         )
         assert [(g.game_id, g.launcher) for g in merged] == [("rdr2", "gog")]
 
+    @allow_mock("WAIVER-033")
     def test_user_scan_dirs_default_parity_and_deleted_folder_removal(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1469,6 +1479,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
             "Spider-Man Icons-660-1-0a-1700000000.zip", cat
         ) == "nexus_rdr2_ps_icons"
 
+    @allow_mock("WAIVER-033")
     def test_verify_health_per_mod_resilience_and_atomic_update_hardening(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: Any
     ) -> None:
@@ -1586,6 +1597,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         assert "SecretPath" not in caplog.text
         assert sha_v1  # sanity check
 
+    @allow_mock("WAIVER-033")
     def test_concurrent_uninstall_no_resurrection_and_symlink_guards(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1701,6 +1713,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         with pytest.raises(ValueError, match="connection_plans"):
             _parse_buyers_guide({"revisions": [{"id": "r1"}], "connection_plans": []})
 
+    @allow_mock("WAIVER-033")
     def test_game_scanner_path_xml_and_registry_defensive_edges(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1748,6 +1761,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         monkeypatch.undo()
         assert gs._query_hklm_values(r"SOFTWARE\__NonExistent_DSB_Key__", ("x",)) == {}
 
+    @allow_mock("WAIVER-033")
     def test_game_scanner_launcher_fallback_edges(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1820,6 +1834,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         monkeypatch.setattr(os, "scandir", lambda _p: (_ for _ in ()).throw(OSError("perm")))
         assert scan_custom_dirs([c_root], cat) == []
 
+    @allow_mock("WAIVER-033")
     def test_installer_health_and_update_manifest_edges(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1904,6 +1919,7 @@ class TestJudgeSecurityAndRuntimeRegressions:
         rec2 = asyncio.run(inst.atomic_update_mod("edge_mod", dl_ok, target_game_dir=game_dir))
         assert rec2.zip_sha256 == z2_sha
 
+    @allow_mock("WAIVER-033")
     def test_installer_update_mid_uninstall_rollback_edges(
         self,
         tmp_path: pathlib.Path,

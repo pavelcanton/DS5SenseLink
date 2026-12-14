@@ -29,6 +29,7 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr, ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -442,6 +443,7 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         assert s6["audio"]["loopback"]["mode"] == "system_loopback_fallback"
         assert len(s6["output"]["right_curve"]) == 10
 
+    @allow_mock("WAIVER-003")
     def test_snapshot_cache_atomic_update_under_concurrent_readers(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -482,6 +484,7 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         assert res_t1.get("product_name") == "DS5-B"
         assert res_t1.get("path") == "<redacted>"
 
+    @allow_mock("WAIVER-003")
     def test_hotplug_disconnect_auto_rediscover_and_ds5dongle_wake_resync(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -511,6 +514,7 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
             discover_and_open_hid_transport(lambda: [], lambda d: _FakePhysicalTransport(d)) is None
         )
 
+        @allow_mock("WAIVER-003")
         async def _run() -> None:
             # 1. Start engine on initially-closed tx1 -> opens tx1, sends initial state
             await engine.start(poll_hz=200.0)
@@ -1126,6 +1130,7 @@ class TestProfilesAndCommandArbiterOracle:
                 {"id": "strict_profile", "name": "Strict", "unexpected_extra_key": "evil"}
             )
 
+    @allow_mock("WAIVER-003")
     def test_profile_store_atomic_write_corrupt_json_recovery_and_traversal_guard(
         self,
         tmp_path: pathlib.Path,
@@ -1383,6 +1388,7 @@ class TestTriggerRecordingOracle:
 class TestGameDetectorOracle:
     """Foreground Win32 process probe & 57-game catalog lookup oracle."""
 
+    @allow_mock("WAIVER-003")
     def test_game_detector_all_games_and_win32_process_probe_failure_modes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1485,6 +1491,7 @@ class TestGameDetectorOracle:
 class TestDoctorPassiveAndPiiScrubbingOracle:
     """Hard passive-only TCP invariant, GetExtendedTcpTable parsing & PII scrubbing oracles."""
 
+    @allow_mock("WAIVER-003")
     def test_hard_passive_only_invariant_zero_tcp_connect_and_tcp_table_parsing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1683,6 +1690,7 @@ class TestDoctorPassiveAndPiiScrubbingOracle:
                 f"PII / secret {forbidden!r} survived in DiagnosticReport.to_dict()!"
             )
 
+    @allow_mock("WAIVER-003")
     def test_doctor_all_checks_matrices_inf_parser_winreg_bluetooth_and_wasapi(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1968,6 +1976,7 @@ class TestDoctorPassiveAndPiiScrubbingOracle:
             assert probe.has_active_bluetooth_radio() is False
             monkeypatch.undo()
 
+    @allow_mock("WAIVER-003")
     def test_wave3_doctor_dll_pinning_log_scrub_loopback_and_public_exports(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:

@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import _cli_runtime as cr
 from dualsense_bridge import cli as cli_mod
@@ -143,6 +144,7 @@ class TestFix02CliAutostartAndWindowedGuard:
         assert "ERROR:" in captured.err
         assert "3240" in captured.err
 
+    @allow_mock("WAIVER-078")
     def test_run_autostart_cli_catches_oserror_and_scrubs_pii(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -156,6 +158,7 @@ class TestFix02CliAutostartAndWindowedGuard:
         assert "ERROR:" in err_txt
         assert "SecretAlice" not in err_txt
 
+    @allow_mock("WAIVER-078")
     def test_cli_main_top_level_catches_valueerror_and_exception_scrubbed(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -173,6 +176,7 @@ class TestFix02CliAutostartAndWindowedGuard:
         err_r = capsys.readouterr().err
         assert "ERROR:" in err_r and "SecretBob" not in err_r
 
+    @allow_mock("WAIVER-078")
     def test_run_serve_always_releases_mutex_when_teardown_raises_cancelled(self) -> None:
         released: list[bool] = []
         fake_mutex = SimpleNamespace(already_running=False, release=lambda: released.append(True))
@@ -206,6 +210,7 @@ class TestFix03And04Win32TrayShowtipKeyboardAndIdlePoll:
         assert (nid.uFlags & wt.NIF_SHOWTIP) == wt.NIF_SHOWTIP
         assert nid.uFlags == (wt.NIF_MESSAGE | wt.NIF_ICON | wt.NIF_TIP | wt.NIF_SHOWTIP)
 
+    @allow_mock("WAIVER-078")
     def test_nin_select_keyselect_settingchange_and_update_state_short_circuit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -273,6 +278,7 @@ class TestFix03And04Win32TrayShowtipKeyboardAndIdlePoll:
 
 
 class TestFix05LiveStreamCustomCaptureFallback:
+    @allow_mock("WAIVER-077", "WAIVER-078")
     @pytest.mark.parametrize(
         "exc",
         [
@@ -294,6 +300,7 @@ class TestFix05LiveStreamCustomCaptureFallback:
             def open(self) -> None:
                 self.opened += 1
 
+            @allow_mock("WAIVER-077")
             def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
                 _ = timeout_ms
                 time.sleep(0.005)
@@ -396,6 +403,7 @@ class TestFix06AudioTriggerDeadConfigResolution:
 
 
 class TestFix07HidSemTimeoutStreakLocking:
+    @allow_mock("WAIVER-078")
     def test_read_and_write_streaks_isolated_and_write_streak_mutated_under_write_lock(
         self,
     ) -> None:
@@ -456,6 +464,7 @@ class TestFix08ProcessFollowIgnoredExe:
 
 
 class TestFix09HijackWatcherLifecycleRace:
+    @allow_mock("WAIVER-078")
     def test_stop_in_callback_then_restart_uses_fresh_session_events(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -491,6 +500,7 @@ class TestFix09HijackWatcherLifecycleRace:
         assert old_stop_evt.is_set()
         hw.stop()
 
+    @allow_mock("WAIVER-078")
     def test_stop_concurrent_with_slow_start_returns_false(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -521,6 +531,7 @@ class TestFix09HijackWatcherLifecycleRace:
 
 
 class TestFix10PiiAmbiguousEnglishWordsGuard:
+    @allow_mock("WAIVER-078")
     @pytest.mark.parametrize("word", ["Will", "Link", "Mark", "Grace", "Max", "Page"])
     def test_ambiguous_words_preserved_lowercase_but_scrubbed_capitalized_and_in_paths(
         self, monkeypatch: pytest.MonkeyPatch, word: str
@@ -755,6 +766,7 @@ class TestAutoChainsAstMutationKillers:
         assert chains.maybe_scan_secondary_pads(yield_active=False, is_mock=False, now=58.0) is True
         assert scans == [1]
 
+    @allow_mock("WAIVER-078")
     def test_m26_m27_m28_m29_evaluate_usb_after_bt_audio_boundaries_and_4ch(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -810,6 +822,7 @@ class TestAutoChainsAstMutationKillers:
         ) is False
         assert chains._usb_after_bt_locked is False
 
+    @allow_mock("WAIVER-078")
     def test_m30_m31_evaluate_debounced_conflicts_exact_10s_and_non_hijack_warn(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -874,6 +887,7 @@ class TestAutoChainsAstMutationKillers:
         asyncio.run(ac._try_promote_bt_to_usb(host, chains, now=10.0))
         assert recorded_kw and r"\\?\hid#bt_pad" in recorded_kw[0]["exclude_paths"]
 
+    @allow_mock("WAIVER-078")
     def test_m34_on_engine_tick_treats_pid_zero_as_none(self, tmp_path: pathlib.Path) -> None:
         seen_pids: list[int | None] = []
         tx = SimpleNamespace(is_connected=True, device_info=DeviceInfo(
@@ -949,6 +963,7 @@ class TestWin32HidAstMutationKillers:
             "pico_usb_detected": False,
         }
 
+    @allow_mock("WAIVER-078")
     def test_m66_scan_usb_interface_markers_exact_512_cap(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

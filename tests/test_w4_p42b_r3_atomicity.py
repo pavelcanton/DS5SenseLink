@@ -7,6 +7,7 @@ import pathlib
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.core._runtime._config_backup import ConfigBackupService
@@ -53,6 +54,7 @@ def test_r3_b1_lossless_pro_export_replace_preserves_chords_and_haptics(
     assert eng.get_easy_prefs_store().load()["pro_features"] == {}
 
 
+@allow_mock("WAIVER-103")
 @pytest.mark.unit
 def test_r3_b2_clean_and_partial_install_rollback_on_easy_prefs_failure(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -188,6 +190,7 @@ def test_r3_b2_replace_omitted_and_partial_pro_settings_and_merge_extras(
     assert after["led_effects"]["mode"] == "battery"
 
 
+@allow_mock("WAIVER-103")
 @pytest.mark.unit
 def test_r3_b3_catalog_manager_two_file_write_atomicity(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

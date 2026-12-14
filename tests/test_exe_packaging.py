@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import aiohttp
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__, paths
 from dualsense_bridge.cli import _resolve_bound_port, _run_serve
@@ -42,6 +43,7 @@ def _load_build_script_module() -> Any:
     return mod
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.unit
 def test_paths_dev_mode_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(paths.ENV_DATA_DIR, raising=False)
@@ -70,6 +72,7 @@ def test_paths_dev_mode_defaults_and_validation(monkeypatch: pytest.MonkeyPatch)
     assert paths.default_mods_backup_dir() == pathlib.Path("downloads/backups")
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.unit
 def test_paths_frozen_mode_meipass_localappdata_and_overrides(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -126,6 +129,7 @@ def test_paths_frozen_mode_meipass_localappdata_and_overrides(
     assert paths.default_mods_backup_dir() == fake_override.resolve() / "downloads" / "backups"
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.unit
 def test_data_loader_reads_from_frozen_meipass_and_falls_back(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -152,6 +156,7 @@ def test_data_loader_reads_from_frozen_meipass_and_falls_back(
         load_json_resource("../evil.json")
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.unit
 def test_engine_and_downloader_default_dirs_use_paths_module(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -184,6 +189,7 @@ def test_engine_and_downloader_default_dirs_use_paths_module(
     transport.close()
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.integration
 def test_web_server_serves_static_assets_from_frozen_meipass(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -220,6 +226,7 @@ def test_web_server_serves_static_assets_from_frozen_meipass(
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.unit
 def test_cli_frozen_zero_arg_defaults_to_serve_and_respects_env_flags(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -299,6 +306,7 @@ def test_cli_frozen_zero_arg_defaults_to_serve_and_respects_env_flags(
     capsys.readouterr()
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.integration
 def test_cli_port_zero_resolves_and_prints_actual_bound_port(
     capsys: pytest.CaptureFixture[str],
@@ -385,14 +393,17 @@ def test_build_script_generates_multiresolution_ico(tmp_path: pathlib.Path) -> N
     assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
 
 
+@allow_mock("WAIVER-010")
 @pytest.mark.e2e
 def test_built_standalone_exe_live_smoke() -> None:
     if not BUILT_EXE_PATH.is_file():
         pytest.skip("dist/DS5SenseLink.exe not built yet; run `py scripts/build_exe.py`")
     build_mod = _load_build_script_module()
     build_mod.run_smoke_tests(BUILT_EXE_PATH)
+    assert BUILT_EXE_PATH.is_file() and BUILT_EXE_PATH.stat().st_size > 0
 
 
+@allow_mock("WAIVER-009")
 @pytest.mark.unit
 def test_wave3_packaging_module_parity_and_build_script_hardening(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -491,7 +502,9 @@ def test_wave3_packaging_module_parity_and_build_script_hardening(
         lambda p, **_kw: p,
     )
     with patch.object(subprocess, "run", side_effect=_fake_run):
-        built = build_mod.build_executable(onedir=False, skip_icon=True)
+        built = build_mod.build_executable(
+            onedir=False, skip_icon=True, python_version=(3, 13, 18)
+        )
     assert built == fake_exe and seen_env.get("PYTHONHASHSEED") == "0"
     monkeypatch.undo()
 

@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli
 from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
@@ -415,6 +416,7 @@ def test_fw2_all_14_rest_routes_happy_path_and_dual_envelope(tmp_path: pathlib.P
 
 @pytest.mark.e2e
 def test_fw2_rest_csrf_validation_port_3240_and_error_sanitization(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-020")
     async def _run() -> None:
         async with _open_fw2_server(tmp_path) as (client, engine, auth):
             # CSRF 403 on all 9 mutating routes when token missing or wrong
@@ -932,6 +934,7 @@ def test_engine_passport_zero_pii_actuator_bench_and_callbacks(tmp_path: pathlib
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-020")
 @pytest.mark.integration
 def test_cli_fw2_flags_port_3240_minimized_tray_dsu_and_teardown(
     capsys: pytest.CaptureFixture[str],
@@ -963,6 +966,7 @@ def test_cli_fw2_flags_port_3240_minimized_tray_dsu_and_teardown(
     assert captured["enable_tray"] is True and captured["open_browser"] is False
 
     # 4. Live _run_serve with DSU + injectable spy tray backend + callbacks + on_quit teardown
+    @allow_mock("WAIVER-020")
     async def _live_tray_and_dsu() -> None:
         tcp_port = _find_free_tcp_port()
         dsu_port = _find_free_udp_port()
@@ -1162,6 +1166,7 @@ def test_fw2_audit_round1_regressions_pump_yield_reset_eco_cli_and_routes(
     from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache, build_engine_snapshot
 
     # --- Item #1: FastHidInputPump rapid stop/start -> per-thread stop_evt, 0 duplicates ---
+    @allow_mock("WAIVER-020")
     async def _test_pump_and_lifecycle() -> None:
         info = DeviceInfo("usb://r1", SONY_VID, DUALSENSE_PID, "DS5", "usb")
         tx = _BurstPhysicalTransport(info, raw_imu_calibration=build_feature_calibration_report())
@@ -1342,6 +1347,7 @@ def test_fw2_audit_round1_regressions_pump_yield_reset_eco_cli_and_routes(
     assert cli._run_serve_cli(bad_ns) == 2
 
     # --- Item #6: _teardown_serve defers CancelledError & cancels tray_bg_tasks ---
+    @allow_mock("WAIVER-020")
     async def _test_teardown_cancel() -> None:
         order: list[str] = []
 
@@ -1367,6 +1373,7 @@ def test_fw2_audit_round1_regressions_pump_yield_reset_eco_cli_and_routes(
     asyncio.run(_test_teardown_cancel())
 
     # --- Items #12 & #13 REST edge cases: 10**400, NaN/Inf, bool-for-float, {}, level=null ---
+    @allow_mock("WAIVER-020")
     async def _test_rest_edges() -> None:
         async with _open_fw2_server(tmp_path) as (client, engine, auth):
             # Overflow 10**400 -> HTTP 400 (not 500)

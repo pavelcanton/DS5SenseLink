@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 from aiohttp import web
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -646,6 +647,7 @@ class _V063StandbyServer:
     dongle_state: dict[str, Any]
 
 
+@allow_mock("WAIVER-062")
 @contextlib.contextmanager
 def _live_v063_standby_server(tmp_path: pathlib.Path) -> Iterator[_V063StandbyServer]:
     ready = threading.Event()
@@ -737,6 +739,7 @@ def _live_v063_standby_server(tmp_path: pathlib.Path) -> Iterator[_V063StandbySe
             th.join(timeout=8.0)
 
 
+@allow_mock("WAIVER-062", "WAIVER-063")
 @pytest.mark.e2e
 def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canvas(
     tmp_path: pathlib.Path,

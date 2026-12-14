@@ -27,6 +27,7 @@ import pytest
 from aiohttp import web
 from aiohttp.abc import AbstractResolver, ResolveResult
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__, _cli_runtime, cli, paths
 from dualsense_bridge.audio import (
@@ -99,6 +100,7 @@ class _FakeSsrfResolver(AbstractResolver):
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_bug009_graceful_shutdown_endpoint_ctl_and_serve_exit(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -182,6 +184,7 @@ def test_bug009_graceful_shutdown_endpoint_ctl_and_serve_exit(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_bug011_utf8_streams_ctl_json_errors_console_attach_and_mock_env(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -362,6 +365,7 @@ def test_sec007_catalog_sync_and_updater_ssrf_pinning() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_sec005_probe_deadline_nested_json_topdown_reparse_and_scoped_temp(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -378,6 +382,7 @@ def test_sec005_probe_deadline_nested_json_topdown_reparse_and_scoped_temp(
     class _EvilHandler(BaseHTTPRequestHandler):
         mode = "nested"
 
+        @allow_mock("WAIVER-110")
         def do_GET(self) -> None:
             if self.mode == "nested":
                 body = (b"[" * 2500) + (b"]" * 2500)
@@ -470,6 +475,7 @@ def test_sec005_probe_deadline_nested_json_topdown_reparse_and_scoped_temp(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_bug006_build_exe_isolated_temp_graceful_teardown_and_port8765(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -546,6 +552,7 @@ def test_bug006_build_exe_isolated_temp_graceful_teardown_and_port8765(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-110", "WAIVER-111")
 @pytest.mark.unit
 def test_bug055_dsx_udp_races_audio_loop_stop_self_port_and_error_counts() -> None:
     tx = MockDualSenseTransport()
@@ -755,6 +762,7 @@ def test_bug059_ws_broadcaster_serializes_broadcast_and_pong() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_bug012_localhost_ephemeral_uniform_port_and_frozen_fallback(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -825,6 +833,7 @@ def test_bug012_localhost_ephemeral_uniform_port_and_frozen_fallback(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_arch001_wasapi_timer_facade_audio_matcher_usb_skip_and_bthaptics(
     monkeypatch: pytest.MonkeyPatch,
@@ -983,6 +992,7 @@ def test_bug032_easy_playground_bt_rumble_and_eco_roundtrip(tmp_path: pathlib.Pa
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_bug044_catalog_deprecated_fallback_case_merge_orphan_meta_and_cancel_notify(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1094,6 +1104,7 @@ def test_bug044_catalog_deprecated_fallback_case_merge_orphan_meta_and_cancel_no
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_sec008_scanner_engine_junction_offline_bypass_and_pf_allowlist_parity(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1204,6 +1215,7 @@ def test_arch002_m11_m12_acyclic_scrub_osc_toolhelp_and_public_accessors() -> No
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_hw010_zero_pii_scrubbers_http_utils_and_fs_safe(
     monkeypatch: pytest.MonkeyPatch,
@@ -1248,6 +1260,7 @@ def test_hw010_zero_pii_scrubbers_http_utils_and_fs_safe(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-111")
 @pytest.mark.unit
 def test_proto006_static_canonical_utf8_content_type(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

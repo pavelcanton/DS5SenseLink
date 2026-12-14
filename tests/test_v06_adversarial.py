@@ -30,6 +30,7 @@ from aiohttp import web
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio._session_probe import ActiveAudioSession
 from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
@@ -436,6 +437,7 @@ def _assert_zero_pii_error(exc: BaseException) -> None:
     assert not re.search(r"(?i)[A-Z]:\\Users\\", msg), f"Windows user path leaked: {msg!r}"
 
 
+@allow_mock("WAIVER-084")
 @pytest.mark.unit
 @settings(deadline=None, max_examples=120, derandomize=True)
 @given(raw_path=_ADV_SCAN_PATHS)
@@ -689,6 +691,7 @@ def test_v06_chaos_easy_preset_feel_test_yield_r2_auto_chains_and_device_watcher
                 easy.adjust_haptics_strength(10 if i % 8 == 0 else -10)
             easy.poll_pending_release()
 
+    @allow_mock("WAIVER-083")
     def _w_feel_test() -> None:
         for _ in range(120):
             if stop_evt.is_set():
@@ -697,6 +700,7 @@ def test_v06_chaos_easy_preset_feel_test_yield_r2_auto_chains_and_device_watcher
             assert res["reason"] in ("ok", "cooldown", "yield_active", "r2_pressed")
             time.sleep(0.002)
 
+    @allow_mock("WAIVER-083")
     def _w_yield_r2() -> None:
         for i in range(160):
             if stop_evt.is_set():
@@ -805,6 +809,7 @@ def test_v06_chaos_easy_preset_feel_test_yield_r2_auto_chains_and_device_watcher
     latest_cb: list[tuple[Any, int]] = []
 
     class _ConcurrentFakeCfgMgr:
+        @allow_mock("WAIVER-083")
         def CM_Register_Notification(  # noqa: N802
             self, p_filter: Any, p_ctx: int, p_cb: Any, p_out: Any
         ) -> int:
@@ -1098,6 +1103,7 @@ class _FixedProbe:
         return self.exe
 
 
+@allow_mock("WAIVER-084")
 @contextlib.contextmanager
 def _live_journey_server(
     tmp_path: pathlib.Path, *, fg_exe: str | None = None
@@ -1180,6 +1186,7 @@ def _live_journey_server(
             th.join(timeout=8.0)
 
 
+@allow_mock("WAIVER-083")
 def _wait_until(pred: Any, *, timeout_s: float = 4.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -1217,6 +1224,7 @@ def _run_ctl_easy_preset(port: int, preset: str) -> dict[str, Any]:
     return parsed
 
 
+@allow_mock("WAIVER-084", "WAIVER-085")
 @pytest.mark.e2e
 def test_v06_e2e_novice_to_pro_live_edge_journey(tmp_path: pathlib.Path) -> None:
     """Full Novice->Pro live Edge E2E (ZERO /api/easy/* stubs, ZERO console/page/CSP/HTTP errs)."""
@@ -1647,6 +1655,7 @@ out.loneSurrogate = mId("RDR2-\uD800-660-1-0.zip", data.mods);
     assert "Не удалось определить мод" in res["autoRejectStatus"]
 
 
+@allow_mock("WAIVER-084")
 @pytest.mark.integration
 def test_v06_regression_atomic_update_post_commit_cancel_no_resurrection_or_clobber(
     tmp_path: pathlib.Path,
@@ -1700,6 +1709,7 @@ def test_v06_regression_atomic_update_post_commit_cancel_no_resurrection_or_clob
                 return HttpResponseData(200, {}, body)
             return HttpResponseData(200, {}, zip_v2)
 
+    @allow_mock("WAIVER-084")
     async def _run_case(label: str, *, concurrent_uninstall: bool) -> None:
         case_dir = tmp_path / label
         staging, backups = case_dir / "staging", case_dir / "backups"

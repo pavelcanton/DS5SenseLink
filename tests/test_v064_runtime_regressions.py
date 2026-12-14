@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio._session_probe import ActiveAudioSession
 from dualsense_bridge.core._runtime._auto_chains import (
@@ -104,6 +105,7 @@ def _make_fake_toolhelp_libs(
     return user32, kernel32
 
 
+@allow_mock("WAIVER-074")
 def test_cj02_explicit_mock_toggle_and_hardware_guard(tmp_path: pathlib.Path) -> None:
     eng = _make_engine(tmp_path)
     assert eng.get_snapshot()["explicit_mock"] is False
@@ -160,6 +162,7 @@ def test_cj06_multi_pad_secondary_polling_and_4slot_dsu() -> None:
     hub.close_all()
 
 
+@allow_mock("WAIVER-074")
 def test_cj09_single_f7_arbiter_defers_when_autofollow_enabled(tmp_path: pathlib.Path) -> None:
     eng = _make_engine(tmp_path)
     eng._fw3._auto_follow.set_enabled(True)
@@ -198,6 +201,7 @@ def test_cj09_single_f7_arbiter_defers_when_autofollow_enabled(tmp_path: pathlib
     assert attached == [4242]
 
 
+@allow_mock("WAIVER-074")
 def test_cj10_manual_haptics_override_and_failed_start_no_auto_claim(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -257,6 +261,7 @@ def test_cj11_bt_to_usb_identity_match_and_candidate_filter() -> None:
     assert [d.path for d in filtered] == [usb_same.path]
 
 
+@allow_mock("WAIVER-074")
 def test_cj12_cold_standby_starts_watchers_while_explicit_mock_skips(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -321,6 +326,7 @@ def test_cj38_health_bench_insufficient_data_and_board_revision() -> None:
     )
 
 
+@allow_mock("WAIVER-074")
 def test_cj39_feel_test_mock_error_and_hid_rumble_fallback(tmp_path: pathlib.Path) -> None:
     eng = _make_engine(tmp_path)
     ctrl = EasyPresetController(eng, prefs_store=EasyPrefsStore(tmp_path / "prefs.json"))
@@ -491,6 +497,7 @@ def test_t1_lib03_profile_store_origin_delete_reset_clone(tmp_path: pathlib.Path
         store.get("my_custom_clone")
 
 
+@allow_mock("WAIVER-074")
 def test_t1_hw04_hw06_dock_sleep_battery_alerts_and_usb_after_bt(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -577,6 +584,7 @@ def test_cj36_async_foreground_probe_offload_single_flight(tmp_path: pathlib.Pat
     worker_tids: list[int] = []
     release = threading.Event()
 
+    @allow_mock("WAIVER-074")
     async def _run() -> None:
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
@@ -606,6 +614,7 @@ def test_cj36_async_foreground_probe_offload_single_flight(tmp_path: pathlib.Pat
     assert worker_tids[0] != main_tid
 
 
+@allow_mock("WAIVER-074")
 def test_b3_block04_headphones_startup_and_start_live_haptics_routing(
     tmp_path: pathlib.Path,
 ) -> None:

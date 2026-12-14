@@ -32,6 +32,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -339,6 +340,7 @@ def test_feat01_audio_default_hijack_and_haptics_health() -> None:
     assert issues == {"channels_lt_4", "unexpected_channel_mask", "muted", "low_volume"}
 
 
+@allow_mock("WAIVER-113")
 def test_feat01_steam_vdf_parser_reparse_bounds_and_zero_pii(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -516,6 +518,7 @@ def test_feat01_steam_vdf_parser_reparse_bounds_and_zero_pii(
     monkeypatch.undo()
 
 
+@allow_mock("WAIVER-113")
 def test_feat01_competing_hid_apps_probe_and_doctor_integration(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -685,6 +688,7 @@ def test_feat01_competing_hid_apps_probe_and_doctor_integration(
 # =============================================================================
 
 
+@allow_mock("WAIVER-113")
 def test_feat02_auto_follow_state_machine_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = AutoFollowConfig(enabled=True, match_mode="all_non_ignored", focus_debounce_s=1.0)
     assert cfg.to_dict()["match_mode"] == "all_non_ignored"
@@ -811,6 +815,7 @@ def test_feat02_auto_follow_state_machine_and_validation(monkeypatch: pytest.Mon
     assert "4242" in mock_cap.endpoint_name
 
 
+@allow_mock("WAIVER-113")
 def test_feat02_ppl_fallback_and_engine_api_integration(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1004,6 +1009,7 @@ def test_feat03_ctl_validation_security_and_stdlib_cold_import() -> None:
     assert "COLD_OK" in proc.stdout
 
 
+@allow_mock("WAIVER-113")
 def test_feat03_ctl_live_server_end_to_end_and_error_paths(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1604,6 +1610,7 @@ def test_wave5_architecture_ast_loc_and_security_hygiene() -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-113")
 def test_round2_fix01_to_fix06_regressions(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

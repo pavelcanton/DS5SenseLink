@@ -14,6 +14,7 @@ import zlib
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 from tests.test_win32_hid import _make_libs
 
 from dualsense_bridge.core.health_bench import (
@@ -312,6 +313,7 @@ class TestTransportRawImuCalibration:
         with pytest.raises(TypeError, match="raw_imu_calibration"):
             mock.set_raw_imu_calibration(cast(Any, "not-bytes"))
 
+    @allow_mock("WAIVER-019")
     def test_win32_hid_bt_and_usb_feature_05_retention_and_clear(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -367,6 +369,7 @@ class TestTransportRawImuCalibration:
         orig_ioctl = k32_cc.DeviceIoControl
         close_t: list[threading.Thread] = []
 
+        @allow_mock("WAIVER-018")
         def _ioctl_and_close(*args: Any) -> bool:
             res = orig_ioctl(*args)
             if not close_t:
@@ -561,6 +564,7 @@ class TestControllerHealthBench:
         bench.record_sample(InputState(lx=50, ly=128), host_monotonic_s=23.950)  # neg elapsed
         assert bench.get_metrics()["sticks"]["left"]["snapback_count"] == 0
 
+    @allow_mock("WAIVER-019")
     def test_actuator_bench_firewall_zero_pii_passport_grades_and_validation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1019,6 +1023,7 @@ class TestDsuMotionServerLiveUdp:
 
         asyncio.run(_scenario())
 
+    @allow_mock("WAIVER-019")
     def test_start_bind_firewall_cleanup_and_closed_loop_cross_thread_push(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1039,6 +1044,7 @@ class TestDsuMotionServerLiveUdp:
             def sendto(self, _data: bytes, _addr: Any) -> None:
                 pass
 
+        @allow_mock("WAIVER-019")
         async def _check_bind_guards() -> None:
             loop = asyncio.get_running_loop()
             for bad_sock, err_re in (

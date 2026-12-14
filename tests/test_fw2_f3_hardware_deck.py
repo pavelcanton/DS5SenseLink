@@ -14,6 +14,7 @@ from ctypes import wintypes
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import endpoint_volume as ev_mod
 from dualsense_bridge.audio.endpoint_volume import (
@@ -507,6 +508,7 @@ def test_mock_endpoint_controller_operations_validation_and_threads() -> None:
     assert not errors
 
 
+@allow_mock("WAIVER-015")
 @pytest.mark.skipif(sys.platform != "win32", reason="Real WINFUNCTYPE vtable test requires Win32")
 def test_windows_controller_real_in_memory_ctypes_vtable() -> None:
     ole32, state = _build_in_memory_ctypes_com()
@@ -670,6 +672,7 @@ def test_windows_controller_com_lifetime_slots_and_degradation() -> None:
         c_lin.set_master_volume(bad_bool_as_vol)
 
 
+@allow_mock("WAIVER-014")
 def test_create_default_audio_endpoint_controller(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     assert isinstance(create_default_audio_endpoint_controller(), WindowsEndpointVolumeController)

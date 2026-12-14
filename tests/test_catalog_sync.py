@@ -13,6 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
 from scripts import check_catalog_updates
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli, paths
 from dualsense_bridge.core.catalog_sync import (
@@ -136,6 +137,7 @@ class TestCatalogSyncSecurityOracle:
         )
         assert slugify_user_id("x", "CON") == "x_con"
 
+    @allow_mock("WAIVER-002")
     def test_default_catalogs_dir_respects_env_and_frozen(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -412,6 +414,7 @@ class TestCatalogWebApiAndCliOracle:
 
         asyncio.run(_run())
 
+    @allow_mock("WAIVER-002")
     def test_cli_sync_catalogs_subcommand(
         self,
         tmp_path: pathlib.Path,

@@ -20,6 +20,7 @@ from ctypes import wintypes
 from typing import Any, TypeVar
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import channel_test as ct
 from dualsense_bridge.audio import endpoint_volume as ev
@@ -130,6 +131,7 @@ def _ext_extra(valid_bits: int, mask: int, is_float: bool = False) -> bytes:
     return struct.pack("<HHI", 22, valid_bits, mask) + guid
 
 
+@allow_mock("WAIVER-036")
 def _wait_until(pred: Callable[[], bool], timeout_s: float = 2.0) -> bool:
     end = time.monotonic() + timeout_s
     while time.monotonic() < end:
@@ -287,6 +289,7 @@ class _ScriptCapture:
         if self._open_hook is not None:
             self._open_hook()
 
+    @allow_mock("WAIVER-036")
     def read_stereo_frames(self, timeout_ms: int = 10) -> _Frames:
         _ = timeout_ms
         if self._idx < len(self._batches):
@@ -695,6 +698,7 @@ def test_r2_wav_multichannel_unit_bound_malformed_riff_fuzz_and_whitespace_bomb(
     _check_wav_fuzz_and_validation()
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_r2_channel_test_5s_cap_resampling_speaker_gain_validation_and_bt_pacing(
     monkeypatch: pytest.MonkeyPatch,
@@ -729,9 +733,13 @@ def test_r2_channel_test_5s_cap_resampling_speaker_gain_validation_and_bt_pacing
     assert f_calls[0] == 0
     vclock, tx_t = [0.0], []
     monkeypatch.setattr(time, "perf_counter", lambda: vclock[0])
-    monkeypatch.setattr(
-        time, "sleep", lambda d: vclock.__setitem__(0, vclock[0] + max(0.0, d) + 0.0015)
-    )
+    def _vsleep(d: float, cancel: threading.Event | None) -> bool:
+        if cancel is not None and cancel.is_set():
+            return True
+        vclock[0] += max(0.0, d) + 0.0015
+        return False
+
+    monkeypatch.setattr(ct, "_sleep_interruptible", _vsleep)
     ps = _ScriptBtSink(on_send=lambda _b: tx_t.append(vclock[0]))
     assert ct.play_bt_0x32_burst([(0.2, -0.2)] * (512 * 10), ps, bt_pace=True) == 10
     assert max(abs(t - i * ls.BT_HAPTICS_CADENCE_S) for i, t in enumerate(tx_t)) < 0.003
@@ -817,6 +825,7 @@ def _verify_fail_out_ptrs(tracker: list[_MemComObj], ole: _FakeOle32) -> None:
     assert not ole.live_mem and all(o.refcount == 0 for o in tracker)
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_r2_wasapi_com_coinit_fatal_unsigned_hr_and_close_exception_leak_oracle(
     monkeypatch: pytest.MonkeyPatch,
@@ -921,6 +930,7 @@ def _check_resurrection_and_reentrant(tracker: list[_MemComObj]) -> None:
     wc.com_release(op2.ptr)
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_r2_process_loopback_build_boundary_baseexception_c_abi_and_resurrection_race(
     monkeypatch: pytest.MonkeyPatch,
@@ -1009,6 +1019,7 @@ def test_r2_process_loopback_build_boundary_baseexception_c_abi_and_resurrection
     assert all(o.refcount == 0 for o in tracker)
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_r2_ctypes_abi_struct_layout_and_render_mix_format_memmove_bounds_guard(
     monkeypatch: pytest.MonkeyPatch,
@@ -1117,6 +1128,7 @@ def test_r2_ctypes_abi_struct_layout_and_render_mix_format_memmove_bounds_guard(
     assert w._write_usb_render(huge_s, [(0.2, -0.2)] * 64, [(0.2, -0.2)] * 64, 0.0) == 64
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_r2_wasapi_capture_zero_frame_s_ok_spin_and_corrupt_packet_size_guard(
     monkeypatch: pytest.MonkeyPatch,
@@ -1293,6 +1305,7 @@ def test_r2_live_stream_concurrent_hotswap_reconfig_start_stop_and_open_leak_rac
     _run_live_stream_fuzz_storm(bt)
 
 
+@allow_mock("WAIVER-036", "WAIVER-037")
 @pytest.mark.unit
 def test_r2_bt_0x32_erratic_cadence_480f_tail_flush_and_silent_post_mix_framing(
     monkeypatch: pytest.MonkeyPatch,
@@ -1535,6 +1548,7 @@ def test_r2_endpoint_volume_com_disconnect_release_fault_stress_and_zero_sendinp
             )
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_r2_auto_usb_replug_no_mock_downgrade_bool_guards_and_e2e_dsp_pipeline(
     monkeypatch: pytest.MonkeyPatch,
@@ -1666,6 +1680,7 @@ class _SpyDll:
         return fn
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_w1_f01_system32_dll_hardening_and_caching(monkeypatch: pytest.MonkeyPatch) -> None:
     """F-01: Every WinDLL call uses LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) & caches unpatched."""
@@ -1707,6 +1722,7 @@ def test_w1_f01_system32_dll_hardening_and_caching(monkeypatch: pytest.MonkeyPat
         assert d1 is d2
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_w1_f02_recoverable_usb_endpoint_absence_and_symmetric_wait_guard(
     monkeypatch: pytest.MonkeyPatch,
@@ -1796,6 +1812,7 @@ def test_w1_f02_recoverable_usb_endpoint_absence_and_symmetric_wait_guard(
     assert w_guard._should_wait_for_hardware("usb_4ch") is False
 
 
+@allow_mock("WAIVER-036")
 @pytest.mark.unit
 def test_w1_f03_capture_timeout_validation_wait_failed_and_empty_read_throttle() -> None:
     """F-03: Strict timeout_ms DWORD guard, WAIT_FAILED invalidation, & MMCSS anti-spin."""
@@ -1970,6 +1987,7 @@ def test_w1_f04_deferred_com_activation_caller_thread_and_error_cleanup() -> Non
     assert all(o.refcount == 0 for o in tracker)
 
 
+@allow_mock("WAIVER-038")
 @pytest.mark.unit
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 11 live Core Audio smoke test")
 def test_w1_f04_live_win11_mta_sta_process_loopback_and_endpoint_volume() -> None:
@@ -2004,6 +2022,7 @@ def test_w1_f04_live_win11_mta_sta_process_loopback_and_endpoint_volume() -> Non
     assert isinstance(st.to_dict(), dict)
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_w1_f05_cleanup_fault_isolation_baseexception_and_argumenterror(
     monkeypatch: pytest.MonkeyPatch,
@@ -2132,6 +2151,7 @@ def test_w1_f06_com_thread_affinity_couninit_guard_and_context_managers() -> Non
     assert ole3.couninit_calls == 1 and not c_proc._co_init and c_proc._co_init_tid is None
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_w1_f07_pack_render_strict_validation_and_memmove_exact_size_guard(
     monkeypatch: pytest.MonkeyPatch,
@@ -2195,6 +2215,7 @@ def test_w1_f07_pack_render_strict_validation_and_memmove_exact_size_guard(
     assert released == [0]
 
 
+@allow_mock("WAIVER-036", "WAIVER-037")
 @pytest.mark.unit
 def test_w1_f08_start_concurrent_reconfigure_race_and_connected_false(
     monkeypatch: pytest.MonkeyPatch,
@@ -2628,6 +2649,7 @@ def test_w1_f12_zero_pii_sanitize_audio_error_and_wiring() -> None:
     assert not r_bt["played"] and "John" not in r_bt["reason"] and "AA:BB" not in r_bt["reason"]
 
 
+@allow_mock("WAIVER-037")
 @pytest.mark.unit
 def test_w1_channel_test_and_endpoint_volume_branch_completeness(
     monkeypatch: pytest.MonkeyPatch,

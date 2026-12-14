@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 from scripts import build_exe, check_catalog_updates
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli, paths
 from dualsense_bridge.audio.playback import AudioEndpointInfo
@@ -131,6 +132,7 @@ def _const_fetcher(payload: dict[str, Any]) -> check_catalog_updates.ReleaseFetc
 
 
 class TestF1Port3240AndBoundsOracle:
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     @pytest.mark.parametrize("bad_port", ["3240", "-1", "-42", "65536", "70000"])
     def test_cli_rejects_reserved_and_oob_tcp_ports_before_open_transport(
@@ -144,6 +146,7 @@ class TestF1Port3240AndBoundsOracle:
         assert "3240" in err
         assert "loopback" not in err.lower()
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     @pytest.mark.parametrize("bad_udp", ["3240", "-1", "-42", "65536", "99999"])
     def test_cli_rejects_reserved_and_oob_udp_ports_before_open_transport(
@@ -157,6 +160,7 @@ class TestF1Port3240AndBoundsOracle:
         assert "3240" in err
         assert "loopback" not in err.lower()
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     @pytest.mark.parametrize(
         ("port", "udp_port"),
@@ -181,6 +185,7 @@ class TestF1Port3240AndBoundsOracle:
             )
         mock_open.assert_not_called()
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_alt_port_skips_3240_and_ipv6_bind_error_uses_brackets(
         self, capsys: pytest.CaptureFixture[str]
@@ -220,6 +225,7 @@ class TestF1Port3240AndBoundsOracle:
 
 
 class TestF2ScrubbingJsonAndErrorCountOracle:
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_scrub_pii_text_handles_nt_spaced_unix_env_and_home_paths(
         self, monkeypatch: pytest.MonkeyPatch
@@ -293,6 +299,7 @@ class TestF2ScrubbingJsonAndErrorCountOracle:
         _ = _scrub_pii_text("C:\\Users\\" + "(grp) " * 300 + "tail.txt")
         assert time.monotonic() - start < 0.2
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_r2_a1_a2_parenthesized_spaced_paths_and_malformed_quotes_in_doctor(
         self, capsys: pytest.CaptureFixture[str]
@@ -398,6 +405,7 @@ class TestF2ScrubbingJsonAndErrorCountOracle:
         assert "Alice" not in dumped and "Smith" not in dumped
         assert "[REDACTED]" in dumped
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_doctor_text_and_json_strip_service_cli_args_scrub_pii_and_count_errors(
         self, capsys: pytest.CaptureFixture[str]
@@ -453,6 +461,7 @@ class TestF2ScrubbingJsonAndErrorCountOracle:
             for secret in ("Alice", "Smith", "supersecret999", "tok123", "--token"):
                 assert secret not in json_out
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_cp1252_stdout_handles_non_ascii_doctor_and_sync_json(
         self, monkeypatch: pytest.MonkeyPatch
@@ -508,6 +517,7 @@ class TestF2ScrubbingJsonAndErrorCountOracle:
 
 
 class TestF3F4F5CliLifecycleAndEntrypointOracle:
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_cli_scrubs_errors_and_scopes_startup_oserror_vs_bind_error(
         self, capsys: pytest.CaptureFixture[str]
@@ -581,6 +591,7 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
         assert "winmm audio enumeration unavailable" in err_winmm
         assert "Alice" not in err_winmm
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_transport_closed_on_build_engine_failure_and_isolated_teardown(self) -> None:
         fake_transport = MagicMock()
@@ -616,6 +627,7 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
         engine.stop.assert_awaited_once()
         transport.close.assert_called_once()
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.integration
     def test_webbrowser_open_failure_does_not_crash_running_server_and_dualsense_mock_env(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -634,6 +646,7 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
         # 2. Live server survives webbrowser.open OSError and serves /api/state
         captured_err_chunks: list[str] = []
 
+        @allow_mock("WAIVER-090")
         async def _live_check() -> None:
             with (
                 patch(
@@ -682,6 +695,7 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
         assert "Could not open browser automatically" in err
         assert "Alice" not in err
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_keyboard_interrupt_returns_130_and_run_py_hygiene(
         self, monkeypatch: pytest.MonkeyPatch
@@ -722,6 +736,7 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
 
 
 class TestF6F7DriverInfAndProbesOracle:
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_extract_service_executable_and_utf16_inf_parser_and_unknown_date(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -796,6 +811,7 @@ class TestF6F7DriverInfAndProbesOracle:
         assert unknown_item.details is not None
         assert "--tok" not in str(unknown_item.details["image_path"])
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_udp_exclusive_win32_tcp_cap_audio_outputs_resilience_and_bt_handles(
         self, monkeypatch: pytest.MonkeyPatch
@@ -952,6 +968,7 @@ class TestF6F7DriverInfAndProbesOracle:
 
 
 class TestF8PathsHardeningOracle:
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_meipass_whitespace_bytes_and_nul_return_none(
         self, monkeypatch: pytest.MonkeyPatch
@@ -996,6 +1013,7 @@ class TestF8PathsHardeningOracle:
         with pytest.raises(ValueError, match="Invalid bundled data filename"):
             paths.data_file(bad_name)
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "bad_dir",
@@ -1022,6 +1040,7 @@ class TestF8PathsHardeningOracle:
         with pytest.raises(ValueError):
             paths.user_data_dir(create=False)
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_user_data_dir_rejects_nul_regular_file_symlink_reparse_and_survives_missing_home(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1366,6 +1385,7 @@ class TestF9ToF12CatalogUpdaterOracle:
         with pytest.raises(ValueError):
             check_catalog_updates._default_github_fetch(bad_api_url)
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_http_403_fails_nonzero_without_token_leak_and_atomic_write_and_validation(
         self,
@@ -1378,6 +1398,7 @@ class TestF9ToF12CatalogUpdaterOracle:
         monkeypatch.setenv("GITHUB_TOKEN", sample_gh_env_val)
 
         class _FakeResp:
+            @allow_mock("WAIVER-090")
             def __init__(
                 self, status: int, body: bytes = b"{}", content_length: int | None = None
             ) -> None:
@@ -1487,6 +1508,7 @@ class TestF13BuildExeHardeningOracle:
         finally:
             build_exe._terminate_process(noisy)
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_containment_flags_env_scrubbing_and_lazy_aiohttp(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1643,6 +1665,7 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
         )
         assert ".rar" in mod_md
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_wave3_paths_non_ascii_ads_meipass_fail_closed_and_zero_pii_data_file(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1735,6 +1758,7 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
         )
         assert paths._is_symlink_or_reparse_point(target) is True
 
+    @allow_mock("WAIVER-090")
     @pytest.mark.unit
     def test_wave3_scrub_nested_secrets_hwids_paths_and_ambiguous_identity(
         self, monkeypatch: pytest.MonkeyPatch

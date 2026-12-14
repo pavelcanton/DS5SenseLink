@@ -21,6 +21,7 @@ import pytest
 from aiohttp import WSCloseCode, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from multidict import CIMultiDict
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -156,6 +157,7 @@ def test_w1_w2_w10_multipart_charset_chunked_boundary_and_hardening(
         for c in chunks:
             yield c
 
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         async with _open_app(tmp_path) as (client, app, _eng, _dsx):
             csrf = (await _auth_headers(client))[CSRF_TOKEN_HEADER]
@@ -283,6 +285,7 @@ def test_w1_w2_w10_multipart_charset_chunked_boundary_and_hardening(
 
 @pytest.mark.e2e
 def test_w3_w4_w14_ws_slow_consumer_shutdown_race_and_limits(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         # W3 & W4 broadcaster oracles
         mock_tx = MockDualSenseTransport(wire_mode="usb")
@@ -592,6 +595,7 @@ def test_w6_w7_middleware_500_413_and_route_503_502_mapping(tmp_path: pathlib.Pa
     async def _bad_utf8_fetch(_url: str, _max: int) -> bytes:
         return b"\xff\xfe\xfd"
 
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         async with _open_app(tmp_path, catalog_fetcher=_bad_utf8_fetch) as (
             client,
@@ -723,6 +727,7 @@ def test_w6_w7_middleware_500_413_and_route_503_502_mapping(tmp_path: pathlib.Pa
 
 @pytest.mark.e2e
 def test_w8_import_recipe_rollback_on_save_oserror(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         async with _open_app(tmp_path) as (client, _app, engine, _dsx):
             hdrs = await _auth_headers(client)
@@ -783,6 +788,7 @@ def test_w9_empty_body_post_routes_enforce_json_and_empty_object(tmp_path: pathl
             return json.dumps(mods_base).encode()
         return json.dumps(guide_base).encode()
 
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         async with _open_app(tmp_path, catalog_fetcher=_ok_fetch) as (client, _app, engine, _dsx):
             hdrs = await _auth_headers(client)
@@ -1055,6 +1061,7 @@ def test_w16_error_sanitizer_paths_secrets_and_linear_redos_budget() -> None:
         assert elapsed < 0.05, f"Sanitizer took {elapsed:.3f}s on 50k adversarial payload"
 
 
+@allow_mock("WAIVER-091")
 @pytest.mark.e2e
 def test_w17_w18_symlink_confinement_method_norm_catalog_wiring_and_hygiene(
     tmp_path: pathlib.Path,
@@ -1077,6 +1084,7 @@ def test_w17_w18_symlink_confinement_method_norm_catalog_wiring_and_hygiene(
         assert r_sym.status == 404
 
     # W17 + W18: Live offloaded routes, symlink denial, method norm, isolated mod_catalog
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         async with _open_app(tmp_path / "sym_app") as (client, _app, _eng, _dsx):
             with (
@@ -1197,6 +1205,7 @@ def _make_unsupported_method_zip() -> bytes:
 def test_r2_1_to_r2_8_regressions(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    @allow_mock("WAIVER-091")
     async def _run() -> None:
         async with _open_app(tmp_path) as (client, app, engine, dsx):
             hdrs = await _auth_headers(client)

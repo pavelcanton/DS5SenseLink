@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import process_loopback as pl
 from dualsense_bridge.audio.haptics import (
@@ -529,6 +530,7 @@ class _ProcessLoopbackHarness:
         _vtable_func(handler_ptr, 1, wintypes.ULONG)(handler_ptr)
         _vtable_func(op.ptr, 1, wintypes.ULONG)(op.ptr)
 
+        @allow_mock("WAIVER-021")
         def _deliver() -> None:
             try:
                 if self.async_delay_s > 0.0:
@@ -635,6 +637,7 @@ class TestProcessLoopbackAbiAndStructs:
 
 @pytest.mark.unit
 class TestProcessLoopbackOsSupport:
+    @allow_mock("WAIVER-022")
     def test_is_process_loopback_supported_matrix(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert is_process_loopback_supported(19045, platform="win32") is False
         assert is_process_loopback_supported(20347, platform="win32") is False
@@ -707,6 +710,7 @@ class TestProcessLoopbackOsSupport:
 
 @pytest.mark.unit
 class TestCompletionHandlerComTorture:
+    @allow_mock("WAIVER-022")
     def test_query_interface_refcounting_and_null_guards(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -941,6 +945,7 @@ class TestCompletionHandlerComTorture:
         assert vtable_rel_calls == [0x8888]
         assert h6.release() == 0
 
+    @allow_mock("WAIVER-022")
     def test_static_immortal_vtable_dead_this_and_zero_gc_cycle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1560,6 +1565,7 @@ class TestEnumerateAudioCandidateProcesses:
             enumerate_audio_candidate_processes(_platform="win32", _k32_loader=lambda: k32_err)
         assert st_err["closed"] == [0x5555]
 
+    @allow_mock("WAIVER-023")
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows Toolhelp32 live smoke test")
     def test_live_windows_process_enumeration_smoke(self) -> None:
         cands = enumerate_audio_candidate_processes(limit=2048)

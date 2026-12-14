@@ -188,7 +188,8 @@ def _build_consolidated_license_files(
         "Runtime & Native Component Notices:",
         "- CPython runtime (python313.dll): Python Software Foundation License v2 (PSF-2.0).",
         "- OpenSSL (libcrypto-3.dll, libssl-3.dll): Apache License, Version 2.0.",
-        "- Expat XML parser (pyexpat.pyd): Licensed under the MIT License.",
+        "- libmpdec (_decimal.pyd): BSD-2-Clause License, Copyright (c) 2008-2020 Stefan Krah.",
+        "- Expat XML parser (pyexpat.pyd, excluded from bundle; MIT License if present via CPython).",
         "- libffi (libffi-8.dll): Licensed under the MIT License.",
         "- PyInstaller bootloader & runtime hooks (pyi_rth_*): GPL-2.0-or-later WITH PyInstaller "
         "Bootloader Distribution Exception; runtime hooks licensed under Apache License 2.0.",
@@ -217,10 +218,16 @@ def _build_consolidated_license_files(
 
     tpl_sections.extend(
         [
-            "--- Bundled Native CPython Libraries (OpenSSL / Expat / libffi) ---",
+            "--- Bundled Native CPython Libraries (OpenSSL / libmpdec / Expat / libffi) ---",
             "OpenSSL (libcrypto-3.dll / libssl-3.dll): Apache License, Version 2.0 "
             "(full Apache-2.0 text included above under aiohttp/propcache/yarl).",
-            "Expat (pyexpat.pyd): MIT License.",
+            "libmpdec (_decimal.pyd): BSD-2-Clause License — Copyright (c) 2008-2020 Stefan Krah. "
+            "All rights reserved. Redistribution and use in source and binary forms, with or "
+            "without modification, are permitted provided that the above copyright notice, this "
+            "list of conditions, and the standard BSD-2-Clause disclaimer are retained.",
+            "Expat (pyexpat.pyd, excluded from this standalone bundle): MIT License — "
+            "Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper; "
+            "Copyright (c) 2001-2026 Expat maintainers.",
             "libffi (libffi-8.dll): MIT License (see CPython LICENSE.txt above).",
             "",
         ]
@@ -413,6 +420,7 @@ EXCLUDES = [
     "pydantic.mypy",
     "pydantic.v1",
     "pydoc",
+    "pyexpat",
     "pytest",
     "ruff",
     "setuptools",
@@ -420,6 +428,8 @@ EXCLUDES = [
     "tkinter",
     "tzdata",
     "unittest",
+    "xml",
+    "xmlrpc",
 ]
 
 a = Analysis(  # noqa: F821

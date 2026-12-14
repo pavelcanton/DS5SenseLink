@@ -11,6 +11,7 @@ import zipfile
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import _cli_runtime
 from dualsense_bridge.audio._com_primitives import _is_recoverable_device_error
@@ -39,6 +40,7 @@ def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
+@allow_mock("WAIVER-101")
 @pytest.mark.unit
 def test_p42a_hw003_orphan_backup_survives_locked_unreferenced_restore_failure(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -251,6 +253,7 @@ def test_p42a_nits_tray_late_start_mac_scrub_winerror_regex_cm_guard() -> None:
     assert unreg_calls == [1234]
 
 
+@allow_mock("WAIVER-101")
 @pytest.mark.unit
 def test_p42a_bug057_telemetry_cross_loop_open_sockets_invalidation_no_deadlock(
     monkeypatch: pytest.MonkeyPatch,
@@ -310,6 +313,7 @@ def test_p42a_bug057_telemetry_cross_loop_open_sockets_invalidation_no_deadlock(
     assert mgr.bound_ports == {}
 
 
+@allow_mock("WAIVER-101")
 @pytest.mark.unit
 def test_p42a_bug057_cross_loop_start_invalidation_and_stale_stop_no_deadlock_or_clobber(
     monkeypatch: pytest.MonkeyPatch,

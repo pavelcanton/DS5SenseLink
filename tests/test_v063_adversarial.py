@@ -23,6 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
@@ -215,6 +216,7 @@ def test_v063_fuzz_extreme_numbers_profiles_triggers_easy_and_process_follow(
         af.evaluate(ForegroundProcess(pid=1234, exe_name="rdr2.exe"), None, now=bad_ts)
 
 
+@allow_mock("WAIVER-060")
 @pytest.mark.e2e
 def test_v063_http_extreme_huge_ints_and_nonfinite_always_400_never_500(
     tmp_path: pathlib.Path,
@@ -408,6 +410,7 @@ def test_v063_fuzz_validate_safe_game_dir_blocks_user_data_and_locallow(
             routes_easy._validate_easy_scan_dir(cand_ll)
 
 
+@allow_mock("WAIVER-060")
 @pytest.mark.unit
 def test_v063_existing_protected_dirs_and_whitespace_case_regression(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -711,6 +714,7 @@ class _FakePhysicalTransport:
         return b"\x02" + bytes(47)
 
 
+@allow_mock("WAIVER-060")
 @pytest.mark.integration
 def test_v063_chaos_hotplug_p2_audio_session_and_yield_hid_removal(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -943,6 +947,7 @@ def _assert_no_overflow(page: Any, label: str) -> None:
     assert metrics["sw"] <= metrics["iw"] + 1, f"Horizontal overflow in {label}: {metrics}"
 
 
+@allow_mock("WAIVER-060")
 @contextlib.contextmanager
 def _unstubbed_standby_server(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1236,6 +1241,7 @@ def _verify_pro_standby_mock_and_simple_demo(page: Any) -> None:
     assert page.text_content("#easy-l2-pct") == "0%"
 
 
+@allow_mock("WAIVER-060", "WAIVER-061")
 @pytest.mark.e2e
 def test_v063_e2e_unstubbed_standby_pro_mock_and_simple_demo(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

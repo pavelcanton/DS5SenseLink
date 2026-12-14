@@ -18,6 +18,7 @@ from ctypes import wintypes
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.protocol.constants import ValidFlag0, ValidFlag1
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -948,6 +949,7 @@ class TestWin32OverlappedStateMachine:
         assert len(k32.open_handles) == 0
         assert tx.is_connected is False
 
+    @allow_mock("WAIVER-121", "WAIVER-122")
     def test_concurrent_close_races_drain_timeout_and_multithreaded_hammer(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1133,6 +1135,7 @@ class TestWin32OverlappedStateMachine:
         errors: list[BaseException] = []
         counts = {"r": 0, "w": 0, "h": 0}
 
+        @allow_mock("WAIVER-121")
         def _r() -> None:
             while not stop.is_set():
                 try:
@@ -1142,6 +1145,7 @@ class TestWin32OverlappedStateMachine:
                 except BaseException as exc:
                     errors.append(exc)
 
+        @allow_mock("WAIVER-121")
         def _w() -> None:
             cmd = OutputCommand(lightbar_rgb=(1, 2, 3))
             while not stop.is_set():
@@ -1154,6 +1158,7 @@ class TestWin32OverlappedStateMachine:
                     errors.append(exc)
                 time.sleep(0.001)
 
+        @allow_mock("WAIVER-121")
         def _hap() -> None:
             frame = bytes(64)
             while not stop.is_set():
@@ -1166,6 +1171,7 @@ class TestWin32OverlappedStateMachine:
                     errors.append(exc)
                 time.sleep(0.001)
 
+        @allow_mock("WAIVER-121")
         def _toggle() -> None:
             try:
                 for _ in range(6):
@@ -1224,6 +1230,7 @@ class TestWin32CapsBtFeatureAndDisconnects:
         assert hid.freed_preparsed == 1
         assert len(k32.open_handles) == 0
 
+    @allow_mock("WAIVER-122")
     def test_enumeration_fail_closed_sorting_and_error_branches(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1374,6 +1381,7 @@ class TestWin32CapsBtFeatureAndDisconnects:
         finally:
             tx.close()
 
+    @allow_mock("WAIVER-122")
     def test_bt_metadata_crc_rejection_usb_metadata_and_open_error_cleanup(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1630,6 +1638,7 @@ class TestWin32CapsBtFeatureAndDisconnects:
 
 @pytest.mark.unit
 class TestMockTransportContract:
+    @allow_mock("WAIVER-122")
     def test_open_transport_physical_fallback_and_warning_hint(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1855,6 +1864,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert k32.pending_irp_active is False
         tx.close()
 
+    @allow_mock("WAIVER-121")
     def test_at1_bt1_concurrent_readers_serialize_on_read_lock_no_event_aliasing(self) -> None:
         dev_usb = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
         hid = _StrictHidDll(in_len=64, out_len=48)
@@ -1964,6 +1974,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert k32_q.handle_closed_during_io is False
         assert len(k32_q.open_handles) == 0
 
+    @allow_mock("WAIVER-122")
     def test_bt_open_reset_event_disconnect_concurrent_close_and_stale_close_during_s2_close(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2185,6 +2196,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert tx_u._get_feature_report_overlapped(0x09, 20) is None
         tx_u.close()
 
+    @allow_mock("WAIVER-122")
     @pytest.mark.parametrize(
         "disconnect_code",
         [
@@ -2251,6 +2263,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert len(k32_only.open_handles) == 0
         tx_mock.close()
 
+    @allow_mock("WAIVER-122")
     def test_bt4_bt7_enumeration_oserror_fallback_and_mid_open_close(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -2288,6 +2301,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert tx_u.is_connected is False
         assert len(k32_u.open_handles) == 0
 
+    @allow_mock("WAIVER-122")
     def test_at5_delayed_closehandle_blocks_concurrent_close_until_zero_handles(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2331,6 +2345,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert handles_when_second_returned == [0]
         assert len(k32.open_handles) == 0
 
+    @allow_mock("WAIVER-122")
     def test_at5_bt3_late_session1_disconnect_does_not_close_session2(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2420,6 +2435,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         tx_w.close()
         assert len(k32_w.open_handles) == 0
 
+    @allow_mock("WAIVER-122")
     def test_at5_bt3_reopen_after_drain_timeout_closes_session2_cleanly(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2489,6 +2505,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         k_lock = threading.Lock()
 
         class _SlowLockedK32(_StrictKernel32):
+            @allow_mock("WAIVER-121")
             def CreateFileW(self, *args: Any) -> int:
                 time.sleep(0.02)
                 with k_lock:
@@ -2558,6 +2575,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         tx.close()
         assert len(k32.open_handles) == 0
 
+    @allow_mock("WAIVER-122")
     def test_at5_keyboard_interrupt_during_open_releases_all_handles(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2793,6 +2811,7 @@ class TestWin32HardenedOverlappedAndLifecycle:
         assert len(k32.read_queue) == 1
         tx.close()
 
+    @allow_mock("WAIVER-123")
     def test_at7_full_22_symbol_win32_abi_and_cached_windll_singleton(self) -> None:
         if sys.platform != "win32":
             pytest.skip("Win32 DLL binding check only applies on win32")
@@ -2944,6 +2963,7 @@ class TestMockTransportParityAndInvariants:
 
 @pytest.mark.unit
 class TestWave1Win32AndMockHardening:
+    @allow_mock("WAIVER-122")
     def test_fix04_dll_loading_uses_load_library_search_system32(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2973,6 +2993,7 @@ class TestWave1Win32AndMockHardening:
         ]
         assert _LOAD_LIBRARY_SEARCH_SYSTEM32 == 0x00000800
 
+    @allow_mock("WAIVER-122")
     def test_fix05_atomic_open_publication_and_stale_metadata_reset_on_reopen(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3031,6 +3052,7 @@ class TestWave1Win32AndMockHardening:
         assert tx.device_info == dev_bt
         tx.close()
 
+    @allow_mock("WAIVER-122")
     def test_fix06_device_info_zero_pii_repr_public_dict_enum_and_open_transport_logs(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -3184,6 +3206,7 @@ class TestWave1Win32AndMockHardening:
         finally:
             mock.close()
 
+    @allow_mock("WAIVER-122")
     def test_fix11_fix12_read_latest_deadline_mock_unset_sentinel_and_protocol_parity(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

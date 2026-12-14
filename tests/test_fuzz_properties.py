@@ -589,6 +589,7 @@ def test_telemetry_2000_random_payloads_total_function_oracle() -> None:
     f1 = F1TelemetryAssembler()
     canonical_sizes = (0, 1, 28, 29, 91, 92, 96, 125, 130, 232, 256, 311, 324, 331, 656, 732, 800)
 
+    validated_frames = 0
     for i in range(2_000):
         size = canonical_sizes[i % len(canonical_sizes)] if i < 1_400 else rng.randint(0, 1024)
         buf = bytearray(rng.randbytes(size))
@@ -616,6 +617,8 @@ def test_telemetry_2000_random_payloads_total_function_oracle() -> None:
         ):
             if frame is not None:
                 _assert_telemetry_frame_invariants(frame)
+                validated_frames += 1
+    assert validated_frames > 0
 
 
 # ---------------------------------------------------------------------------

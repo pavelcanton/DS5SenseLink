@@ -17,6 +17,7 @@ import threading
 from typing import Any, Literal
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 import dualsense_bridge.telemetry as telemetry_pkg
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -908,6 +909,7 @@ class TestAssettoCorsaShmOracle:
         assert f_evo is not None
         assert f_evo.source == "ac_evo" and f_evo.format_tag == "ac_evo_shm"
 
+    @allow_mock("WAIVER-055")
     def test_persistent_shm_handle_reuse_cleanup_and_absent_backoff(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1017,6 +1019,7 @@ class TestAssettoCorsaShmOracle:
         assert read_win32_shared_memory(r"Local\test", 16) is None
         assert absent_view.read(now=200.0) is None
 
+    @allow_mock("WAIVER-055")
     def test_bug_persistent_shm_throttles_paused_zero_pkt_id_without_60hz_storm(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1385,6 +1388,7 @@ class TestTelemetryReceiverConcurrencyOracle:
 
         assert drain_udp_socket(_FlakySocket(), max_packets=8) == [b"ok"]  # type: ignore[arg-type]
 
+    @allow_mock("WAIVER-055")
     def test_winmm_timer_scoped_lifecycle_and_poll_loop_deadline_catchup(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1430,6 +1434,7 @@ class TestTelemetryReceiverConcurrencyOracle:
             "dualsense_bridge.telemetry.receivers._get_winmm_timer", lambda: _FakeWinmm()
         )
 
+        @allow_mock("WAIVER-055")
         async def _run() -> int:
             mgr = TelemetryManager(
                 forza_port=-1,
@@ -2132,6 +2137,7 @@ class TestWave2ReceiversAndInitHardOracles:
 
         assert asyncio.run(_run()) == 3
 
+    @allow_mock("WAIVER-055")
     def test_b2_b3_win32_shm_handle_leaks_invalid_ptrs_del_and_validation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2308,6 +2314,7 @@ class TestWave2ReceiversAndInitHardOracles:
 
         asyncio.run(_run())
 
+    @allow_mock("WAIVER-055")
     def test_b6_ac_persistent_shm_closes_both_physics_and_graphics_on_pause_and_vanish(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2380,6 +2387,7 @@ class TestWave2ReceiversAndInitHardOracles:
         finally:
             asyncio.run(mgr.stop())
 
+    @allow_mock("WAIVER-055")
     def test_br1_ac_pause_atomic_probe_deadline_prevents_spurious_live_frame(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2479,6 +2487,7 @@ class TestWave2ReceiversAndInitHardOracles:
 
         assert drain_udp_socket(_OversizedThenValidSock(), max_packets=5000) == [b"after_oversized"]  # type: ignore[arg-type]
 
+    @allow_mock("WAIVER-055")
     def test_b8_b9_b10_validation_socket_leak_guard_poll_hz_and_simulate_frame(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2494,6 +2503,7 @@ class TestWave2ReceiversAndInitHardOracles:
             TelemetryManager(shm_reader="not_callable")  # type: ignore[arg-type]
 
         # B-8: poll_hz validation & clamping [10, 240]
+        @allow_mock("WAIVER-055")
         async def _check_poll_hz() -> None:
             mgr = TelemetryManager(
                 forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1,
@@ -2598,6 +2608,7 @@ class TestWave2ReceiversAndInitHardOracles:
         assert mgr.ingest_raw_udp("beamng", bytearray(raw_bng)) is not None  # type: ignore[arg-type]
         assert mgr.ingest_raw_udp("beamng", memoryview(raw_bng)) is not None  # type: ignore[arg-type]
 
+    @allow_mock("WAIVER-055")
     def test_b11_multi_shm_no_starvation_udp_live_precedence_and_short_scs_close(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2635,7 +2646,9 @@ class TestWave2ReceiversAndInitHardOracles:
         assert mgr._last_ac_pkt_id["ac_acc"] == 0
 
         # 2. Live UDP frame on same tick as SHM pause is NOT clobbered by SHM pause
-        async def _check_udp_precedence() -> None:
+        def _check_udp_precedence() -> None:
+            import select
+
             dispatched: list[TelemetryFrame] = []
             mgr_udp = TelemetryManager(
                 on_frame=lambda f, _c: dispatched.append(f),
@@ -2644,10 +2657,12 @@ class TestWave2ReceiversAndInitHardOracles:
             )
             shm_store[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=20)
             shm_store[r"Local\acevo_pmf_physics"] = None
-            monkeypatch.setattr(mgr_udp, "_safe_poll_once", lambda: None)
-            await mgr_udp.start(poll_hz=60.0)
+            opened, bound, warnings = mgr_udp._open_udp_sockets()
+            assert not warnings and "forza" in opened and "forza" in bound
+            with mgr_udp._state_lock:
+                mgr_udp._sockets = opened
+                mgr_udp._bound_ports = bound
             try:
-                assert mgr_udp._task is not None
                 assert mgr_udp.poll_once() is not None  # Activate ac_acc
                 dispatched.clear()
                 # Simultaneous live Forza UDP + ac_acc pause
@@ -2657,15 +2672,16 @@ class TestWave2ReceiversAndInitHardOracles:
                         encode_forza_packet("fh4", is_race_on=1),
                         ("127.0.0.1", mgr_udp.bound_ports["forza"]),
                     )
-                await asyncio.sleep(0.02)
+                ready, _, _ = select.select([mgr_udp._sockets["forza"]], [], [], 1.0)
+                assert ready, "Forza loopback UDP packet did not arrive"
                 res = mgr_udp.poll_once()
                 assert res is not None and res.source == "forza" and res.is_race_on is True
                 assert len(dispatched) == 1 and dispatched[0].source == "forza"
                 assert mgr_udp._last_ac_pkt_id["ac_acc"] == 0
             finally:
-                await mgr_udp.stop()
+                mgr_udp._cleanup_resources()
 
-        asyncio.run(_check_udp_precedence())
+        _check_udp_precedence()
 
         # 3. Truncated SCS SHM while inactive closes mapped persistent SCS view
         mgr_scs = TelemetryManager(forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1)
@@ -2679,6 +2695,7 @@ class TestWave2ReceiversAndInitHardOracles:
         assert mgr_scs._poll_scs_shm() is None
         assert closed_calls == [True]
 
+    @allow_mock("WAIVER-055")
     def test_b12_b13_b14_winmm_validation_thread_safety_and_public_exports(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 import dualsense_bridge.protocol as protocol_pkg
 import dualsense_bridge.protocol.crc32 as crc32_mod
@@ -1747,6 +1748,7 @@ class TestInputReportsIndependentOracle:
             else:
                 pytest.fail(f"Expected ValueError from {fn}")
 
+    @allow_mock("WAIVER-035")
     def test_reserved_0xff_poison_plug_upper_bits_temp_extremes_and_crc_skip(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2684,6 +2686,7 @@ class TestWave1ProtocolHardeningRegressions:
         body = bytearray(b"\x31\x01" + bytes(72))
         stop = threading.Event()
 
+        @allow_mock("WAIVER-034")
         def _flipper() -> None:
             i = 0
             while not stop.is_set():

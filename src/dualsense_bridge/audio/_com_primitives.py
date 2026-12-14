@@ -345,7 +345,7 @@ class WasapiDeviceInvalidatedError(OSError):
         self.hresult: int = hresult & 0xFFFFFFFF
 
 
-@functools.cache
+@functools.lru_cache(maxsize=16)
 def _get_cached_system_dll(name: str) -> Any:
     return _ORIG_WINDLL(name, use_last_error=True, winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
 

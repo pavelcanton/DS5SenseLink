@@ -21,6 +21,7 @@ from unittest.mock import patch
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli
 from dualsense_bridge.core.catalog_sync import CatalogManager
@@ -285,6 +286,7 @@ def test_easy_api_csrf_origin_and_content_type_guards(tmp_path: pathlib.Path) ->
 def test_easy_preset_strict_validation_no_mutation_and_chords_default_off(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-005")
     async def _run() -> None:
         async with _open_easy_app(tmp_path) as (client, _app, engine, _mgr, _dl, _inst):
             hdrs = await _auth_headers(client)
@@ -431,6 +433,7 @@ def test_easy_feel_test_cooldown_yield_and_r2_guards(tmp_path: pathlib.Path) -> 
 def test_easy_status_zero_pii_dongle_conflicts_unknown_and_mod_suggestion(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-005")
     async def _run() -> None:
         async with _open_easy_app(tmp_path) as (client, app, engine, mgr, _dl, _inst):
             hdrs = await _auth_headers(client)
@@ -533,6 +536,7 @@ def test_easy_status_zero_pii_dongle_conflicts_unknown_and_mod_suggestion(
 
 @pytest.mark.e2e
 def test_easy_learn_game_autostart_and_scan_dirs_zero_pii(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-005")
     async def _run() -> None:
         async with _open_easy_app(tmp_path) as (client, app, engine, mgr, _dl, _inst):
             hdrs = await _auth_headers(client)
@@ -735,6 +739,7 @@ def test_smart_games_smart_install_health_and_updates_zero_pii(tmp_path: pathlib
         dl_url: HttpResponseData(status=200, headers={}, body=zip_v1),
     })
 
+    @allow_mock("WAIVER-005")
     async def _run() -> None:
         async with _open_easy_app(tmp_path, fetcher=fetcher, with_dsx=True) as (
             client, _app, engine, _mgr, _dl, inst
@@ -1199,6 +1204,7 @@ def test_easy_status_startup_conflicts_and_mod_suggestion_freshness(
     tmp_path: pathlib.Path,
 ) -> None:
     """Regressions for Wave 2 UX/runtime audit (#291 item #3)."""
+    @allow_mock("WAIVER-005")
     async def _run() -> None:
         async with _open_easy_app(tmp_path) as (client, _app, engine, mgr, _dl, inst):
             chains = engine.get_auto_chains()
@@ -1276,6 +1282,7 @@ def test_v061_smart_games_enriched_mods_rdr2_sorting_zero_pii_and_perks(
     oldkrab = bundled.get("oldkrab_rdr2_dualsense")
     assert _easy_models.mod_perks(oldkrab) == list(oldkrab.what_it_adds[:3])
 
+    @allow_mock("WAIVER-005")
     async def _run() -> None:
         bundled_entries = tuple(bundled.list_entries())
         async with _open_easy_app(tmp_path, mod_entries=bundled_entries) as (

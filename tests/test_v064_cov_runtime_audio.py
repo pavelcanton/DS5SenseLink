@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, TypeVar
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import _com_primitives as _cp
 from dualsense_bridge.audio import _wasapi_capture as _wc
@@ -179,6 +180,7 @@ class _FakeClipboardUser32:
 # =============================================================================
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_win32_clipboard_dll_loader_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
@@ -210,6 +212,7 @@ def test_win32_clipboard_dll_loader_paths(monkeypatch: pytest.MonkeyPatch) -> No
     assert _clip._load_clipboard_dlls() is None
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_win32_clipboard_copy_alloc_and_cleanup_branches(
     monkeypatch: pytest.MonkeyPatch,
@@ -306,6 +309,7 @@ class _FakeTimerK32:
         return 1 if self._ok else 0
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_win32_timer_ecoqos_refcount_atexit_and_scopes(
     monkeypatch: pytest.MonkeyPatch,
@@ -395,6 +399,7 @@ def test_win32_timer_ecoqos_refcount_atexit_and_scopes(
         assert winmm_err.ends == [1]
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_win32_timer_sync_and_context_managers(monkeypatch: pytest.MonkeyPatch) -> None:
     with _isolated_timer_state():
@@ -512,6 +517,7 @@ class _FakeWtsApi32:
         return 1 if self._ok else 0
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_power_events_dll_loaders_and_wts_notifications(
     monkeypatch: pytest.MonkeyPatch,
@@ -557,6 +563,7 @@ def test_power_events_dll_loaders_and_wts_notifications(
     assert _pe.unregister_wts_session_notifications(1234, _wtsapi32=wts_attr) is False
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_power_events_watcher_lifecycle_races_and_debounce(
     monkeypatch: pytest.MonkeyPatch,
@@ -859,6 +866,7 @@ def test_power_events_engine_hooks_dock_battery_dsu_and_side_effects() -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_wasapi_capture_ac3_period_and_init_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _wc._select_ac3_period(480, 0, 128, 1024) == 128
@@ -946,6 +954,7 @@ def test_wasapi_capture_ac3_period_and_init_paths(monkeypatch: pytest.MonkeyPatc
         _wc._try_init_wasapi_client3(0x100, 0, None)
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_wasapi_capture_planar_unpack_drain_and_read_edges(
     monkeypatch: pytest.MonkeyPatch,
@@ -1565,6 +1574,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_wasapi_com_sync_timer_mix_format_volume_and_routing(
     monkeypatch: pytest.MonkeyPatch,
@@ -1784,6 +1794,7 @@ def test_wasapi_com_sync_timer_mix_format_volume_and_routing(
 # =============================================================================
 
 
+@allow_mock("WAIVER-071")
 @pytest.mark.unit
 def test_wasapi_ctypes_render_event_init_and_planar_write(
     monkeypatch: pytest.MonkeyPatch,

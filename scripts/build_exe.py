@@ -396,8 +396,39 @@ def _ensure_pyinstaller_available() -> str:
     return proc.stdout.strip()
 
 
-def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathlib.Path:
+_CVE_2026_115557_MIN_PATCH: dict[tuple[int, int], int] = {
+    (3, 11): 18,
+    (3, 12): 16,
+    (3, 13): 18,
+    (3, 14): 10,
+    (3, 15): 2,
+}
+
+
+def assert_safe_cpython_runtime(
+    version_info: Sequence[int] | None = None,
+) -> tuple[int, int, int]:
+    """Fail closed if building standalone .exe with a CPython vulnerable to CVE-2026-115557."""
+    raw = sys.version_info if version_info is None else version_info
+    ver = (int(raw[0]), int(raw[1]), int(raw[2]))
+    min_patch = _CVE_2026_115557_MIN_PATCH.get((ver[0], ver[1]))
+    if min_patch is not None and ver[2] < min_patch:
+        raise RuntimeError(
+            f"Refusing to bundle CPython {ver[0]}.{ver[1]}.{ver[2]} affected by "
+            f"CVE-2026-115557 (ssl compromised intermediate CA denylist); "
+            f"requires CPython >= {ver[0]}.{ver[1]}.{min_patch}"
+        )
+    return ver
+
+
+def build_executable(
+    *,
+    onedir: bool = False,
+    skip_icon: bool = False,
+    python_version: Sequence[int] | None = None,
+) -> pathlib.Path:
     """Run PyInstaller against dualsense_bridge.spec and return built .exe path."""
+    assert_safe_cpython_runtime(python_version)
     mismatches = _verify_locked_runtime_versions()
     if mismatches:
         raise RuntimeError(

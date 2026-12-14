@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 import dualsense_bridge.audio.endpoint_volume as ep_vol_mod
 import dualsense_bridge.audio.live_stream as live_stream_mod
@@ -366,6 +367,7 @@ def test_r2_hotplug_bt_to_usb_native_yield_zero_hid_io_leak(tmp_path: pathlib.Pa
 
 
 # 2. F2 [P0] --mock Zero-COM Violation on start_live_haptics("usb_4ch") & Mock Speaker-Mute Leak
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_mock_mode_zero_com_usb_4ch_and_yield_exit_speaker_mute(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -440,6 +442,7 @@ def test_r2_mock_mode_zero_com_usb_4ch_and_yield_exit_speaker_mute(
 
 
 # 3. F3 [P0] T3 Multi-Pad Mid-Scan Yield TOCTOU, Post-stop() Leak & Slot-Profile Firewall
+@allow_mock("WAIVER-039", "WAIVER-040")
 @pytest.mark.integration
 def test_r2_t3_post_enum_yield_toctou_post_stop_leak_and_slot_profile_firewall(
     tmp_path: pathlib.Path,
@@ -576,12 +579,14 @@ def test_r2_t3_post_enum_yield_toctou_post_stop_leak_and_slot_profile_firewall(
 
 
 # 4. F4 [P1] HID Handle Leak on CancelledError in discover_hid_cancellable & try_hotplug_reconnect
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_discover_and_hotplug_late_cancel_during_close_zero_handle_leak(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     info = _make_dev("usb://cancel-close", "usb")
 
+    @allow_mock("WAIVER-040")
     async def _run() -> None:
         # (a) Cancel discover_hid_cancellable right at await to_thread(_close_quietly, pending)
         late_tx = _FakePhysicalTx(info, connected=False)
@@ -648,6 +653,7 @@ def test_r2_discover_and_hotplug_late_cancel_during_close_zero_handle_leak(
 # 5. F5 [P1] cancel_task_safely & CoalescedAsyncFlusher.cancel_all Propagate Caller Cancellation
 @pytest.mark.unit
 def test_r2_cancel_task_safely_and_flusher_cancel_all_propagate_caller_cancel() -> None:
+    @allow_mock("WAIVER-040")
     async def _run() -> None:
         # (a) cancel_task_safely with stubborn child task
         in_handler = asyncio.Event()
@@ -728,6 +734,7 @@ def test_r2_cancel_task_safely_and_flusher_cancel_all_propagate_caller_cancel() 
 
 
 # 6. F6 [P1] Stale-Transport Swap Poisoning & Dual-Poller Detent Ordering
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_stale_transport_swap_and_dual_poller_detent_ordering(tmp_path: pathlib.Path) -> None:
     calib_a = build_feature_calibration_report(gyro_bias=(10, -10, 5), sign_bt_crc=True)
@@ -971,6 +978,7 @@ def test_r2_stop_base_exception_prelock_cancel_audio_drain_and_start_rollback(
         fw3_closed_under_lock[0] = eng._lifecycle_lock.locked()
         orig_fw3_close()
 
+    @allow_mock("WAIVER-040")
     async def _run() -> None:
         # (a) KeyboardInterrupt inside telemetry.stop() still closes transport, resets flags & fw3
         async def _ki_telemetry_stop() -> dict[str, Any]:
@@ -1112,6 +1120,7 @@ def test_r2_flusher_closed_loop_recovery_and_replay_no_self_record(tmp_path: pat
 
 
 # 10. F11 [P1] F7 Process Loopback Dynamic is_mock Refresh & apply_factory_cb Rollback
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_f7_hotplug_is_mock_refresh_and_apply_factory_cb_rollback(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1276,6 +1285,7 @@ def test_r2_fw2_yield_deck_suppression_no_phantom_long_press_and_bt_recovery() -
 
 
 # 12. F8 [P1] FW2 BT-Thread Wedge Recovery & Concurrent start_dsu vs fw2.stop() Race
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_fw2_bt_thread_wedge_and_dsu_stop_race(tmp_path: pathlib.Path) -> None:
     ep = MockAudioEndpointController()
@@ -1311,6 +1321,7 @@ def test_r2_fw2_bt_thread_wedge_and_dsu_stop_race(tmp_path: pathlib.Path) -> Non
     asyncio.run(fw2.stop())
 
     # (b) Concurrent start_dsu() vs fw2.stop() -> 0 leaked UDP sockets + stop joins BT thread
+    @allow_mock("WAIVER-040")
     async def _run_dsu_race() -> None:
         port = _free_udp_port()
         start_entered = asyncio.Event()
@@ -1405,6 +1416,7 @@ def test_r2_fw2_bt_thread_wedge_and_dsu_stop_race(tmp_path: pathlib.Path) -> Non
 
 
 # 13. F13 [P1] on_input_sample Per-Subsystem Exception Isolation & FastHidInputPump Survival
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_fw2_tick_exception_isolation_and_fast_hid_pump_survival(tmp_path: pathlib.Path) -> None:
     tx = _FakePhysicalTx(_make_dev("bt://f13", "bluetooth"))
@@ -1488,6 +1500,7 @@ def test_r2_fw2_tick_exception_isolation_and_fast_hid_pump_survival(tmp_path: pa
 
 
 # 14. F14 [P2] Mute-LED TOCTOU, Wiretap Yield Buffer, Haptics Patch Atomicity, Snapshot & NaN A2T
+@allow_mock("WAIVER-040")
 @pytest.mark.integration
 def test_r2_mute_led_toctou_wiretap_yield_buffer_haptics_patch_and_snapshot_atomicity(
     tmp_path: pathlib.Path,
@@ -1682,6 +1695,7 @@ def test_w3_fix10_hid_async_handoff_pump_restart_and_prelock_cancel(
         cancel_evt.set()
         return cand
 
+    @allow_mock("WAIVER-040")
     async def _check_late_async_cancel() -> None:
         cancels: set[threading.Event] = set()
         with patch.object(

@@ -31,6 +31,7 @@ from unittest.mock import patch
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core import catalog_sync as cs
 from dualsense_bridge.core import game_scanner as gs
@@ -144,6 +145,7 @@ class _StaticModFetcher:
         return self.responses[url]
 
 
+@allow_mock("WAIVER-076")
 def _make_isolated_web_app(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -257,6 +259,7 @@ def test_f2_06_custom_scanner_content_layouts_and_mixed_dir_subpaths(
     assert "junc_game" not in by_id
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.integration
 def test_f2_07_autostart_503_and_smart_install_status_and_game_id(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -295,6 +298,7 @@ def test_f2_07_autostart_503_and_smart_install_status_and_game_id(
         }
     )
 
+    @allow_mock("WAIVER-076")
     async def _scenario() -> None:
         _eng, app, _dl, inst = _make_isolated_web_app(
             tmp_path, monkeypatch, catalog_entries=[entry], fetcher=fetcher
@@ -373,6 +377,7 @@ def test_f2_07_autostart_503_and_smart_install_status_and_game_id(
     _run(_scenario())
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_f2_07_atomic_reinstall_clears_active_token_when_tx_cleanup_fails(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -454,6 +459,7 @@ def test_f2_07_blocked_zip_extension_allows_domain_docs_blocks_executables(
             inst.stage_local_zip("bad_m", "bad.zip", _make_zip_bytes({bad_name: b"X"}))
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.integration
 def test_f2_08_doctor_export_format_honored(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -543,6 +549,7 @@ def test_f3_07_overlay_url_allowlist_synced_with_overlay_js(
         wc.build_overlay_url("127.0.0.1", 8765, scale="999")
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_f3_09_safe_write_unicode_fallback_and_get_doctor_404_only() -> None:
     """F3-09: _safe_write handles UnicodeEncodeError; get_doctor falls back strictly on HTTP 404."""
@@ -613,6 +620,7 @@ def test_f3_09_safe_write_unicode_fallback_and_get_doctor_404_only() -> None:
     assert calls_404 == ["/api/doctor/export?format=json", "/api/doctor"]
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.integration
 def test_f4_09_canonical_target_label_on_preview_and_documented_policy(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -701,6 +709,7 @@ def test_mut_g1_health_manifest_exact_512_boundaries() -> None:
     )
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_mut_g1_health_can_auto_repair_and_symlink_manifest(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -858,6 +867,7 @@ def test_mut_g1_update_tx_staging_restore_subdirs_and_512_boundaries(
         utx.validate_update_manifest_locked(inst, "m513_upd", game_dir)
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_mut_g1_staged_version_fallback_and_dangling_symlink_uninstall(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -939,6 +949,7 @@ def test_mut_g4_catalog_sync_revision_merge_and_case_collision() -> None:
     cs._check_id_case_collision("m_pin", ([bundled],), kind="mod")
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_mut_g4_default_https_fetcher_caps_and_return(monkeypatch: pytest.MonkeyPatch) -> None:
     """Kill catalog_sync.py:270, 274, 277 (_default_https_fetcher caps & return bytes)."""
@@ -1137,6 +1148,7 @@ def test_mut_g5_vdf_epic_and_xml_eof_and_traversal_guards(tmp_path: pathlib.Path
     assert _parse_xml_tag_attrs('Executable Name="Game.exe"') == {"name": "Game.exe"}
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_mut_g5_scan_policy_env_root_and_child_dir_limit(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1163,6 +1175,7 @@ def test_mut_g5_scan_policy_env_root_and_child_dir_limit(
     assert len(capped) == 2
 
 
+@allow_mock("WAIVER-076")
 @pytest.mark.unit
 def test_mut_g5_custom_install_root_and_budget_exhaustion(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

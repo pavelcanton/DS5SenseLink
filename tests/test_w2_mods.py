@@ -21,6 +21,7 @@ import pytest
 from aiohttp import web
 from aiohttp.abc import AbstractResolver, ResolveResult
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.mods import installer as installer_mod
 from dualsense_bridge.mods._fs_safe import MAX_MANIFEST_BYTES
@@ -535,6 +536,7 @@ class TestDownloaderW2Oracles:
             with pytest.raises(ValueError, match="Invalid NexusMods release_api_url"):
                 _build_nexus_download_link_url(bad_u, 42)
 
+    @allow_mock("WAIVER-089")
     def test_b6_b7_b8_b14_atomic_write_readonly_ext_preserve_offload_and_weakref(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -719,6 +721,7 @@ class TestDownloaderW2Oracles:
 
 @pytest.mark.unit
 class TestInstallerW2Oracles:
+    @allow_mock("WAIVER-089")
     def test_b1_nt_namespace_drive_relative_and_python_roots_blocked(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -783,6 +786,7 @@ class TestInstallerW2Oracles:
         with pytest.raises(ValueError, match="symlink/junction"):
             _rollback_changes(game.resolve(), bkp_files_j / "files", [], ["important.txt"])
 
+    @allow_mock("WAIVER-089")
     def test_b5_post_extract_manifest_failure_baseexception_and_stale_backup_cleanup(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -892,6 +896,7 @@ class TestInstallerW2Oracles:
             with pytest.raises(ValueError, match="Duplicate or case-colliding"):
                 inst.stage_local_zip("uni_col", "u.zip", _build_zip(col_map))
 
+    @allow_mock("WAIVER-089")
     def test_b10_b13_b19_prevalidate_uninstall_zero_smb_sha_verify_list_and_collisions(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1015,6 +1020,7 @@ class TestInstallerW2Oracles:
             is True
         )
 
+    @allow_mock("WAIVER-089")
     def test_r3_step3_debate_regressions_catalog_http_fs_and_installer(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

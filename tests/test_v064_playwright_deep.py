@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from aiohttp import web
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -1203,6 +1204,7 @@ def _live_mock_web_server(tmp_path: pathlib.Path) -> Iterator[str]:
         thread.join(timeout=10)
 
 
+@allow_mock("WAIVER-073")
 @pytest.mark.e2e
 def test_v064_playwright_deep_light_dark_dpi_and_ux_flows(tmp_path: pathlib.Path) -> None:
     """Verify Dark/Light WCAG, 1280x720@1.5x, Feel Playground, Profiles, OBS Builder & Escape."""

@@ -15,6 +15,7 @@ import weakref
 from typing import Any, cast
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import _session_probe as _sp_mod
 from dualsense_bridge.audio import wasapi_com as _wcom
@@ -187,6 +188,7 @@ def test_bug023_default_dongle_warnings_isolated_and_wire_hex_race_free(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_bug026_transport_swap_disconnect_resyncs_headset_and_disarm_stops_rumble(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -267,6 +269,7 @@ def test_bug026_transport_swap_disconnect_resyncs_headset_and_disarm_stops_rumbl
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_bug027_haptics_baseline_concurrent_sync_and_update_no_crash(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -346,6 +349,7 @@ def test_bug027_haptics_baseline_concurrent_sync_and_update_no_crash(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-094", "WAIVER-095")
 def test_bug029_a2t_update_policy_lock_and_secondary_dsu_polling_when_primary_mock(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -423,6 +427,7 @@ def test_bug029_a2t_update_policy_lock_and_secondary_dsu_polling_when_primary_mo
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_bug033_auto_chains_battery_watchers_f7_dongle_init_stop_and_wasapi_error(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -723,6 +728,7 @@ def test_bug034_suspend_resume_yield_isolation_headset_after_yield_and_timer_rac
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_bug035_auto_follow_commit_toctou_and_off_loop_async_poll(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -828,6 +834,7 @@ def test_bug035_auto_follow_commit_toctou_and_off_loop_async_poll(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_hw001_easy_preset_mid_pull_l2_r2_guard_and_playground_restore(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -894,6 +901,7 @@ def test_hw001_easy_preset_mid_pull_l2_r2_guard_and_playground_restore(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_hw002_defer_a2t_ttl_a2t_disable_and_playground_ttl_while_pulled(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -972,6 +980,7 @@ def test_hw002_defer_a2t_ttl_a2t_disable_and_playground_ttl_while_pulled(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-094")
 def test_hw008_power_watcher_trampoline_pinning_gc_finalizer_and_start_stop_race() -> None:
     # (4A) GC without stop() unregisters handle cleanly with zero reference cycle
     active_handles: set[int] = set()
@@ -1176,6 +1185,7 @@ def test_bug041_hardware_deck_yield_edges_chords_only_mute_and_controller_swap_r
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-095")
 def test_bug045_scanner_verified_priority_colocated_exes_and_bounded_custom_depth(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -20,6 +20,7 @@ import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__, _cli_runtime, cli
 from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache, build_engine_snapshot
@@ -440,6 +441,7 @@ def test_v062_explicit_mock_snapshot_and_easy_api_payloads(tmp_path: pathlib.Pat
     )
     assert snap_default["explicit_mock"] is True
 
+    @allow_mock("WAIVER-057")
     async def _run() -> None:
         for exp_flag in (False, True):
             mock_tx = MockDualSenseTransport()
@@ -510,6 +512,7 @@ def test_v062_explicit_mock_snapshot_and_easy_api_payloads(tmp_path: pathlib.Pat
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-057")
 @pytest.mark.unit
 def test_v062_spec_windowed_safe_print_and_attach_parent_console(
     monkeypatch: pytest.MonkeyPatch,
@@ -591,11 +594,13 @@ def test_v062_spec_windowed_safe_print_and_attach_parent_console(
     assert attached == []
 
 
+@allow_mock("WAIVER-057")
 @pytest.mark.integration
 def test_v062_single_instance_double_click_reopens_browser_and_messagebox_gating(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Start a live DualSense Bridge server on an ephemeral loopback port
+    @allow_mock("WAIVER-057")
     async def _run_single_instance_check() -> None:
         mock_tx = MockDualSenseTransport()
         mock_tx.open()
@@ -789,6 +794,7 @@ def test_v062_judge_probe_blocks_redirects_raw_banners_and_oversized_bodies() ->
     assert _cli_runtime.probe_existing_bridge_instance("127.0.0.1", "8765") is False  # type: ignore[arg-type]
 
 
+@allow_mock("WAIVER-057")
 @pytest.mark.unit
 def test_v062_judge_onefile_ancestor_console_devnull_ctl_tray_and_dialog(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

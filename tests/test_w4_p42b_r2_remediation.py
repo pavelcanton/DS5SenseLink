@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core._runtime import _fs_guard as _fg
 from dualsense_bridge.core._runtime._config_backup import ConfigBackupService
@@ -77,6 +78,7 @@ def test_r2_http_utils_zero_pii_env_subpath_email_and_ansi_osc() -> None:
     assert "<endpoint-id>" in scrubbed
 
 
+@allow_mock("WAIVER-102")
 @pytest.mark.unit
 def test_r2_feat001_transient_winerr32_read_does_not_wipe_settings(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -139,6 +141,7 @@ def test_r2_feat001_forward_compat_preserves_future_fields(tmp_path: pathlib.Pat
     assert raw_after["led_effects"]["mode"] == "audio_reactive"
 
 
+@allow_mock("WAIVER-102")
 @pytest.mark.unit
 def test_r2_feat003_replace_prevalidation_and_rollback_atomicity(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

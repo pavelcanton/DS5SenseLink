@@ -28,6 +28,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods import _dsx_codec
@@ -213,6 +214,7 @@ class _SpyTransport:
 # =============================================================================
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_port_3240_and_self_reflection_udp_reply_blocked(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -255,6 +257,7 @@ def test_r2_port_3240_and_self_reflection_udp_reply_blocked(
     assert api_reply is not None and b"dualsense-bridge-udp" in api_reply
 
     # Post-bind guard: reject port 3240 & non-loopback sockname AND drop pre-activation datagrams
+    @allow_mock("WAIVER-045")
     async def _check_post_bind_guard(fake_sockname: tuple[str, int]) -> None:
         srv_bad = DsxUdpServer(engine, host="localhost", port=0)
         loop = asyncio.get_running_loop()
@@ -289,6 +292,7 @@ def test_r2_port_3240_and_self_reflection_udp_reply_blocked(
         DsxUdpServer(engine, max_packets_per_sec=cast(Any, 10**400))
 
 
+@allow_mock("WAIVER-044")
 @pytest.mark.unit
 def test_r2_stop_caller_cancellation_and_cross_loop_worker_safety(
     tmp_path: pathlib.Path,
@@ -389,6 +393,7 @@ def test_r2_stop_caller_cancellation_and_cross_loop_worker_safety(
         loop1.close()
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_runtime_error_and_unexpected_engine_faults_scrubbed_never_crash(
     tmp_path: pathlib.Path,
@@ -594,6 +599,7 @@ def test_r2_exhaustive_256_opcode_firewall_and_type_confusion_both_triggers(
             assert raw_rep[22] not in forbidden_hw_bytes
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_type10_coalescing_reset_ordering_and_sync_burst_bounds(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -657,6 +663,7 @@ def test_r2_type10_coalescing_reset_ordering_and_sync_burst_bounds(
     assert res_bad.applied_count == 0 and len(res_bad.errors) == 1
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_wiretap_flood_resilience_scrubbing_and_stats_copy_isolation(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -729,6 +736,7 @@ def test_r2_wiretap_flood_resilience_scrubbing_and_stats_copy_isolation(
 # =============================================================================
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_install_staged_zip_sha256_toctou_swap_defeated(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -783,6 +791,7 @@ def test_r2_install_staged_zip_sha256_toctou_swap_defeated(
         pass
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_nexus_cross_tier_github_bleed_crlf_location_and_proxy_hijack_blocked(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -846,6 +855,7 @@ def test_r2_nexus_cross_tier_github_bleed_crlf_location_and_proxy_hijack_blocked
             asyncio.run(dl_c.download_mod(gh_entry.id))
 
     # (iii) HTTP_PROXY / HTTPS_PROXY env hijack is completely ignored (trust_env=False)
+    @allow_mock("WAIVER-045")
     async def _check_proxy_ignored() -> None:
         trap_hits = 0
 
@@ -963,6 +973,7 @@ def test_r2_credential_signed_token_and_apikey_zero_leak_in_errors_and_logs(
     assert "TestUser" not in caplog.text
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_uninstall_and_rollback_hardlink_isolation_and_atomic_restore(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1012,6 +1023,7 @@ def test_r2_uninstall_and_rollback_hardlink_isolation_and_atomic_restore(
     assert list(game_dir.glob("*.tmp")) == []
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_stage_manifest_sha_downgrade_orphan_zip_and_manifest_filename_clobber(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1190,6 +1202,7 @@ def test_r2_zip_bidi_rlo_c1_surrogate_desktop_ini_pyz_and_ntfs_stream_target_blo
             validate_safe_game_dir(bad_target)
 
 
+@allow_mock("WAIVER-045")
 @pytest.mark.unit
 def test_r2_mid_install_rollback_preserves_preexisting_empty_dirs_and_reparse_6to4_guards(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1310,6 +1323,7 @@ def test_r2_mid_install_rollback_preserves_preexisting_empty_dirs_and_reparse_6t
 # =============================================================================
 
 
+@allow_mock("WAIVER-045")
 def test_w2_fs_safe_handle_reparse_and_pii_scrubbing(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1514,6 +1528,7 @@ def test_w2_http_safe_port_3240_and_defaults() -> None:
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-045")
 def test_w2_dsx_udp_lifecycle_teardown_and_throttling(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1586,6 +1601,7 @@ def test_w2_dsx_udp_lifecycle_teardown_and_throttling(
     assert srv.is_running is False  # owner loop closed
 
     # Restart on a fresh loop tears down stale closed-loop transport & binds cleanly
+    @allow_mock("WAIVER-045")
     async def _restart_and_teardown_edges() -> None:
         p2 = await srv.start()
         assert p2 > 0 and srv.is_running is True
@@ -1680,6 +1696,7 @@ def test_w2_dsx_udp_lifecycle_teardown_and_throttling(
     assert len(warns) == 2  # 1 non_loopback + 1 forbidden_port (second of each throttled)
 
 
+@allow_mock("WAIVER-045")
 def test_w2_dsx_codec_modes_coalescing_and_wav_prevalidator(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1826,6 +1843,7 @@ def test_w2_dsx_codec_modes_coalescing_and_wav_prevalidator(
         _dsx_codec._validate_base64_audio_payload(_wav_b64(bad_vb, 16))
 
 
+@allow_mock("WAIVER-045")
 def test_w2_installer_paths_zip_bombs_rollback_and_symlinks(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

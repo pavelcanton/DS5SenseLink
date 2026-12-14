@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import _cli_runtime
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
@@ -107,6 +108,7 @@ def _make_game(game_id: str = "rdr2", exe: str = "rdr2.exe") -> GameMetadata:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-065")
 @pytest.mark.unit
 def test_spec1_and_spec5_standby_hotplug_brings_up_watchers_and_upgrades_audio_endpoint(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -121,6 +123,7 @@ def test_spec1_and_spec5_standby_hotplug_brings_up_watchers_and_upgrades_audio_e
         lambda: upgraded_ep,
     )
 
+    @allow_mock("WAIVER-065")
     async def _run() -> None:
         standby_tx = MockDualSenseTransport()
         standby_tx.open()
@@ -162,6 +165,7 @@ def test_spec1_and_spec5_standby_hotplug_brings_up_watchers_and_upgrades_audio_e
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-065")
 @pytest.mark.unit
 def test_spec5_custom_endpoint_preserved_and_upgrade_failure_safe(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -566,6 +570,7 @@ def test_spec10_r2_mid_pull_defers_auto_adapt_false(tmp_path: pathlib.Path) -> N
         assert eng._policy.auto_profile_enabled is False
 
 
+@allow_mock("WAIVER-065")
 @pytest.mark.unit
 def test_spec12_run_feel_test_standby_guard_and_real_hw_played_propagation(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -626,6 +631,7 @@ def test_spec12_run_feel_test_standby_guard_and_real_hw_played_propagation(
     }
 
 
+@allow_mock("WAIVER-064", "WAIVER-065")
 @pytest.mark.unit
 def test_spec17_vcm_tap_non_blocking_single_flight(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -768,6 +774,7 @@ def test_spec16_yield_active_usb_unplug_detected_passively_on_hid_removal(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-065")
 @pytest.mark.unit
 def test_spec18_wasapi_empty_friendly_name_never_leaks_endpoint_guid(
     monkeypatch: pytest.MonkeyPatch,

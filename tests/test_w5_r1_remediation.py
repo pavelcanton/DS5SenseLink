@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from aiohttp.test_utils import make_mocked_request
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import haptics
 from dualsense_bridge.core import health_bench
@@ -13,6 +14,7 @@ from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.web import http_utils
 
 
+@allow_mock("WAIVER-115")
 @pytest.mark.unit
 def test_w5_r1_health_bench_evaluate_summary_caches_scrub_and_invalidates(
     monkeypatch: pytest.MonkeyPatch,

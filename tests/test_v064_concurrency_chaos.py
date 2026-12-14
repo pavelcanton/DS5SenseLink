@@ -10,6 +10,8 @@ import zlib
 from types import SimpleNamespace
 from typing import Any
 
+from tests._waiver_helpers import allow_mock
+
 from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
 from dualsense_bridge.core._runtime._easy_preset import EasyPresetController
 from dualsense_bridge.core._runtime._power_events import Win32PowerEventsWatcher
@@ -223,6 +225,7 @@ def test_chaos_engine_pause_snapshot_preset_and_playground(tmp_path: pathlib.Pat
     assert errors == []
 
 
+@allow_mock("WAIVER-069")
 def test_chaos_power_events_rapid_storm_and_mid_storm_stop() -> None:
     counts = {"suspend": 0, "resume": 0}
     lock = threading.Lock()

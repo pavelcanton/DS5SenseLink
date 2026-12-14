@@ -203,6 +203,7 @@
   .pill-btn {
     cursor: pointer;
     font-family: inherit;
+    min-height: 24px;
     transition: border-color 0.14s ease, filter 0.14s ease;
   }
   .pill-btn:hover { border-color: var(--accent); filter: brightness(1.08); }

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
 from dualsense_bridge.core._runtime import _win32_clipboard as clip_mod
@@ -503,6 +504,7 @@ def test_bug036_init_fallback_and_scrubbed_diagnostic_logging(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-096", "WAIVER-097")
 def test_bug024_dock_sleep_disarm_preserved_and_yield_bumps_reset_gen() -> None:
     fw2 = Fw2RuntimeCoordinator(MockAudioEndpointController())
     docked = InputState(dock_detected=True, usb_power=True, battery_status="charging")
@@ -606,6 +608,7 @@ def test_bug024_dock_sleep_disarm_preserved_and_yield_bumps_reset_gen() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-096", "WAIVER-097")
 def test_bug025_access_denied_serialization_manual_pin_clear_and_atomic_configure() -> None:
     fw3 = Fw3RuntimeCoordinator(os_build=22621, _platform="win32")
     applied_factories: list[Any] = []
@@ -765,6 +768,7 @@ def test_bug030_mixed_case_custom_game_id_persists_direct_hid_yield(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-097")
 def test_bug037_clipboard_frees_hglobal_on_memmove_error_and_handles_surrogates() -> None:
     freed: list[int] = []
     unlocked: list[int] = []
@@ -926,6 +930,7 @@ class _BarrierTransport(ControllerTransport):
         return bytes([report_id]) + bytes(max(0, size - 1))
 
 
+@allow_mock("WAIVER-096")
 def test_bug040_stale_evicted_open_does_not_clobber_newer_reservation_and_profile_order() -> None:
     p0 = DeviceInfo(
         path=r"\\?\hid#vid_054c&pid_0ce6#pad0",

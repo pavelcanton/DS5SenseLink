@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli
 from dualsense_bridge.audio import wasapi_com as wc
@@ -147,6 +148,7 @@ def test_w5_perf05_trigger_opcode_firewall_preserved_with_cache() -> None:
         assert len(usb_pkt) == 48 and len(bt_pkt) == 78
 
 
+@allow_mock("WAIVER-114")
 @pytest.mark.unit
 def test_w5_perf03_uaf_irp_quarantine_replaces_reusable_buffers(
     monkeypatch: pytest.MonkeyPatch,
@@ -221,6 +223,7 @@ def test_w5_perf04_health_bench_deterministic_exact_cache() -> None:
     assert m3["sticks"]["left"]["sectors_covered"] >= 1
 
 
+@allow_mock("WAIVER-114")
 @pytest.mark.unit
 def test_w5_perf02_ecoqos_refcount_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
     """PERF-02: Refcounted 1ms timer + Win11 EcoQoS opt-out transitions cleanly 0->1->2->1->0."""
@@ -281,6 +284,7 @@ def test_w5_perf02_ecoqos_refcount_teardown(monkeypatch: pytest.MonkeyPatch) -> 
     assert events == [("begin", 1), ("power_4", 0x4), ("power_4", 0), ("end", 1)]
 
 
+@allow_mock("WAIVER-114")
 @pytest.mark.unit
 def test_w5_perf07_lazy_cli_imports_monkeypatches_and_lazy_catalog() -> None:
     """PERF-07: cli import defers heavy modules, preserves seams, and GAME_CATALOG is lazy."""
@@ -338,6 +342,7 @@ def test_w5_perf07_lazy_cli_imports_monkeypatches_and_lazy_catalog() -> None:
     assert len(gd.GAME_CATALOG) >= 50
 
 
+@allow_mock("WAIVER-114")
 @pytest.mark.unit
 def test_w5_perf08_hid_vid_filter_unrolled_telemetry_and_shm_precheck(
     monkeypatch: pytest.MonkeyPatch,
@@ -420,6 +425,7 @@ def test_w5_perf08_hid_vid_filter_unrolled_telemetry_and_shm_precheck(
         view.close()
 
 
+@allow_mock("WAIVER-114")
 @pytest.mark.unit
 def test_w5_perf09_iaudioclient3_opt_in_release_and_three_tier_fallback(
     monkeypatch: pytest.MonkeyPatch,
@@ -460,6 +466,7 @@ def test_w5_perf09_iaudioclient3_opt_in_release_and_three_tier_fallback(
     mix_buf = ctypes.create_string_buffer(bytes(mix_fmt), ctypes.sizeof(mix_fmt))
     ren_buf = ctypes.create_string_buffer(4096 * 16)
 
+    @allow_mock("WAIVER-114")
     def _run_scenario(
         *, ac3_mode: str, ev_init_ok: bool
     ) -> tuple[wct.Win32WasapiDualSenseRender, dict[str, Any]]:

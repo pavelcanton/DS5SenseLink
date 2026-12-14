@@ -19,6 +19,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__
 from dualsense_bridge.core.catalog_sync import (
@@ -160,6 +161,7 @@ async def _auth_headers(client: TestClient[Any, Any]) -> dict[str, str]:
 def test_v063_spec01_status_conflicts_unfrozen_and_clears_after_fix(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-066")
     async def _run() -> None:
         async with _open_app(tmp_path) as (client, _app, engine, _mgr, _dl, _inst):
             chains = engine.get_auto_chains()
@@ -236,6 +238,7 @@ def test_v063_spec04_direct_hid_yield_seed_persist_clear_and_catalog_notes(
 
     persisted_calls: list[frozenset[str]] = []
 
+    @allow_mock("WAIVER-066")
     async def _run() -> None:
         async with _open_app(
             tmp_path,
@@ -334,6 +337,7 @@ def test_v063_spec04_direct_hid_yield_seed_persist_clear_and_catalog_notes(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-066")
 @pytest.mark.e2e
 def test_v063_spec06_dongle_v080_filename_sha256_and_url(tmp_path: pathlib.Path) -> None:
     bundled = ModCatalog()
@@ -411,6 +415,7 @@ def test_v063_spec07_huge_integer_overflow_returns_400_not_500(tmp_path: pathlib
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-066")
 @pytest.mark.e2e
 def test_v063_spec08_upload_install_catalog_guards_and_protected_roots(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -560,6 +565,7 @@ def test_v063_spec09_atomic_reinstall_nexus_update_and_rollback(tmp_path: pathli
         dl_url: HttpResponseData(status=200, headers={}, body=gh_zip),
     })
 
+    @allow_mock("WAIVER-066")
     async def _run() -> None:
         async with _open_app(tmp_path, fetcher=fetcher) as (
             client, app, _eng, _mgr, dl, inst
@@ -670,6 +676,7 @@ def test_v063_spec09_atomic_reinstall_nexus_update_and_rollback(tmp_path: pathli
 
 @pytest.mark.e2e
 def test_v063_spec13_user_added_games_appear_in_smart_games(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-066")
     async def _run() -> None:
         async with _open_app(tmp_path) as (client, _app, _eng, _mgr, _dl, _inst):
             hdrs = await _auth_headers(client)
@@ -741,6 +748,7 @@ def test_v063_spec20_games_scan_includes_user_scan_dirs_zero_pii(tmp_path: pathl
     rdr2_dir.mkdir(parents=True)
     (rdr2_dir / "RDR2.exe").write_bytes(b"MZ")
 
+    @allow_mock("WAIVER-066")
     async def _run() -> None:
         async with _open_app(tmp_path) as (client, _app, _eng, mgr, _dl, _inst):
             mgr.add_user_scan_dir(str(standalone_root))
@@ -769,6 +777,7 @@ def test_v063_spec20_games_scan_includes_user_scan_dirs_zero_pii(tmp_path: pathl
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-066")
 @pytest.mark.unit
 def test_v063_spec21_catalog_sync_auto_decompress_false_and_version_ua(
     monkeypatch: pytest.MonkeyPatch,
@@ -819,6 +828,7 @@ def test_v063_spec21_catalog_sync_auto_decompress_false_and_version_ua(
     )
 
 
+@allow_mock("WAIVER-066")
 @pytest.mark.unit
 def test_v063_edge_branches_routes_mods_and_installer(tmp_path: pathlib.Path) -> None:
     assert routes_mods._lookup_catalog_entry(None, "x") is None
@@ -994,6 +1004,7 @@ def test_v063_judge_case_collision_catalog_bypass_blocked_and_uninstall_yield(
     asyncio.run(_run())
 
 
+@allow_mock("WAIVER-066")
 @pytest.mark.unit
 def test_v063_synced_mod_inherits_bundled_pinned_sha256_on_same_release(
     tmp_path: pathlib.Path,
@@ -1025,6 +1036,7 @@ def test_v063_synced_mod_inherits_bundled_pinned_sha256_on_same_release(
     assert payload["uf2_url"] == DONGLE_REAL_URL
 
 
+@allow_mock("WAIVER-066")
 @pytest.mark.unit
 def test_v063_synced_mod_never_misapplies_or_overwrites_pinned_sha256(
     tmp_path: pathlib.Path,

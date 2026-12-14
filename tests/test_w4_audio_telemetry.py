@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import _com_primitives as cp
 from dualsense_bridge.audio import _session_probe as sp
@@ -110,6 +111,7 @@ def _isolated_timer_globals() -> Iterator[None]:
             ) = saved
 
 
+@allow_mock("WAIVER-092")
 def _wait_until(pred: Callable[[], bool], timeout_s: float = 1.5) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -220,6 +222,7 @@ def _make_barrier_k32(
 # =============================================================================
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_bug064_bug058_dsu_cross_loop_start_stop_race(
     monkeypatch: pytest.MonkeyPatch,
@@ -266,6 +269,7 @@ def test_bug064_bug058_dsu_cross_loop_start_stop_race(
         lt_b.close()
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_bug064_bug058_dsu_shutdown_window_no_ghost_subscribers_and_self_peer(
     monkeypatch: pytest.MonkeyPatch,
@@ -378,6 +382,7 @@ def test_proto005_dsu_out_of_order_sensor_timestamp_and_u32_wraparound() -> None
 # =============================================================================
 
 
+@allow_mock("WAIVER-092")
 @pytest.mark.unit
 def test_bug057_telemetry_manager_foreign_loop_stop_waits_for_poll_exit() -> None:
     """Foreign-loop stop() waits for in-flight poll_once() exit so 0 post-stop frames emit."""
@@ -535,6 +540,7 @@ def test_proto011_forza_dash_gear_normalization(pkt_len: int) -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-092", "WAIVER-093")
 @pytest.mark.unit
 def test_bug016_hijack_watcher_timeout_concurrent_start_and_post_stop_isolation(
     monkeypatch: pytest.MonkeyPatch,
@@ -939,6 +945,7 @@ def test_bug014_extract_capture_pid_unwraps_inner_and_guards_cycles() -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_sec006_audio_pii_scrubbing_and_toolhelp_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     """Endpoint names, MMDevice GUIDs, extended paths, and Toolhelp32 BiDi/loop cap."""
@@ -1106,6 +1113,7 @@ def test_bug017_bt_live_worker_recovers_on_win32_error_1117() -> None:
         def open(self) -> None:
             pass
 
+        @allow_mock("WAIVER-092")
         def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
             del timeout_ms
             time.sleep(0.002)
@@ -1130,6 +1138,7 @@ def test_bug017_bt_live_worker_recovers_on_win32_error_1117() -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_bug018_cross_thread_close_during_capture_and_render_io(
     monkeypatch: pytest.MonkeyPatch,
@@ -1275,6 +1284,7 @@ def test_bug018_cross_thread_close_during_capture_and_render_io(
     assert ren_log.index("wait_exit") < ren_log.index("com_release")
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_bug018_hw012_planar_render_validation_zero_frames_96khz_and_memmove_guard(
     monkeypatch: pytest.MonkeyPatch,
@@ -1350,6 +1360,7 @@ def test_bug018_hw012_planar_render_validation_zero_frames_96khz_and_memmove_gua
 # =============================================================================
 
 
+@allow_mock("WAIVER-092")
 @pytest.mark.unit
 def test_bug019_live_worker_no_busy_spin_after_pause_resume_and_idempotent_unpause() -> None:
     """Pause->resume and idempotent set_paused(False) keep empty capture & silent mix paced."""
@@ -1481,6 +1492,7 @@ def test_bug020_sink_errors_do_not_blacklist_custom_capture_pid(sink_exc: Except
 # =============================================================================
 
 
+@allow_mock("WAIVER-092")
 @pytest.mark.unit
 def test_bug021_usb_planar_post_read_pause_recheck_and_mixer_safety() -> None:
     """Post-read pause check prevents post-pause planar writes; planar_mixer validated/isolated."""
@@ -1594,6 +1606,7 @@ def test_math003_compute_rms_peak_planar_length_mismatch() -> None:
 # =============================================================================
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_bug022_reconfigure_transport_usb_to_mock_and_racing_start_convergence(
     monkeypatch: pytest.MonkeyPatch,
@@ -1706,6 +1719,7 @@ def test_math001_live_worker_enforces_48khz_config_and_golden_dsp_crossover() ->
 # =============================================================================
 
 
+@allow_mock("WAIVER-093")
 @pytest.mark.unit
 def test_hw011_win32_timer_unwind_and_preserve_execution_speed(
     monkeypatch: pytest.MonkeyPatch,

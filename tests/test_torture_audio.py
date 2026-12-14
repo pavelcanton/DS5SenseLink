@@ -15,6 +15,7 @@ from ctypes import wintypes
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import wasapi_com, wasapi_ctypes
 from dualsense_bridge.audio.dsp import (
@@ -1198,6 +1199,7 @@ class _InstrumentedComRuntime:
         )
 
 
+@allow_mock("WAIVER-056")
 def _bind_runtime(monkeypatch: pytest.MonkeyPatch, rt: _InstrumentedComRuntime) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(wasapi_com, "_load_ole32", lambda: rt)
@@ -1333,6 +1335,7 @@ class TestWasapiComAbiAndRefcounts:
         with pytest.raises(OSError, match="slot"):
             _vtable_func(ctypes.addressof(obj_huge), 1024, ctypes.c_long)
 
+    @allow_mock("WAIVER-056")
     def test_enumerate_endpoints_refcounts_coinit_and_fault_injection(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1415,6 +1418,7 @@ class TestWasapiComAbiAndRefcounts:
                 assert isinstance(res, list)
             rt_f.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     def test_loopback_capture_happy_silent_errors_refcounts_and_worker_thread(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1542,6 +1546,7 @@ class TestWasapiComAbiAndRefcounts:
         assert not t.is_alive() and not thread_errors
         rt_thr.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     def test_dualsense_render_happy_errors_refcounts_and_release_buffer_guard(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1630,6 +1635,7 @@ class TestWasapiComAbiAndRefcounts:
                 bad_ren.open()
             rt_f.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     @pytest.mark.parametrize(
         ("target", "fault_field"),
         [
@@ -1661,6 +1667,7 @@ class TestWasapiComAbiAndRefcounts:
         assert exc_info.value.hresult == AUDCLNT_E_DEVICE_INVALIDATED
         rt.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     def test_mmcss_pro_audio_and_real_ole32_prototypes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1853,6 +1860,7 @@ class TestArbitratedDspAndComTorture:
             and hap._lpf_right._z2 == 0.0
         )
 
+    @allow_mock("WAIVER-056")
     def test_tb4_capture_buffer_empty_skips_release_buffer_and_breaks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1874,6 +1882,7 @@ class TestArbitratedDspAndComTorture:
         cap.close()
         rt.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     def test_tb5_resources_invalidated_hresult_classification_and_zero_leaks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1920,6 +1929,7 @@ class TestArbitratedDspAndComTorture:
                 r.close()
             rt.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     def test_tb7_dualsense_render_probes_all_candidates_skipping_2ch_and_empty_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2044,6 +2054,7 @@ class TestArbitratedDspAndComTorture:
         assert ei.value.hresult == AUDCLNT_E_RESOURCES_INVALIDATED
         rt_e.assert_zero_leaks()
 
+    @allow_mock("WAIVER-056")
     def test_tb9_rpc_changed_mode_fail_closed_loop_guard_abi_offsets_and_close_cleanup(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import _cli_runtime as cr
 from dualsense_bridge.core._runtime import _tray_icon as ti
@@ -162,6 +163,7 @@ def test_cj17_cj49_w2bug09_ru_menu_checked_eco_standby_grayed_and_tpm_bottomalig
     assert "DS5SenseLink" in tip and len(tip) <= 127
 
 
+@allow_mock("WAIVER-081")
 def test_t1_win03_power_events_suspend_resume_debounce_and_wts(tmp_path: pathlib.Path) -> None:
     events: list[str] = []
     registered: list[int] = []
@@ -256,6 +258,7 @@ def test_t1_win05_clipboard_copy_and_error_path_globalfree_zero_leak() -> None:
     assert freed == [ptr_val]
 
 
+@allow_mock("WAIVER-082")
 def test_cj50_t1_win02_mutex_runtime_json_zero_pii_and_fast_handoff(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -356,6 +359,7 @@ def test_t1_win04_autostart_audit_startup_approved_readonly(tmp_path: pathlib.Pa
     assert writes == []
 
 
+@allow_mock("WAIVER-082")
 def test_t1_win06_ctl_cli_pack_overlay_url_soft_fail_and_stdlib_only(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -444,6 +448,7 @@ def test_b3_block05_bind_serve_site_partial_failure_cleans_up_runtime_and_watche
         _server=SimpleNamespace(sockets=[]),
     )
 
+    @allow_mock("WAIVER-082")
     async def _run() -> None:
         with (
             patch("aiohttp.web.TCPSite", return_value=fake_site),

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.multi_pad import (
     BT_BANDWIDTH_ADVISORY,
@@ -657,6 +658,7 @@ def test_concurrent_open_vs_close_all_yield_duplicate_sync_and_vanish_no_leaks()
     hub_c.close_all()
 
 
+@allow_mock("WAIVER-026")
 def test_multithreaded_stress_zero_exceptions_and_zero_leaked_handles() -> None:
     live_lock = threading.Lock()
     live_transports: set[_FakeTransport] = set()
@@ -1722,6 +1724,7 @@ def test_w3_fix04_evict_secondary_path_and_mid_open_promotion_race() -> None:
     race_hub2.close_all()
 
 
+@allow_mock("WAIVER-027")
 @pytest.mark.unit
 def test_w3_fix05_scrub_slot_error_local_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     import getpass

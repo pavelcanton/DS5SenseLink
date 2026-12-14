@@ -22,6 +22,7 @@ from typing import Any
 import aiohttp
 import pytest
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__
 from dualsense_bridge import data as data_mod
@@ -148,6 +149,7 @@ class _FakeHttpSession:
         return self._resp
 
 
+@allow_mock("WAIVER-043")
 def _install_lstat_reparse_stub(
     monkeypatch: pytest.MonkeyPatch, overrides: dict[pathlib.Path, Any], egress_hits: list[str]
 ) -> None:
@@ -195,6 +197,7 @@ def _assert_unc_and_junction_blocked(
     assert list(junc.rglob("*")) == [] and list(outside.rglob("*")) == []
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_r2_fs_guard_reparse_tags_fail_closed_relative_ancestor_unc_ads_and_exclusive_tmp(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -264,6 +267,7 @@ def _assert_epic_launch_exe_and_readonly(tmp_path: pathlib.Path) -> None:
     assert hits[0].exe_found == "AlanWake2.exe" and _snapshot_tree(game_dir) == before
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_r2_game_scanner_vdf_redos_linear_time_drive_root_fanout_cap_and_epic_launch_exe(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -369,6 +373,7 @@ def test_r2_catalog_case_colliding_mod_and_game_id_never_poisons_disk_or_bricks_
     ModCatalog().update_entries(CatalogManager(catalogs_dir=tmp_path).mods)
 
 
+@allow_mock("WAIVER-043")
 def _run_fetcher_with_chunks(
     monkeypatch: pytest.MonkeyPatch, chunks: list[bytes], *, fail_after_cap: bool = False
 ) -> tuple[bytes, dict[str, Any]]:
@@ -381,6 +386,7 @@ def _run_fetcher_with_chunks(
     return asyncio.run(_default_https_fetcher(url, MAX_CATALOG_JSON_BYTES)), captured
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_r2_catalog_chunked_stream_cap_surrogate_guide_and_delete_game_hardening(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -631,6 +637,7 @@ def _assert_off_loop_broadcast_stress() -> None:
     assert errors == [] and q_off.qsize() <= 2
 
 
+@allow_mock("WAIVER-043")
 def _assert_closed_loop_pruned_without_deepcopy(monkeypatch: pytest.MonkeyPatch) -> None:
     closed_b = SnapshotBroadcaster(maxsize=4)
     loop = asyncio.new_event_loop()
@@ -654,6 +661,7 @@ def _assert_closed_loop_pruned_without_deepcopy(monkeypatch: pytest.MonkeyPatch)
     assert deepcopy_calls == 0 and len(closed_b) == 0
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_r2_subscribers_maxsize_bounds_sync_subscribe_async_wakeup_and_off_loop_concurrency(
     monkeypatch: pytest.MonkeyPatch,
@@ -744,6 +752,7 @@ def _make_fake_win32_libs(image_path: str) -> tuple[Any, Any]:
     return user32, kernel32
 
 
+@allow_mock("WAIVER-043")
 def _assert_data_loader_depth_and_isolation(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -765,6 +774,7 @@ def _assert_data_loader_depth_and_isolation(
     data_mod._load_json_path_cached.cache_clear()
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_r2_game_catalog_entry_immutability_bidi_degenerate_exe_and_data_loader_depth(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -804,6 +814,7 @@ def test_r2_game_catalog_entry_immutability_bidi_degenerate_exe_and_data_loader_
     _assert_data_loader_depth_and_isolation(tmp_path, monkeypatch)
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_w3_fix02_game_detector_win32_fg_libs_winmode(monkeypatch: pytest.MonkeyPatch) -> None:
     import ctypes
@@ -882,6 +893,7 @@ def test_w3_fix03_ntfs_ads_and_trailing_dot_space_guards(tmp_path: pathlib.Path)
     assert list(tmp_path.rglob("*.tmp")) == []
 
 
+@allow_mock("WAIVER-043")
 @pytest.mark.unit
 def test_w3_fix10_fs_guard_hardening_coverage(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

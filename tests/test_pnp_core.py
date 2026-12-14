@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 from aiohttp import test_utils, web
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import live_stream as live_stream_mod
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -39,6 +40,7 @@ class _DummyCapture:
     def open(self) -> None:
         return None
 
+    @allow_mock("WAIVER-031")
     def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
         time.sleep(min(timeout_ms / 1000.0, 0.005))
         return []
@@ -84,6 +86,7 @@ class _DelayedUsbRender:
         self.opened = False
 
 
+@allow_mock("WAIVER-031")
 def _wait_until(predicate: Callable[[], bool], timeout_s: float = 2.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -123,6 +126,7 @@ async def _open_mods_client(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_bug1_usb_auto_sink_never_falls_back_to_mock_during_pnp_delay(
     monkeypatch: pytest.MonkeyPatch,
@@ -193,6 +197,7 @@ def test_bug3_routes_mods_public_payloads_strip_raw_host_paths(tmp_path: pathlib
     secret_game_dir = tmp_path / "SecretHostUser" / "GameDir"
     secret_game_dir.mkdir(parents=True)
 
+    @allow_mock("WAIVER-032")
     async def _run() -> None:
         async with _open_mods_client(tmp_path) as (client, app):
             installer = app[APP_MOD_INSTALLER_KEY]
@@ -420,6 +425,7 @@ def test_task2_session_probe_zero_pii_fail_closed_and_live_smoke() -> None:
     live_hijack.stop()
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_task2_session_probe_mock_com_aggregation_and_hijack_callback(
     monkeypatch: pytest.MonkeyPatch,
@@ -693,6 +699,7 @@ def test_task3_scale_trigger_effect_firewall_and_easy_presets(tmp_path: pathlib.
     assert ft_ok2["triggered"] is True
 
 
+@allow_mock("WAIVER-031")
 @pytest.mark.unit
 def test_task3_p1_paused_capture_closes_stream_for_zero_idle_cpu() -> None:
     """Task 3 P1: Pausing LiveAudioHapticsWorker closes capture & sleeps on ctx.wake."""
@@ -704,6 +711,7 @@ def test_task3_p1_paused_capture_closes_stream_for_zero_idle_cpu() -> None:
         def open(self) -> None:
             counts["open"] += 1
 
+        @allow_mock("WAIVER-031")
         def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
             counts["reads"] += 1
             time.sleep(0.004)
@@ -974,6 +982,7 @@ def test_task3_telemetry_single_source_filter_and_p1_p4_auto_chains(
     assert TrayState().connected is False
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_task3_cli_frozen_double_click_defaults_to_serve_tray(
     monkeypatch: pytest.MonkeyPatch,
@@ -1221,6 +1230,7 @@ def test_task4_led_mode_flash_decay_guards_and_fw2_bt_only_wiring() -> None:
     assert ov_off.lightbar_rgb is None
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_task4_end_to_end_engine_chord_flash_vcm_and_yield_clear(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1384,6 +1394,7 @@ def test_task3_win32_tray_quiet_balloon_flags_and_p4_hijack_dedup(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_judge_fixes_device_arrival_watcher_races_and_win32_enum_branches(
     monkeypatch: pytest.MonkeyPatch,
@@ -1603,6 +1614,7 @@ def test_judge_fixes_device_arrival_watcher_races_and_win32_enum_branches(
     assert destroyed == [1]
 
 
+@allow_mock("WAIVER-031")
 @pytest.mark.unit
 def test_judge_fixes_live_stream_paused_reconnect_and_led_flash_wall_clock() -> None:
     """#276-2 & #276-5: _wait_paused preserves reconnecting & label; wall-clock flash expires."""
@@ -1617,6 +1629,7 @@ def test_judge_fixes_live_stream_paused_reconnect_and_led_flash_wall_clock() -> 
         def open(self) -> None:
             return None
 
+        @allow_mock("WAIVER-031")
         def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
             time.sleep(0.004)
             return [(0.05, -0.05)] * 64
@@ -1672,6 +1685,7 @@ def test_judge_fixes_live_stream_paused_reconnect_and_led_flash_wall_clock() -> 
     assert led.has_active_flash() is False
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_judge_fixes_auto_chains_p1_p2_p3_prefs_and_lifecycle(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1753,6 +1767,7 @@ def test_judge_fixes_auto_chains_p1_p2_p3_prefs_and_lifecycle(
     assert ac.is_emulator_active(SimpleNamespace(passthrough_mode="dsu"), None) is True
     assert ac.is_emulator_active(None, "explorer.exe", frozenset({"ryujinx.exe"})) is True
 
+    @allow_mock("WAIVER-032")
     async def _run_async() -> None:
         game_rdr2 = GameMetadata(
             game_id="rdr2",
@@ -2008,6 +2023,7 @@ def test_judge_fixes_auto_chains_p1_p2_p3_prefs_and_lifecycle(
     asyncio.run(_run_async())
 
 
+@allow_mock("WAIVER-032")
 @pytest.mark.unit
 def test_session_probe_and_easy_preset_full_branch_coverage(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

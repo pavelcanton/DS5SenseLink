@@ -24,6 +24,7 @@ import aiohttp
 import pytest
 from aiohttp.abc import AbstractResolver, ResolveResult
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods import (
@@ -133,6 +134,7 @@ def _create_junction(link_path: pathlib.Path, target_path: pathlib.Path) -> None
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.unit
 def test_sec_014_dsx_udp_preparse_size_depth_and_no_pydantic_leak(
     monkeypatch: pytest.MonkeyPatch,
@@ -374,6 +376,7 @@ def test_sec_002_multi_leading_dot_extensions_blocked_while_benign_allowed(
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.unit
 def test_bug_001_safe_rmtree_propagates_locked_oserror_and_symlink_error(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -502,6 +505,7 @@ def _make_update_fixture(
     return inst, dl, cat, game_dir
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.integration
 def test_bug_051_prepare_cancel_and_concurrent_orphan_recovery_safe(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -510,6 +514,7 @@ def test_bug_051_prepare_cancel_and_concurrent_orphan_recovery_safe(
     v2_zip = _make_zip_bytes({"vanilla.dll": b"V2_MOD", "v2_only.ini": b"V2"})
 
     # (1a) Cancel during prepare phase must not leak _active_update_tokens or tx_dir
+    @allow_mock("WAIVER-100")
     async def _case_prepare_cancel() -> None:
         inst, dl, cat, game_dir = _make_update_fixture(tmp_path / "c1", v1_zip, v2_zip)
         entered = threading.Event()
@@ -559,6 +564,7 @@ def test_bug_051_prepare_cancel_and_concurrent_orphan_recovery_safe(
     asyncio.run(_case_orphan_during_download())
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.integration
 def test_bug_051_swap_cancel_double_cancel_and_commit_marker_ordering(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -567,6 +573,7 @@ def test_bug_051_swap_cancel_double_cancel_and_commit_marker_ordering(
     v2_zip = _make_zip_bytes({"vanilla.dll": b"V2_MOD", "v2_only.ini": b"V2"})
 
     # (1b) Cancel during swap worker must wait & restore real snap_rels (NOT empty [])
+    @allow_mock("WAIVER-100")
     async def _case_swap_cancel() -> None:
         inst, dl, cat, game_dir = _make_update_fixture(tmp_path / "c2", v1_zip, v2_zip)
         entered = threading.Event()
@@ -597,6 +604,7 @@ def test_bug_051_swap_cancel_double_cancel_and_commit_marker_ordering(
     monkeypatch.undo()
 
     # (2) Double-cancel during restore must NOT clear _committed_update_tokens prematurely
+    @allow_mock("WAIVER-100")
     async def _case_double_cancel() -> None:
         inst, dl, cat, game_dir = _make_update_fixture(tmp_path / "c3", v1_zip, v2_zip)
         install_entered = threading.Event()
@@ -767,6 +775,7 @@ def test_bug_053_health_plan_case_and_overlap_edge_cases(tmp_path: pathlib.Path)
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.integration
 def test_bug_054_downloader_atomicity_pruning_cross_loop_and_sha256_manifest(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -901,6 +910,7 @@ def test_bug_054_downloader_atomicity_pruning_cross_loop_and_sha256_manifest(
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.unit
 def test_bug_056_safe_fetcher_closes_owned_resolver_and_preserves_custom(
     monkeypatch: pytest.MonkeyPatch,
@@ -1048,6 +1058,7 @@ def test_sec_013_atomic_update_enforces_downloader_catalog_when_catalog_none(
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.unit
 def test_hw_006_blocks_ancestor_ntfs_junctions_and_reparse_fallback(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1110,6 +1121,7 @@ def test_hw_006_blocks_ancestor_ntfs_junctions_and_reparse_fallback(
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.integration
 def test_hw_003_overlap_non_lifo_monotonic_rollback_and_orphan_backup_preservation(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -1211,6 +1223,7 @@ def test_proto_004_dsx_custom_trigger_value_paliverse_enum_and_firewall() -> Non
 # =============================================================================
 
 
+@allow_mock("WAIVER-100")
 @pytest.mark.unit
 def test_proto_012_rumble_update_isolated_from_haptics_pipeline(
     monkeypatch: pytest.MonkeyPatch,

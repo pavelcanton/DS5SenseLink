@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 from aiohttp import web
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -201,6 +202,7 @@ def test_w5b_static_css_and_js_invariants() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-079")
 @pytest.mark.e2e
 def test_w5b_playwright_pro_light_dark_layout_focus_and_l10n_e2e(
     tmp_path: pathlib.Path,
@@ -619,6 +621,7 @@ def test_w5b_playwright_pro_light_dark_layout_focus_and_l10n_e2e(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-079")
 @pytest.mark.e2e
 def test_w5b_playwright_overlay_perf_l10n_and_simple_canvas_gating_e2e(
     tmp_path: pathlib.Path,

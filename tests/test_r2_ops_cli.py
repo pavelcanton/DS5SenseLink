@@ -23,6 +23,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from scripts import build_exe, check_catalog_updates
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import cli, paths
 from dualsense_bridge.audio.playback import AudioEndpointInfo
@@ -84,6 +85,7 @@ def _sample_game(**overrides: Any) -> dict[str, Any]:
     return {**row, **overrides}
 
 
+@allow_mock("WAIVER-046")
 def _assert_win32_udp_fallback_exclusive(
     probe: doctor_checks.WindowsSystemProbe, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -107,6 +109,7 @@ def _assert_win32_udp_fallback_exclusive(
     monkeypatch.undo()
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_doctor_port_3240_never_binds_on_udp_fallback_and_rejects_dsx_3240(
     monkeypatch: pytest.MonkeyPatch,
@@ -153,6 +156,7 @@ def _scrub_samples_batch() -> list[tuple[str, tuple[str, ...]]]:
     ]
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_scrub_blocks_onedrive_hyphen_apostrophe_file_uri_escaped_inline_mac_and_active_env(
     monkeypatch: pytest.MonkeyPatch,
@@ -193,6 +197,7 @@ def test_scrub_blocks_onedrive_hyphen_apostrophe_file_uri_escaped_inline_mac_and
     assert time.monotonic() - t0 < 0.2
 
 
+@allow_mock("WAIVER-046")
 def _assert_tcp_table_and_inf_hardening(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -230,7 +235,9 @@ def _assert_tcp_table_and_inf_hardening(
     assert doctor_checks._parse_driver_inf_version(str(cap_dir / "driver.sys")) == (None, None)
 
 
+@allow_mock("WAIVER-046")
 def _assert_cli_doctor_cp1252_and_sync_scrub(monkeypatch: pytest.MonkeyPatch) -> None:
+    @allow_mock("WAIVER-046")
     def _wrap() -> tuple[io.BytesIO, io.TextIOWrapper]:
         buf = io.BytesIO()
         w = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
@@ -266,6 +273,7 @@ def _assert_cli_doctor_cp1252_and_sync_scrub(monkeypatch: pytest.MonkeyPatch) ->
     assert "TestUser" not in json.dumps(sync_doc) and sync_doc["api_key"] == "[REDACTED]"
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_doctor_fault_isolation_tcp_table_failure_not_ok_inf_comments_unc_and_cp1252_text(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -285,6 +293,7 @@ def test_doctor_fault_isolation_tcp_table_failure_not_ok_inf_comments_unc_and_cp
     _assert_cli_doctor_cp1252_and_sync_scrub(monkeypatch)
 
 
+@allow_mock("WAIVER-046")
 def _make_fake_tcp_site(sockname: tuple[str, int]) -> type:
     fake_sock = MagicMock()
     fake_sock.getsockname.return_value = sockname
@@ -299,6 +308,7 @@ def _make_fake_tcp_site(sockname: tuple[str, int]) -> type:
     return _FakeSite
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_cli_serve_rejects_udp_dsu_collision_non_loopback_localhost_and_ephemeral_3240(
     capsys: pytest.CaptureFixture[str],
@@ -330,6 +340,7 @@ def test_cli_serve_rejects_udp_dsu_collision_non_loopback_localhost_and_ephemera
         fake_runner.cleanup.assert_awaited_once()
 
 
+@allow_mock("WAIVER-046")
 async def _run_tray_cancel_oracle() -> list[bool]:
     started_evt, release_evt, stopped = threading.Event(), threading.Event(), []
 
@@ -361,6 +372,7 @@ async def _run_tray_cancel_oracle() -> list[bool]:
     return stopped
 
 
+@allow_mock("WAIVER-046")
 async def _run_teardown_cancel_and_lazy_oracle() -> None:
     async def _boom() -> None: raise RuntimeError(r"bg fail C:\Users\TestUser\bg")
     async def _wait_forever() -> None: await asyncio.Event().wait()
@@ -390,6 +402,7 @@ async def _run_teardown_cancel_and_lazy_oracle() -> None:
         await cli._teardown_serve(r_ki, dsx_lazy, None, None)
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_cli_tray_cancel_during_start_non_bind_oserror_and_teardown_cancel_preservation(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -415,6 +428,7 @@ def test_cli_tray_cancel_during_start_non_bind_oserror_and_teardown_cancel_prese
         mock_freeze.assert_called_once()
 
 
+@allow_mock("WAIVER-046")
 def _assert_meipass_and_frozen_fallbacks(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,6 +453,7 @@ def _assert_meipass_and_frozen_fallbacks(
         assert paths.user_data_dir(create=False) == (fake_home / ".dualsense_bridge").resolve()
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_paths_blocks_unc_device_namespace_admin_shares_relative_junction_and_extended_reserved_names(  # noqa: E501
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -502,6 +517,7 @@ async def _stream_handler(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.integration
 def test_catalog_updater_live_chunked_stream_reassembly_and_size_cap() -> None:
     async def _run() -> None:
@@ -549,6 +565,7 @@ def test_catalog_updater_live_chunked_stream_reassembly_and_size_cap() -> None:
     assert seen_trust == [False, False]
 
 
+@allow_mock("WAIVER-046")
 def _assert_updater_url_namespace_and_md(monkeypatch: pytest.MonkeyPatch) -> None:
     cu = check_catalog_updates
     for bad_api in (
@@ -582,6 +599,7 @@ def _assert_updater_url_namespace_and_md(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cu._build_github_headers()["User-Agent"].endswith(f"/{__version__}")
 
 
+@allow_mock("WAIVER-046")
 def _assert_updater_schema_and_atomic_writes(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -631,6 +649,7 @@ def _assert_updater_schema_and_atomic_writes(
         cu._write_github_output(True, 1)
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_catalog_updater_429_strict_json_atomic_fsync_url_nested_namespace_and_md_html_backticks(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -638,6 +657,7 @@ def test_catalog_updater_429_strict_json_atomic_fsync_url_nested_namespace_and_m
     _assert_updater_url_namespace_and_md(monkeypatch)
 
     class _Resp:
+        @allow_mock("WAIVER-046")
         def __init__(self, status: int, body: bytes = b"{}") -> None:
             self.status, self.content_length = status, len(body)
             self.content = types.SimpleNamespace(read=AsyncMock(return_value=body))
@@ -657,6 +677,7 @@ def test_catalog_updater_429_strict_json_atomic_fsync_url_nested_namespace_and_m
     _assert_updater_schema_and_atomic_writes(tmp_path, monkeypatch)
 
 
+@allow_mock("WAIVER-046")
 def _assert_build_exe_kill_and_scrub(tk: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_proc = MagicMock()
     fake_proc.pid, fake_proc.poll.return_value = 99999, None
@@ -697,6 +718,7 @@ def _assert_build_exe_kill_and_scrub(tk: pathlib.Path, monkeypatch: pytest.Monke
     assert "test_home" not in ex
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_build_exe_blocks_unc_taskkill_symlink_icon_junction_artifact_scrub_and_kill_fallback(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -732,6 +754,7 @@ def test_build_exe_blocks_unc_taskkill_symlink_icon_junction_artifact_scrub_and_
     _assert_build_exe_kill_and_scrub(tk, monkeypatch)
 
 
+@allow_mock("WAIVER-046")
 def _exec_spec(
     monkeypatch: pytest.MonkeyPatch, *, mode: str = "onefile", root: pathlib.Path = REPO_ROOT
 ) -> dict[str, Any]:
@@ -764,6 +787,7 @@ def _exec_spec(
     return ns
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_spec_and_workflows_sha_pins_excludes_mode_validation_and_empty_js_guard(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -801,6 +825,7 @@ def test_spec_and_workflows_sha_pins_excludes_mode_validation_and_empty_js_guard
     assert "gh pr list --head chore/catalog-updates --state open --base main" in upd
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_wave3_cli_zero_pii_wasapi_instance_and_terminal_sanitization(
     capsys: pytest.CaptureFixture[str],
@@ -883,6 +908,7 @@ def test_wave3_cli_zero_pii_wasapi_instance_and_terminal_sanitization(
     assert "Alice" not in ready_out and "\x1b[31m" not in ready_out
 
 
+@allow_mock("WAIVER-046")
 @pytest.mark.unit
 def test_wave3_catalog_script_ci_workflows_and_docs_hardening(
     tmp_path: pathlib.Path,
@@ -965,6 +991,7 @@ def test_wave3_catalog_script_ci_workflows_and_docs_hardening(
 
 @pytest.mark.unit
 def test_wave3_cli_tray_helpers_and_deferred_cancel(capsys: pytest.CaptureFixture[str]) -> None:
+    @allow_mock("WAIVER-046")
     async def _run() -> None:
         loop = asyncio.get_running_loop()
         shutdown = asyncio.Event()

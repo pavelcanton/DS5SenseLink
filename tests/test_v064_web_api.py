@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__
 from dualsense_bridge.core._runtime import _auto_chains, _easy_prefs
@@ -71,6 +72,7 @@ def _assert_zero_pii(obj: object, forbidden: tuple[str, ...]) -> None:
             _assert_zero_pii(item, forbidden)
 
 
+@allow_mock("WAIVER-080")
 def _make_isolated_app(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -116,6 +118,7 @@ async def _csrf_headers(client: TestClient[Any, Any]) -> dict[str, str]:
     }
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_error_codes_csrf_and_duplicate_json_key_rejection(
@@ -174,6 +177,7 @@ async def test_error_codes_csrf_and_duplicate_json_key_rejection(
         assert (await r_400.json())["error_code"] == "VALIDATION_ERROR"
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_mock_mode_manual_pause_and_deck_chords_persistence(
@@ -215,6 +219,7 @@ async def test_mock_mode_manual_pause_and_deck_chords_persistence(
         assert engine.get_easy_prefs_store().load().get("chords_enabled") is True
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_doctor_export_zero_pii_and_action_allowlist(
@@ -268,6 +273,7 @@ async def test_doctor_export_zero_pii_and_action_allowlist(
             assert da["action"] == "fix_dualsense_haptics_volume" and da["changed"] is True
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_profile_lifecycle_origin_clone_reset_delete_and_candidates(
@@ -336,6 +342,7 @@ async def test_profile_lifecycle_origin_clone_reset_delete_and_candidates(
         assert (await client.get("/api/games/running-candidates?foo=bar")).status == 400
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_zero_pii_mods_install_plan_preview_bundle_and_rollback(
@@ -491,6 +498,7 @@ async def test_zero_pii_mods_install_plan_preview_bundle_and_rollback(
             _assert_zero_pii(bun_data, forbidden)
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_connection_policy_loopback_mode_live_haptics_a2t_and_catalog_sync(
@@ -591,6 +599,7 @@ async def test_connection_policy_loopback_mode_live_haptics_a2t_and_catalog_sync
             assert sd["reason"] == "stale_payload"
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_easy_status_cold_standby_playground_ignored_exes_smart_and_semver(
@@ -707,6 +716,7 @@ async def test_easy_status_cold_standby_playground_ignored_exes_smart_and_semver
                 )
 
 
+@allow_mock("WAIVER-080")
 @pytest.mark.integration
 @_run_async
 async def test_court4b_regressions_bundle_target_validation_trigger_override_and_error_codes(

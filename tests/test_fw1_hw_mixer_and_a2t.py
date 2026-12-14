@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio.channel_test import (
     MAX_BURST_PLAYBACK_SECONDS,
@@ -1213,6 +1214,7 @@ def test_a1_b3_usb_burst_tail_drain_and_cancel_during_tail() -> None:
         timer.cancel()
 
 
+@allow_mock("WAIVER-011")
 def test_a2_usb_2ch_value_error_graceful_and_burst_runner_survives(
     tmp_path: pathlib.Path,
 ) -> None:

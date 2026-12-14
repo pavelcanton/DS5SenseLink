@@ -20,6 +20,7 @@ import aiohttp
 import pytest
 from aiohttp import WSCloseCode, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.profiles import TriggerConfigModel
@@ -194,6 +195,7 @@ async def _auth_headers(client: TestClient[Any, Any]) -> dict[str, str]:
 
 @pytest.mark.e2e
 def test_r2_wapi_abs_uri_scheme_and_authority_spoofing_blocked(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         async with _open_live_tcp(tmp_path) as (port, _app, _eng):
             spoof_requests: tuple[bytes, ...] = (
@@ -266,6 +268,7 @@ def test_r2_wapi_abs_uri_scheme_and_authority_spoofing_blocked(tmp_path: pathlib
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-054")
 @pytest.mark.e2e
 def test_r2_wapi_static_windows_ads_trailing_dot_dos_reparse_and_304_cache(
     tmp_path: pathlib.Path,
@@ -405,6 +408,7 @@ def test_r2_wapi_import_recipe_valueerror_ttl_and_cancel_rollback(tmp_path: path
         lightbar_rgb=(11, 22, 33),
     )
 
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         async with _open_client(tmp_path) as (client, _app, engine):
             hdrs = await _auth_headers(client)
@@ -501,6 +505,7 @@ def test_r2_wapi_import_recipe_valueerror_ttl_and_cancel_rollback(tmp_path: path
 def test_r2_wapi_ws_broadcaster_survives_websocket_error_no_queue_leak(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         mock = MockDualSenseTransport(wire_mode="usb")
         mock.open()
@@ -569,6 +574,7 @@ def test_r2_wapi_ws_broadcaster_survives_websocket_error_no_queue_leak(
 def test_r2_wapi_ws_blackholed_slow_consumer_aborts_transport_no_slot_leak(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         async with _open_client(tmp_path) as (client, app, engine):
             orig_send = web.WebSocketResponse.send_str
@@ -645,6 +651,7 @@ def test_r2_wapi_event_loop_nonblocking_under_flush_lock_contention(
             )
             acquired = threading.Event()
 
+            @allow_mock("WAIVER-053")
             def _hold_flush_lock() -> None:
                 with engine._flush_lock:
                     acquired.set()
@@ -800,6 +807,7 @@ def test_r2_wapi_sanitizer_pii_mac_serial_urlcreds_spaced_paths_and_bounded_loc(
 def test_r2_wapi_live_haptics_usb_4ch_blocked_in_explicit_mock_mode(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         async with _open_client(tmp_path, explicit_mock=True) as (client, _app, engine):
             hdrs = await _auth_headers(client)
@@ -1028,6 +1036,7 @@ def test_wave4_fix01_fix02_fix03_fix08_fix09_security_and_pii_hardening(
     with pytest.raises(ValueError, match="must not be null"):
         reject_null_fields({"k": None})
 
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         async with _open_client(tmp_path) as (client, app, engine):
             hdrs = await _auth_headers(client)
@@ -1200,6 +1209,7 @@ def test_wave4_fix04_fix06_fix07_ws_fanout_policy_atomicity_and_offloading(
 ) -> None:
     """Verify FIX-04 non-blocking WS fanout/eviction, FIX-06 policy rollback, FIX-07 offloading."""
 
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         # FIX-04A: Non-blocking coalescing fanout + slow-consumer eviction + send-error close
         mock_tx = MockDualSenseTransport(wire_mode="usb")
@@ -1406,6 +1416,7 @@ def test_wave4_fw2_fw3_catalog_and_edge_branch_coverage(tmp_path: pathlib.Path) 
     with pytest.raises(ValueError, match="Provide either"):
         _encode_inline_request(ExportRecipeRequest.model_construct(profile_id=None))
 
+    @allow_mock("WAIVER-054")
     async def _run() -> None:
         async with _open_client(tmp_path) as (client, app, engine):
             hdrs = await _auth_headers(client)

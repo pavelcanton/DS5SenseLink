@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core.profiles import (
     BUILTIN_PROFILES,
@@ -341,6 +342,7 @@ class TestRecipeCodecFunctional:
         assert reloaded["extras"]["headphone_volume"] == 127
         assert reloaded["lightbar_rgb"] == [0, 112, 243]
 
+    @allow_mock("WAIVER-012")
     def test_encode_profile_reads_optional_mixer_attrs_and_forward_compat_to_profile(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -455,6 +457,7 @@ class TestRecipeCodecFunctional:
         with pytest.raises(RecipeValidationError):
             encode_triggers_recipe(valid_t, valid_t, name="\ud800")
 
+    @allow_mock("WAIVER-012")
     def test_encode_size_budget_guards(self, monkeypatch: pytest.MonkeyPatch) -> None:
         valid_t = TriggerConfigModel()
         monkeypatch.setattr("dualsense_bridge.core.recipes.MAX_DECOMPRESSED_BYTES", 10)
@@ -1157,6 +1160,7 @@ class TestReceiverIntegrationF8:
         direct = mgr.ingest_raw_udp("codemasters", _encode_codemasters_raw(speed_ms=20.0))
         assert direct is not None and direct.speed_kmh == 72.0
 
+    @allow_mock("WAIVER-012")
     def test_persistent_win32_scs_shm_full_lifecycle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

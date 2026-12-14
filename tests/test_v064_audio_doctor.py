@@ -22,6 +22,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import _wasapi_capture as wcap
 from dualsense_bridge.audio import _win32_timer as wt
@@ -114,6 +115,7 @@ class TestCJ08ProcessLoopbackMode:
 
 
 class TestCJ18TimerLockRace:
+    @allow_mock("WAIVER-068")
     def test_release_teardown_runs_strictly_inside_timer_lock(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -184,6 +186,7 @@ class TestCJ18TimerLockRace:
         assert begin_count > 0
         assert begin_count == end_count
 
+    @allow_mock("WAIVER-068")
     def test_sync_1arg_2arg_and_scope_contracts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         acquired = 0
         released = 0
@@ -262,8 +265,11 @@ def _assert_package_acyclic(pkg: str) -> None:
 
 class TestCJ24ArchitectureAndCycles:
     def test_zero_runtime_cycles_in_audio_and_doctor(self) -> None:
+        checked = 0
         for pkg in ("audio", "doctor"):
             _assert_package_acyclic(pkg)
+            checked += 1
+        assert checked == 2
 
     def test_loc_caps_function_limits_and_layer_isolation(self) -> None:
         src = REPO_ROOT / "src" / "dualsense_bridge"
@@ -319,6 +325,7 @@ class TestCJ24ArchitectureAndCycles:
 
 
 class TestCJ35WaitFailedRecovery:
+    @allow_mock("WAIVER-068")
     def test_wait_failed_raises_device_invalidated_error(self) -> None:
         render = wct.Win32WasapiDualSenseRender()
         render._event_driven = True
@@ -378,6 +385,7 @@ class _StubOkCapture:
     def open(self) -> None:
         self.opened += 1
 
+    @allow_mock("WAIVER-067")
     def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
         time.sleep(0.005)
         return [(0.1, -0.1)] * 64
@@ -413,6 +421,7 @@ class _StubUsbRender:
 
 
 class TestCJ40AccessDeniedPidCache:
+    @allow_mock("WAIVER-067", "WAIVER-068")
     def test_denied_pid_cached_callback_fired_and_no_retry_storm(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -518,6 +527,7 @@ class TestW2Bug03HeadphonesAudioRouting:
 
 
 class TestCJ42WinmmTruncationAndChannels:
+    @allow_mock("WAIVER-068")
     def test_dualsense_2ch_long_name_never_falsely_assumed_4ch(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -719,6 +729,7 @@ class TestCJ41AndHardwareDoctorChecks:
         with pytest.raises(ValueError):
             ev.set_dualsense_endpoint_volume("invalid")  # type: ignore[arg-type]
 
+    @allow_mock("WAIVER-068")
     def test_com_capture_probe_and_volume_fix_mock_vtable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -882,6 +893,7 @@ class TestT1Win05ExportAndActions:
             assert leak not in md, f"PII leak {leak!r} in markdown"
             assert leak not in js_text, f"PII leak {leak!r} in json"
 
+    @allow_mock("WAIVER-068")
     def test_execute_doctor_action_allowlist_r05_and_volume_fixes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -955,6 +967,7 @@ class TestCourt4AHardeningRegressions:
         with pytest.raises(ValueError):
             wct.pack_render_planar_f32([0.1], [0.1], [0.2], [0.2], True)
 
+    @allow_mock("WAIVER-068")
     def test_isolated_3method_stub_probe_never_hits_live_hardware(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

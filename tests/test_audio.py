@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 import pytest
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import playback
 from dualsense_bridge.audio.dsp import (
@@ -983,6 +984,7 @@ class TestRawRiffWavePlaybackOracle:
         assert len(dec.stereo_frames) == 1
         assert dec.stereo_frames[0][0] > 0.0 and dec.stereo_frames[0][1] < 0.0
 
+    @allow_mock("WAIVER-001")
     def test_wave_format_extensible_4ch_binary_spec_and_loopback_winmm(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

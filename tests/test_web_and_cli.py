@@ -30,6 +30,7 @@ import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from pydantic import BaseModel, Field, ValidationError, model_validator
+from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge import __version__
 from dualsense_bridge.audio.playback import AudioEndpointInfo
@@ -610,6 +611,7 @@ def test_chunked_multipart_upload_torture_never_500(tmp_path: pathlib.Path) -> N
         for chunk in chunks:
             yield chunk
 
+    @allow_mock("WAIVER-120")
     async def _run() -> None:
         async with _open_live_server(tmp_path) as (client, _app, _dsx):
             token = await _get_csrf_token(client)
@@ -786,6 +788,7 @@ def test_static_asset_null_byte_probe_returns_clean_4xx(tmp_path: pathlib.Path) 
 def test_websocket_10_clients_fanout_clean_shutdown_and_stale_csrf_recovery(
     tmp_path: pathlib.Path,
 ) -> None:
+    @allow_mock("WAIVER-120")
     async def _run() -> None:
         # Phase 1: Stale CSRF token recovery across real server restart (zero deprecation warnings)
         mock1 = MockDualSenseTransport(wire_mode="usb")
@@ -911,6 +914,7 @@ def test_websocket_10_clients_fanout_clean_shutdown_and_stale_csrf_recovery(
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-120")
 async def _exercise_core_routes(
     client: TestClient[Any, Any], app: aiohttp.web.Application, auth: dict[str, str]
 ) -> None:
@@ -1092,6 +1096,7 @@ async def _exercise_core_routes(
             assert r_err.status == 503 and "SecretDir" not in (await r_err.text())
 
 
+@allow_mock("WAIVER-120")
 async def _exercise_live_and_mod_routes(
     client: TestClient[Any, Any],
     app: aiohttp.web.Application,
@@ -1274,6 +1279,7 @@ async def _exercise_live_and_mod_routes(
 
 @pytest.mark.e2e
 def test_all_rest_routes_dsx_disabled_non_mock_and_ws_cap(tmp_path: pathlib.Path) -> None:
+    @allow_mock("WAIVER-120")
     async def _run() -> None:
         async with _open_live_server(tmp_path, enable_dsx=True) as (client, app, dsx):
             assert dsx is not None
@@ -1412,6 +1418,7 @@ def test_http_utils_sanitizer_redos_and_json_helpers() -> None:
         _ = sanitize_error_message(ValueError(payload))
         assert (time.perf_counter() - t0) < 0.05
 
+    @allow_mock("WAIVER-120")
     async def _run_json_helpers() -> None:
         with pytest.raises(UnsupportedMediaTypeError):
             require_json_content_type(make_mocked_request("POST", "/api/x"))
@@ -1454,6 +1461,7 @@ def test_http_utils_sanitizer_redos_and_json_helpers() -> None:
     asyncio.run(_run_json_helpers())
 
 
+@allow_mock("WAIVER-120")
 @pytest.mark.unit
 def test_host_origin_broadcaster_and_multipart_proxy_edge_cases() -> None:
     for ok_host in ("127.0.0.1", "127.0.0.1:8765", "localhost:8765", "LOCALHOST", "[::1]:8765"):
@@ -1499,6 +1507,7 @@ def test_host_origin_broadcaster_and_multipart_proxy_edge_cases() -> None:
     assert _is_local_origin("http://127.0.0.1", req_80) is False
     assert _is_local_origin("https://localhost", req_80) is False
 
+    @allow_mock("WAIVER-120")
     async def _run_async_units() -> None:
         # _WsBroadcaster edge branches
         mock_tx = MockDualSenseTransport(wire_mode="usb")
@@ -1602,6 +1611,7 @@ def test_host_origin_broadcaster_and_multipart_proxy_edge_cases() -> None:
 # ---------------------------------------------------------------------------
 
 
+@allow_mock("WAIVER-120")
 @pytest.mark.integration
 def test_cli_version_doctor_probe_and_trigger_test(capsys: pytest.CaptureFixture[str]) -> None:
     # --version and -V
@@ -1736,6 +1746,7 @@ def test_cli_version_doctor_probe_and_trigger_test(capsys: pytest.CaptureFixture
         assert "py -m pip install -e ." in capsys.readouterr().err
 
 
+@allow_mock("WAIVER-120")
 @pytest.mark.integration
 def test_cli_serve_security_port_busy_lifecycle_and_entrypoints(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
@@ -1798,6 +1809,7 @@ def test_cli_serve_security_port_busy_lifecycle_and_entrypoints(
         assert cli_main(["serve", "--mock", "--no-browser", "--udp-port", "0"]) == 0
 
     # Live _run_serve lifecycle: free UDP, busy UDP warning, udp_port=0 + open_browser, early error
+    @allow_mock("WAIVER-120")
     async def _run_serve_matrix() -> None:
         tcp1 = _find_free_tcp_port()
         udp1 = _find_free_udp_port()
