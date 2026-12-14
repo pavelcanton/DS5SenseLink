@@ -236,25 +236,25 @@ def _rewind_unclosed_ml(
     return last_eol, ok_tok
 
 
-def _ml_cache_get(close_cache: list[Any] | None, slot: int, nl_pos: int) -> int | None:
+def _ml_cache_hit(
+    text: str, close_cache: list[Any] | None, slot: int, nl_pos: int,
+    sk: re.Pattern[str], sv: re.Pattern[str], *, is_pem: bool,
+) -> tuple[bool, int]:
     if close_cache is None or len(close_cache) <= slot or close_cache[slot] is None:
-        return None
-    c_start, c_end = close_cache[slot]
-    return int(c_end) if c_start <= nl_pos < c_end else None
-
-
-def _scan_unclosed_prefix(
-    text: str, nl_pos: int, c_end: int, sk: re.Pattern[str], sv: re.Pattern[str], *, is_pem: bool
-) -> int:
+        return False, -1
+    entry = close_cache[slot]
+    c_start, c_end, ret_eol, frontier = entry
+    if not (c_start <= nl_pos < c_end):
+        return False, -1
+    if ret_eol != -1:
+        return True, (ret_eol if nl_pos < ret_eol else -1)
+    if not is_pem and nl_pos < frontier:
+        return True, -1
     j, last_eol = nl_pos, nl_pos
     while (j := j + (2 if text.startswith("\r\n", j) else 1)) < c_end:
         nl = text.find("\n", j, c_end)
         eol = c_end if nl == -1 else (nl - 1 if nl > j and text[nl - 1] == "\r" else nl)
         seg = text[j:eol].strip()
-        if not is_pem and last_eol == nl_pos and (
-            not seg or " " in seg or "\t" in seg or seg[0] in "{["
-        ):
-            return -1
         lg = _ML_LOG_ONLY_RE.match(text, j) is not None
         if lg or _ml_hard_break(text, j, sk, sv, is_pem=is_pem, lg=lg):
             break
@@ -266,17 +266,21 @@ def _scan_unclosed_prefix(
         if not is_pem and (
             " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
         ):
-            return -1
+            entry[3] = j
+            return True, -1
         last_eol, j = eol, eol
-    return last_eol if last_eol > nl_pos else -1
+    return True, (last_eol if last_eol > nl_pos else -1)
 
 
-def _ml_cache_set(close_cache: list[Any] | None, slot: int, nl_pos: int, safe_stop: int) -> None:
+def _ml_cache_set(
+    close_cache: list[Any] | None, slot: int, nl_pos: int,
+    safe_stop: int, ret_eol: int, first_prose: int,
+) -> None:
     if close_cache is None or safe_stop <= nl_pos:
         return
     if len(close_cache) <= slot:
         close_cache.extend([None] * (slot + 1 - len(close_cache)))
-    close_cache[slot] = (nl_pos, safe_stop)
+    close_cache[slot] = [nl_pos, safe_stop, ret_eol, first_prose]
 
 
 def _is_line_opening_kv(text: str, line_s: int, tok_s: int, after_pos: int, eol: int) -> bool:
@@ -323,6 +327,8 @@ def _ml_update_state(
     if not is_pem and (
         " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
     ):
+        if st[5]:
+            st[10] = line_s
         st[5] = False
     return False
 
@@ -345,10 +351,10 @@ def _scan_ml_val_end(
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
     slot = 7 + 2 * int(q == "'") + int(edq) + 4 * int(is_pem)
     sk, sv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
-    if (c_end := _ml_cache_get(close_cache, slot, nl_pos)) is not None:
-        return _scan_unclosed_prefix(text, nl_pos, c_end, sk, sv, is_pem=is_pem)
+    if (hit := _ml_cache_hit(text, close_cache, slot, nl_pos, sk, sv, is_pem=is_pem))[0]:
+        return hit[1]
     lim, j, last_eol, safe_stop = len(text), nl_pos, nl_pos, len(text)
-    st: list[Any] = [0, -1, -1, 0, 0, True, False, False, -1, -1]
+    st: list[Any] = [0, -1, -1, 0, 0, True, False, False, -1, -1, -1]
     while (j := j + (2 if text.startswith("\r\n", j) else 1)) < lim:
         lg = _ML_LOG_ONLY_RE.match(text, j) is not None
         if _ml_hard_break(text, j, sk, sv, is_pem=is_pem, lg=lg):
@@ -374,11 +380,12 @@ def _scan_ml_val_end(
         if stop_b:
             safe_stop = min(safe_stop, st[9])
             break
-    _ml_cache_set(close_cache, slot, nl_pos, safe_stop)
     last_eol, ok_tok = _rewind_unclosed_ml(
         last_eol, st[2], -1 if is_pem else st[1], all_tok=st[5], tok_log=st[6], tok_blk=st[7]
     )
-    return last_eol if (last_eol > nl_pos and (is_pem or ok_tok)) else -1
+    ret = last_eol if (last_eol > nl_pos and (is_pem or ok_tok)) else -1
+    _ml_cache_set(close_cache, slot, nl_pos, safe_stop, ret, st[10])
+    return ret
 
 
 def _scan_block_delim_end(
@@ -485,7 +492,7 @@ def _is_yaml_sq_leading_apos(text: str, start: int) -> bool:
     n = len(text)
     nl = text.find("\n", start + 3)
     eol = n if nl == -1 else (nl - 1 if nl > start and text[nl - 1] == "\r" else nl)
-    if "'''" in text[start + 3 : eol]:
+    if "'''" in text[start + 3 : eol] or (nl != -1 and "'''" in text[eol : min(n, eol + 4096)]):
         return False
     i = start + 1
     while i < eol:
@@ -732,27 +739,14 @@ def _next_qkey_close(
 
 
 def _find_q1_for_q2(text: str, line_lo: int, q2: int, q: str, *, edq: bool) -> int:
-    if q == "'" and not edq and "''" in text[line_lo:q2]:
-        cur = line_lo
-        while cur < q2:
-            q1, _ = _find_unesc_quote(text, cur, q2, q, edq=False, stop_nl=False)
-            if q1 == -1:
-                return -1
-            if not _is_valid_key_open_quote(text, q1, q):
-                cur = q1 + 1
-                continue
-            end_q, _ = _find_unesc_quote(
-                text, q1 + 1, q2 + 1, q, edq=False, stop_nl=True, allow_doubled=True
-            )
-            if end_q in (q2, -1):
-                return q1 if end_q == q2 else -1
-            cur = _next_after_non_key(text, end_q, q, edq=False)
-        return -1
     cur = q2
     while cur > line_lo:
         j = text.rfind(q, line_lo, cur)
         if j == -1:
             return -1
+        if q == "'" and not edq and j > line_lo and text[j - 1] == "'":
+            cur = j - 1
+            continue
         if _quote_bs_ok(text, j, edq=edq):
             return j
         cur = j
@@ -844,7 +838,8 @@ def scrub_quoted_keys(
 
 
 _SEP_SCAN_RE = re.compile(
-    r"(?<=[\w./*-])[ \t\u00a0]*+([:=#])(?:\*{1,3}[ \t\u00a0]*(?:\r?\n[ \t]*)?|\s*)"
+    r"(?<=[\w./*-])[ \t\u00a0]*+([:=#](?:[ \t\u00a0]*[:=])?)"
+    r"(?:\*{1,3}[ \t\u00a0]*(?:\r?\n[ \t]*)?|\s*)"
 )
 
 
@@ -861,7 +856,13 @@ def search_prefix_near_sep(
         if (
             skip_redacted
             and "\n" not in text[sm.start(1) : sm.end()]
-            and text.startswith(('"[REDACTED]"', "'[REDACTED]'"), sm.end())
+            and (
+                text.startswith('"[REDACTED]"', sm.end())
+                or (
+                    text.startswith("'[REDACTED]'", sm.end())
+                    and (sm.end() + 12 >= n or text[sm.end() + 12] != "'")
+                )
+            )
         ):
             pos = floor = sm.end() + 12
             continue

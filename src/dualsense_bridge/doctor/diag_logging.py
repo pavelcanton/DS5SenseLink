@@ -8,8 +8,8 @@ import pathlib
 from collections.abc import Iterator, Mapping
 from typing import Any
 
+import dualsense_bridge.doctor._diag_log as _diag_log
 from dualsense_bridge.doctor._diag_log import (
-    _ACTIVE_RING,
     _STATE_LOCK,
     DIAG_LOG_BACKUP_COUNT,
     DIAG_LOG_MAX_BYTES,
@@ -34,7 +34,7 @@ def ensure_diagnostic_logging(
 ) -> DiagnosticLogState | None:
     """Install Zero-PII diagnostic logging if not already active (or when debug_log requested)."""
     with _STATE_LOCK:
-        active = _ACTIVE_RING is not None
+        active = _diag_log._ACTIVE_RING is not None
     if active and not debug_log:
         return None
     return install_diagnostic_logging(data_dir=data_dir, debug_log=debug_log)

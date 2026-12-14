@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 
-IPV6_BODY = r"(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
+IPV6_BODY = (
+    r"(?:[0-9A-Fa-f]{0,4}:){2,8}"
+    r"(?:(?:\d{1,3}\.){3}\d{1,3}(?::(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?"
+    r"|[0-9A-Fa-f]{0,4})"
+)
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+_HYPHEN_MAC_TAIL_RE = re.compile(r"(?:-[0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f])")
 
 
 def _parse_ipv6_with_trim(addr_text: str, raw: str) -> tuple[ipaddress.IPv6Address | None, str]:
@@ -49,12 +55,26 @@ def _split_ipv6_port(
     trail = ":" if (addr_text.endswith(":") and not addr_text.endswith("::")) else ""
     base_a = addr_text[:-1] if trail else addr_text
     rcol = base_a.rfind(":")
-    port_s = base_a[rcol + 1 :] if rcol != -1 else ""
-    if not (port_s.isdigit() and 0 <= int(port_s) <= 65535):
+    if rcol == -1:
         return None, ""
-    if require_unicast and len(port_s) < 5 and not _is_unicast_ipv6_lead(base_a.partition(":")[0]):
+    head, port_s = base_a[:rcol], base_a[rcol + 1 :]
+    is_full_8 = "::" not in head and head.count(":") == 7
+    is_v4_tail = "." in head
+    is_port = port_s.isdigit() and 0 <= int(port_s) <= 65535
+    lead_g0 = head.partition(":")[0]
+    is_mcast_8 = is_full_8 and len(lead_g0) == 4 and lead_g0.lower().startswith("ff")
+    is_hex_word = (
+        is_full_8 and 1 <= len(port_s) <= 4 and not is_port
+        and (_is_unicast_ipv6_lead(lead_g0) or is_mcast_8)
+    )
+    if not (is_port or is_hex_word):
         return None, ""
-    fa, _ = _parse_ipv6_with_trim(base_a[:rcol], base_a[:rcol])
+    if (
+        is_port and require_unicast and not is_v4_tail and len(port_s) < 5
+        and not (_is_unicast_ipv6_lead(lead_g0) or is_mcast_8)
+    ):
+        return None, ""
+    fa, _ = _parse_ipv6_with_trim(head, head)
     return (fa, f":{port_s}{trail}") if fa is not None else (None, "")
 
 
@@ -109,12 +129,25 @@ def _peel_mid_chain_mac(raw: str, addr_text: str, text: str, start: int) -> str 
 
 
 def _has_trailing_mac_after_ipv6(text: str, start: int, end: int) -> bool:
+    if (
+        end >= start + 3 and end < len(text) and text[end] == "-"
+        and text[end - 3] == ":" and text[end - 2] in _HEX_CHARS and text[end - 1] in _HEX_CHARS
+        and _HYPHEN_MAC_TAIL_RE.match(text, end) is not None
+    ):
+        return True
     lo, hi = start, end
     while lo > 0 and (text[lo - 1] == ":" or text[lo - 1] in _HEX_CHARS) and start - lo < 120:
         lo -= 1
     while hi < len(text) and (text[hi] == ":" or text[hi] in _HEX_CHARS) and hi - end < 120:
         hi += 1
     chain = text[lo:hi]
+    if (
+        (rc := chain.rfind(":")) >= 20 and (p := chain[rc + 1 :]).isdigit()
+        and int(p) <= 65535 and chain[rc - 18] == ":"
+    ):
+        tm_p = chain[rc - 17 : rc].split(":")
+        if len(tm_p) == 6 and all(len(x) == 2 for x in tm_p):
+            chain = chain[:rc]
     if len(chain) < 20 or chain[-18] != ":":
         return False
     tail_mac = chain[-17:].split(":")

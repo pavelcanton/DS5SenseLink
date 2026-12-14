@@ -42,13 +42,13 @@ _UI_VERBS = (
     r"(?-i:check|verify|see|open|run|use|switch|select|choose|set|enable|disable|restart|toggle|try"
     r"|проверьте|откройте|выберите|переключите|используйте|смотрите|включите|отключите)(?=[ \t]+)"
 )
-_UI_ACR = r"(?-i:[A-Z][A-Z0-9]{1,6})"
-_UI_TOK = r"[A-Za-z0-9\u0400-\u04ff-]{1,14}"
+_UI_ACR = r"(?:USB|BT|DSX|OBS|HID|TCP|UDP|LED|L2|R2|PS5|DS5|API|CLI|UI|UX)"
+_UI_TOK = r"(?:[A-Z]?[a-z0-9-]{1,10}|[A-Z0-9]{1,5})"
+_UI_LOW = r"(?:ok|warn|error|info|debug|pass|fail|low|mid|high|on|off)"
 _TRIAD_END = r"(?=$|[\s,;!?)\]}]|(?:\.(?=$|\s)))"
 _UI_SLASH_TRIAD = (
-    rf"(?:{_UI_ACR}/{_UI_TOK}/{_UI_TOK}|{_UI_TOK}/{_UI_ACR}/{_UI_TOK}"
-    rf"|{_UI_TOK}/{_UI_TOK}/{_UI_ACR}"
-    rf"|(?-i:[a-z]{{1,5}}/[a-z]{{1,5}}/[a-z]{{1,5}})){_TRIAD_END}"
+    rf"(?-i:{_UI_ACR}(?:/{_UI_TOK}){{2}}|(?:{_UI_TOK}/){{2}}{_UI_ACR}"
+    rf"|(?:{_UI_LOW}/){{2}}{_UI_LOW}){_TRIAD_END}"
 )
 _PROSE_VERBS = (
     r"(?-i:does|has|have|missing|failed|uses|using|into|onto|via|недоступ[а-я]+|отсутствует)\b"
@@ -72,7 +72,7 @@ _ATOM_CHAR = (
     rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)"
     rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_COMMA_SAFE})"
 )
-_BALANCED_PAREN = rf"\([^{_PATH_STOP}]+(?:[ \t]+[^{_PATH_STOP}]+){{0,12}}\)"
+_BALANCED_PAREN = rf"\([^{_PATH_STOP}]+(?:,?[ \t]+[^{_PATH_STOP}]+){{0,12}}\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _DIR_UNIT = (
     rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)"

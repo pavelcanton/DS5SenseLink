@@ -155,11 +155,11 @@ _KV_UQ_SN_PAT = (
 _KV_KEY_PAT = (
     rf"(?>(?:[\w.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[\w.-]{{0,32}}+))"
 )
-_MD_COLON_SEP = r":(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)"
+_MD_COLON_SEP = r":(?:=[ \t\u00a0]*|\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)"
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?:\*{{1,3}})?(?!["']|\\")"""
-    rf"""[ \t\u00a0]*(?:{_MD_COLON_SEP}|[=#][ \t\u00a0]*)|{_KV_KEY_PAT}(?:\*{{1,3}})?"""
-    rf"""(?!["']|\\")[ \t\u00a0]*(?:{_MD_COLON_SEP}|=[ \t\u00a0]*))""",
+    rf"""[ \t\u00a0]*(?:{_MD_COLON_SEP}|(?:#[ \t\u00a0]*[:=]|==|[=#])[ \t\u00a0]*)|{_KV_KEY_PAT}"""
+    rf"""(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*(?:{_MD_COLON_SEP}|==?[ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -189,18 +189,18 @@ _WASAPI_ENDPOINT_RE = re.compile(
 )
 _IPV6_ZONE_CHAR = r"(?:[\w~-]|%[0-9A-Fa-f]{2})"
 _IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
-_IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
+_IPV6_BZ = r"(?:%[^\]\[\r\n/?#@]{1,64})?"
+_IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_BZ})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
-_IPV6_END_GUARD = (
-    r"(?::[0-6]\d{4})?(?![A-Za-z0-9_]|::|:[0-9A-Fa-f]{1,4}(?![A-Za-z0-9_])|\.[0-9A-Fa-f])"
-)
+_IPV6_P5 = r"(?:[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])"
+_IPV6_EG = rf"(?::{_IPV6_P5})?(?![A-Za-z0-9_]|::|:[0-9A-Fa-f]{{1,4}}(?![A-Za-z0-9_])|\.[0-9A-Fa-f])"
 _IPV6_CANDIDATE_FAST_RE = re.compile(
     rf"(?<![A-Za-z0-9_])({_IPV6_BODY}"
-    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+(?![\w~-])|{_IPV6_END_GUARD}))"
+    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+(?![\w~-])|{_IPV6_EG}))"
 )
 _IPV6_CANDIDATE_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})({_IPV6_BODY}"
-    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+(?![\w~-])|{_IPV6_END_GUARD}))"
+    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+(?![\w~-])|{_IPV6_EG}))"
 )
 _JSON_ESC_MARKERS: tuple[str, ...] = ("\\n", "\\r", "\\t", "\\f", "\\b", "\\u")
 
@@ -846,7 +846,9 @@ def _scrub_secrets_and_net(c: str) -> str:
         if ":<mac>" in c or "<mac>:" in c:
             c = _scrub_ipv6(c)
     if "." in c:
-        c = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, _DOT_MAC_RE.sub("<mac>", c))
+        c = _DOT_MAC_RE.sub("<mac>", c)
+        c = _scrub_ipv6(c) if (":<mac>" in c or "<mac>:" in c) else c
+        c = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, c)
     return _scrub_active_env_tokens(c)
 
 

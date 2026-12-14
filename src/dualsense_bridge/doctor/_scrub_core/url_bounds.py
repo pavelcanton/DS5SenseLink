@@ -16,7 +16,7 @@ _WRAPPED_URL_CLOSE: dict[str, str] = {
 _WRAP_NEXT_DELIMS = ",;:=]})\"'`|»」』】）”\u201c’"
 _PAREN_UI_RE = re.compile(r"[A-Za-z0-9._~%!$&'*+:-]+")
 STRICT_HOST_RE = re.compile(
-    r"(?:localhost(?::\d{1,5})?|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
+    r"(?:localhost(?::\d{1,5})?|\[[0-9A-Fa-f:.]{2,45}(?:%(?:[\w~.-]|%[0-9A-Fa-f]{2})+)?\](?::\d{1,5})?"
     r"|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d{1,5})?|(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?)",
     re.IGNORECASE,
 )
@@ -439,6 +439,8 @@ def is_angle_url_ctx(text: str, pos: int) -> bool:
     lo = max(0, pos - 4096)
     if (nl := text.rfind("\n", lo, pos)) != -1:
         lo = nl + 1
+    if text.rfind("<", lo, pos) == -1:
+        return False
     in_q: str | None = None
     for i in range(pos - 1, lo - 1, -1):
         ch = text[i]
@@ -524,7 +526,9 @@ def _precompute_url_host_end(s: str) -> tuple[bool, int, int]:
         and STRICT_HOST_RE.fullmatch(s[:auth_end]) is not None
     )
     cred_host_end = -1
-    if first_at != -1 and (hit := find_html_url_host_at(s, stop_at_lt=True)) is not None:
+    if not bare_ok and first_at != -1 and (
+        hit := find_html_url_host_at(s, stop_at_lt=True)
+    ) is not None:
         at_i, sl_i = hit
         he = len(s) if sl_i == -1 else sl_i
         for sep_c in "?#<":
@@ -543,13 +547,21 @@ def _host_done_before(lt: int, bare_ok: bool, first_at: int, cred_host_end: int)
 
 def find_html_url_boundary(text: str, url_start: int, url_end: int) -> int:
     """O(N) splitter at HTML tag runs separating a complete URL from another URL/email/path."""
-    if "<" not in text[url_start:url_end]:
+    if text.find("<", url_start, url_end) == -1:
         return -1
     scheme_end = text.find("://", url_start, url_end)
     if scheme_end == -1:
         return -1
     body_s = scheme_end + 3
-    raw = text[body_s:url_end]
+    first_tm = _HTML_TAGS_RUN_RE.search(text, body_s, url_end)
+    if first_tm is None:
+        return -1
+    win0 = text[first_tm.end() : min(url_end, first_tm.end() + 260)].replace("\x01", "")
+    if _KNOWN_SCHEME_PREFIX_RE.match(win0) or win0.startswith("mailto:"):
+        return first_tm.start()
+    ns = text.find("://", body_s, url_end)
+    seg_end = min(url_end, ns + 3) if ns != -1 else url_end
+    raw = text[body_s:seg_end]
     raw_c = raw.replace("\x01", "") if "\x01" in raw else raw
     bare_ok, first_at, cred_he = _precompute_url_host_end(raw_c)
     depth = 0
@@ -621,8 +633,11 @@ def _email_after_tag(body: str, after_tags: int, last_at: int, after_at: str) ->
 
 def _scrub_single_html_cred_chunk(scheme: str, body: str, after_at: str) -> str | None:
     if "<" not in body:
-        if "/" in body and "@" not in body.partition("/")[0]:
+        auth, sep, tail = body.partition("/")
+        if sep and "@" not in auth:
             return f"{scheme}{body}@"
+        if sep and "@" in auth:
+            return f"{scheme}<redacted>@{auth.rsplit('@', 1)[1]}{sep}{tail}@"
         return None
     bare_ok, first_at, cred_he = _precompute_url_host_end(body)
     last_at, n_b, depth = body.rfind("@"), len(body), 0
