@@ -445,6 +445,15 @@ class FeelPlaygroundRequest(BaseModel):
     sensation: Annotated[PlaygroundSensation, BeforeValidator(strict_str)]
 
 
+def _toggle_mock_mode(engine: Any, enabled: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not enabled and engine.is_mock:
+        engine.set_mock_input(
+            l2=0, r2=0, lx=128, ly=128, rx=128, ry=128, buttons_0=0, buttons_1=0
+        )
+    res = engine.set_explicit_mock(enabled)
+    return res, engine.get_snapshot()
+
+
 async def _handle_mock_mode(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -458,8 +467,7 @@ async def _handle_mock_mode(request: web.Request) -> web.Response:
             error_code="MOCK_MODE_CONFLICT",
         )
     try:
-        res = await asyncio.to_thread(engine.set_explicit_mock, req.enabled)
-        snap = await asyncio.to_thread(engine.get_snapshot)
+        res, snap = await asyncio.to_thread(_toggle_mock_mode, engine, req.enabled)
     except RuntimeError as exc:
         return error_response_for(exc, status=409, error_code="MOCK_MODE_CONFLICT")
     except OSError as exc:

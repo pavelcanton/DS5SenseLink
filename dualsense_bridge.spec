@@ -228,6 +228,9 @@ def _build_consolidated_license_files(
 
     notice_path = gen_dir / "NOTICE"
     tpl_path = gen_dir / "THIRD_PARTY_LICENSES.txt"
+    for out_path in (notice_path, tpl_path):
+        if _is_symlink_or_junction(out_path):
+            raise ValueError(f"Refusing symlink/junction generated file: {out_path.name}")
     notice_path.write_text("\n".join(notice_sections), encoding="utf-8")
     tpl_path.write_text("\n".join(tpl_sections), encoding="utf-8")
     return notice_path, tpl_path

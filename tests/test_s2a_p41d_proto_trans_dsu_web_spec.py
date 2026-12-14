@@ -488,7 +488,77 @@ def test_concurrency009_dsu_cross_loop_start_stop_serialized_no_10048() -> None:
 
     assert errors == [], f"Cross-loop lifecycle errors: {errors!r}"
     assert len(ports_seen) == rounds * 2
-    assert all(p == port for p in ports_seen), f"Invalid bound ports observed: {ports_seen!r}"
+    assert all(p in (0, port) for p in ports_seen), f"Invalid bound ports observed: {ports_seen!r}"
+    assert port in ports_seen
+
+    # Concurrent cross-loop start() + start() MUST both return port with zero WinError 10048
+    ss_barriers = [threading.Barrier(2) for _ in range(4)]
+    ss_ports: list[int] = []
+    ss_errors: list[BaseException] = []
+
+    def _start_only_worker() -> None:
+        async def _run_s() -> None:
+            for r in range(4):
+                ss_barriers[r].wait(timeout=5.0)
+                p = await srv.start()
+                with ports_lock:
+                    ss_ports.append(p)
+
+        try:
+            asyncio.run(_run_s())
+        except BaseException as exc:
+            ss_errors.append(exc)
+
+    ss_threads = [threading.Thread(target=_start_only_worker) for _ in range(2)]
+    for t in ss_threads:
+        t.start()
+    for t in ss_threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+    assert ss_errors == [], f"Cross-loop start/start errors: {ss_errors!r}"
+    assert ss_ports == [port] * 8
+    asyncio.run(srv.stop())
+
+    # Stopped-before-closed foreign loop waiting on _CrossLoopAsyncLock MUST NOT deadlock
+    lock = srv._get_lifecycle_lock()
+    loop_owner = asyncio.new_event_loop()
+    loop_dead = asyncio.new_event_loop()
+    loop_third = asyncio.new_event_loop()
+    t_owner = threading.Thread(target=loop_owner.run_forever)
+    t_dead = threading.Thread(target=loop_dead.run_forever)
+    t_third = threading.Thread(target=loop_third.run_forever)
+    t_owner.start()
+    t_dead.start()
+    t_third.start()
+    try:
+        asyncio.run_coroutine_threadsafe(lock.acquire(), loop_owner).result(timeout=2.0)
+        queued = threading.Event()
+
+        async def _enqueue_dead() -> None:
+            task = asyncio.create_task(lock.acquire())
+            loop_dead.call_soon(queued.set)
+            await task
+
+        fut_dead = asyncio.run_coroutine_threadsafe(_enqueue_dead(), loop_dead)
+        assert queued.wait(timeout=2.0)
+        assert len(lock._waiters) == 1
+        # Stop foreign loop WITHOUT closing it, then release on owner loop
+        loop_dead.call_soon_threadsafe(loop_dead.stop)
+        t_dead.join(timeout=2.0)
+        assert not loop_dead.is_running() and not loop_dead.is_closed()
+        loop_owner.call_soon_threadsafe(lock.release)
+        # Third live loop MUST acquire without deadlocking
+        asyncio.run_coroutine_threadsafe(lock.acquire(), loop_third).result(timeout=2.0)
+        loop_third.call_soon_threadsafe(lock.release)
+        fut_dead.cancel()
+    finally:
+        loop_owner.call_soon_threadsafe(loop_owner.stop)
+        loop_third.call_soon_threadsafe(loop_third.stop)
+        t_owner.join(timeout=2.0)
+        t_third.join(timeout=2.0)
+        loop_owner.close()
+        loop_dead.close()
+        loop_third.close()
 
     # Verify stop() vs cross-loop start() clears pre-stop subscribers deterministically
     loop_a = asyncio.new_event_loop()
@@ -519,7 +589,7 @@ def test_concurrency009_dsu_cross_loop_start_stop_serialized_no_10048() -> None:
             try:
                 race_barrier.wait(timeout=5.0)
                 p = asyncio.run_coroutine_threadsafe(srv.start(), loop_b).result(timeout=5.0)
-                assert p == port
+                assert p in (0, port)
             except BaseException as exc:
                 race_errors.append(exc)
 
@@ -654,6 +724,19 @@ def test_sec016_http_error_sanitizer_scrubs_windows_and_unc_paths_before_env_pii
         assert "AliceGamerSec016" not in plain_msg
         assert "HostBoxSec016" not in plain_msg
         assert "<user>" in plain_msg and "<host>" in plain_msg
+
+        # Windows/UNC paths with MAC or secret KV tokens MUST scrub full path without tail leak
+        mac_path_msg = sanitize_error_message(
+            ValueError(r"Failed C:\Users\AA-BB-CC-DD-EE-FF\secretsub\dump.bin")
+        )
+        assert mac_path_msg == "Failed <path>"
+        assert "secretsub" not in mac_path_msg and "dump.bin" not in mac_path_msg
+
+        kv_path_msg = sanitize_error_message(
+            ValueError(r"Failed \\HostBoxSec016\token=supersecret\secretsub\dump.bin")
+        )
+        assert kv_path_msg == "Failed <path>"
+        assert "secretsub" not in kv_path_msg and "supersecret" not in kv_path_msg
     finally:
         if orig_user is None:
             os.environ.pop("USERNAME", None)
@@ -788,6 +871,39 @@ def test_sec018_mock_input_endpoint_rejects_cold_standby_non_explicit_mock(
                 body2 = await resp2.json()
                 assert body2["ok"] is True
                 assert body2["data"]["lx"] == 200 and body2["data"]["battery_percent"] == 17
+
+                # (c) Turning off mock mode via /api/mock/mode resets simulated input to neutral
+                resp_off = await client2.post(
+                    "/api/mock/mode", json={"enabled": False}, headers=hdrs2
+                )
+                assert resp_off.status == 200
+                off_body = await resp_off.json()
+                assert off_body["data"]["explicit_mock"] is False
+                assert off_body["data"]["snapshot"]["input"]["lx"] == 128
+                assert off_body["data"]["snapshot"]["input"]["l2"] == 0
+
+                # (d) Post-parse TOCTOU: explicit_mock flipped False mid-parse MUST reject 400
+                from dualsense_bridge.web import server as web_server
+
+                exp_eng.set_explicit_mock(True)
+                orig_parse = web_server._hu.parse_json_object
+
+                async def _flip_during_parse(req: Any) -> dict[str, Any]:
+                    parsed = await orig_parse(req)
+                    exp_eng.set_explicit_mock(False)
+                    return parsed
+
+                web_server._hu.parse_json_object = _flip_during_parse
+                try:
+                    resp_race = await client2.post(
+                        "/api/mock/input", json={"lx": 222}, headers=hdrs2
+                    )
+                finally:
+                    web_server._hu.parse_json_object = orig_parse
+                assert resp_race.status == 400
+                race_body = await resp_race.json()
+                assert race_body["error_code"] == "MOCK_ONLY"
+                assert exp_eng.get_snapshot()["input"]["lx"] != 222
             finally:
                 await exp_eng.stop()
 

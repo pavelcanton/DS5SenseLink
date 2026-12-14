@@ -173,9 +173,9 @@ def _replace_path_match(match: re.Match[str]) -> str:
     return _URL_USERINFO_RE.sub(r"\1<redacted>@", url) if url else "<path>"
 def _scrub_paths(text: str) -> str:
     no_ansi = _ANSI_ESC_RE.sub("", text) if ("\x1b" in text or "\x9d" in text) else text
-    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", no_ansi)
+    red = _PATH_SCRUB_RE.sub(_replace_path_match, no_ansi)
+    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", red)
     red = _MAC_RE.sub("<mac>", _SECRET_KV_RE.sub(r"\1<redacted>", red))
-    red = _PATH_SCRUB_RE.sub(_replace_path_match, red)
     red = _KNOWN_TOKEN_RE.sub("<redacted>", scrub_hw_net_and_env_pii(red))
     if "@" in red:
         red = _EMAIL_PII_RE.sub("<email>", red)

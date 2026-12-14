@@ -156,7 +156,9 @@ async def _open_live_server(
 ) -> AsyncIterator[tuple[TestClient[Any, Any], aiohttp.web.Application, DsxUdpServer | None]]:
     mock = MockDualSenseTransport(wire_mode="usb")
     mock.open()
-    engine = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "profiles", os_build=19045)
+    engine = DualSenseWorkbenchEngine(
+        mock, profile_dir=tmp_path / "profiles", os_build=19045, explicit_mock=True
+    )
     dsx: DsxUdpServer | None = None
     if enable_dsx:
         dsx = DsxUdpServer(engine, host="127.0.0.1", port=0)

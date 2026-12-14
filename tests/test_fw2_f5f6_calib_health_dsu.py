@@ -870,7 +870,11 @@ class TestDsuMotionServerLiveUdp:
                 c_tx.sendto(_oracle_build_dsuc(DSU_MSG_VERSION, b""), ("127.0.0.1", port))
                 ver_resp = await asyncio.wait_for(c_proto.queue.get(), timeout=1.0)
                 _, _, msg_t, pay = _oracle_verify_dsus(ver_resp)
-                assert msg_t == DSU_MSG_VERSION and struct.unpack("<H", pay)[0] == 1001
+                assert (
+                    msg_t == DSU_MSG_VERSION
+                    and len(pay) == 4
+                    and struct.unpack("<H2x", pay)[0] == 1001
+                )
 
                 # 2. 0x100001 Ports Info before connect -> all disconnected (slot 9 skipped)
                 c_tx.sendto(
@@ -948,12 +952,12 @@ class TestDsuMotionServerLiveUdp:
                 assert struct.unpack_from("<BBHH", body1, 42) == (0, 12, 10, 20)
                 ts1_us = struct.unpack_from("<Q", body1, 48)[0]
                 ax, ay, az, gp, gy, gr = struct.unpack_from("<6f", body1, 56)
-                assert math.isclose(ax, 1.0, abs_tol=1e-4)
+                assert math.isclose(ax, -1.0, abs_tol=1e-4)
                 assert math.isclose(ay, 0.0, abs_tol=1e-4)
-                assert math.isclose(az, -1.0, abs_tol=1e-4)
+                assert math.isclose(az, 1.0, abs_tol=1e-4)
                 assert math.isclose(gp, 101.0, abs_tol=1e-3)
-                assert math.isclose(gy, -52.0, abs_tol=1e-3)
-                assert math.isclose(gr, 3.0, abs_tol=1e-3)
+                assert math.isclose(gy, 52.0, abs_tol=1e-3)
+                assert math.isclose(gr, -3.0, abs_tol=1e-3)
 
                 # 4. Second sample across 32-bit sensor_timestamp wrap (+0x600 ticks = +512 us)
                 st2 = InputState(
