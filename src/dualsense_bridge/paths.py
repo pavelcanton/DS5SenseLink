@@ -358,44 +358,55 @@ def _frozen_temp_fallback_dir() -> pathlib.Path:
 
 
 def _verify_win32_dir_owner(target: pathlib.Path, sid: str) -> None:
+    if sys.platform != "win32":
+        return
     try:
         libs = _bind_win32_sid_libs()
         if libs is None:
-            return
+            raise ValueError("Unable to load Win32 security APIs to verify temp directory owner")
         k32, adv = libs
         owner_sid, sd_ptr = ctypes.c_void_p(), ctypes.c_void_p()
         rc = adv.GetNamedSecurityInfoW(
             str(target), 1, 1, ctypes.byref(owner_sid), None, None, None, ctypes.byref(sd_ptr)
         )
         if rc != 0:
-            return
+            raise ValueError(f"Unable to verify temp user data directory owner (Win32 error {rc})")
         try:
             owner = _sid_ptr_to_str(adv, k32, owner_sid.value) or ""
-            if owner and owner.upper() != sid.upper():
+            if not owner:
+                raise ValueError("Unable to resolve owner SID of temp user data directory")
+            if owner.upper() != sid.upper():
                 raise ValueError("Temp user data directory is not owned by current user")
         finally:
             if sd_ptr.value:
                 k32.LocalFree(sd_ptr)
     except ValueError:
         raise
-    except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
-        return
+    except (OSError, AttributeError, ctypes.ArgumentError, TypeError) as exc:
+        raise ValueError("Failed to verify temp user data directory owner") from exc
 
 
 def _verify_or_secure_temp_dir(target: pathlib.Path, *, create: bool) -> None:
-    if not create:
-        return
     if sys.platform != "win32":
-        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if create:
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif not target.exists():
+            return
         getuid = getattr(os, "getuid", None)
         if callable(getuid) and int(os.lstat(target).st_uid) != int(getuid()):
             raise ValueError("Temp user data directory is not owned by current user")
-        with contextlib.suppress(OSError):
-            os.chmod(target, 0o700)
+        if create:
+            with contextlib.suppress(OSError):
+                os.chmod(target, 0o700)
         return
-    target.mkdir(parents=True, exist_ok=True)
-    if sid := _current_user_sid_win32():
-        _verify_win32_dir_owner(target, sid)
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    elif not target.exists():
+        return
+    sid = _current_user_sid_win32()
+    if not sid:
+        raise ValueError("Unable to determine current Windows user SID for temp data directory")
+    _verify_win32_dir_owner(target, sid)
 
 
 def _frozen_data_dir_candidates() -> list[pathlib.Path]:
@@ -419,11 +430,10 @@ def _frozen_default_data_dir(*, create: bool = False) -> pathlib.Path:
     for candidate in candidates:
         try:
             target = _validate_user_data_target(candidate)
-            if create:
-                if candidate == temp_fallback:
-                    _verify_or_secure_temp_dir(target, create=True)
-                else:
-                    target.mkdir(parents=True, exist_ok=True)
+            if candidate == temp_fallback:
+                _verify_or_secure_temp_dir(target, create=create)
+            elif create:
+                target.mkdir(parents=True, exist_ok=True)
             return target
         except (ValueError, OSError) as exc:
             last_err = exc

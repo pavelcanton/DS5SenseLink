@@ -24,6 +24,7 @@ from dualsense_bridge.mods._fs_safe import (
     MAX_MANIFEST_BYTES,
     _is_symlink_or_junction,
     _make_writable,
+    _replace_with_retry,
     _verify_open_handle_path,
     atomic_write_json,
     read_bounded_json_file,
@@ -188,7 +189,7 @@ def _write_member_bounded(
                 f"{scrub_windows_paths(str(dest))}"
             )
         _make_writable(dest)
-        os.replace(tmp, dest)
+        _replace_with_retry(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -302,7 +303,7 @@ def _atomic_restore_backup_file(
                 f"Refusing rollback restore over symlink/junction: {rel.as_posix()!r}"
             )
         _make_writable(resolved_target)
-        os.replace(tmp, resolved_target)
+        _replace_with_retry(tmp, resolved_target)
     except BaseException:
         with contextlib.suppress(OSError):
             _make_writable(tmp)
@@ -632,7 +633,7 @@ def _backup_existing_target(
         if is_sym(bkp):
             raise ValueError(f"Refusing backup overwrite of symlink/junction: {rel.as_posix()!r}")
         _make_writable(bkp)
-        os.replace(tmp, bkp)
+        _replace_with_retry(tmp, bkp)
     except BaseException:
         with contextlib.suppress(OSError):
             _make_writable(tmp)

@@ -734,7 +734,8 @@ class TestDownloaderCryptographicAndNetworkOracle:
                 await dl_pin_bad.download_mod("oracle_mod")
             assert not stage_pin_bad.exists() or list(stage_pin_bad.rglob("*")) == []
 
-            # 5. Malformed digest on unpinned entry leaves sha256_verified=None
+            # 5. SEC-010: Malformed digest fails closed by default; explicit allow_unverified=True
+            #    leaves sha256_verified=None
             stage_unver = tmp_path / "stage_unver"
             dl_unver = ModDownloader(
                 ModCatalog((entry_plain,)),
@@ -746,7 +747,11 @@ class TestDownloaderCryptographicAndNetworkOracle:
                     }
                 ),
             )
-            assert (await dl_unver.download_mod("oracle_mod")).sha256_verified is None
+            with pytest.raises(ValueError, match="SHA-256"):
+                await dl_unver.download_mod("oracle_mod")
+            assert (
+                await dl_unver.download_mod("oracle_mod", allow_unverified=True)
+            ).sha256_verified is None
 
         asyncio.run(_run())
 
@@ -814,9 +819,10 @@ class TestDownloaderCryptographicAndNetworkOracle:
                     await dl_err.download_mod("oracle_mod")
 
             # 3. Exact MAX_REDIRECT_HOPS (5) succeeds; 6th hop fails closed
+            payload_digest = f"sha256:{hashlib.sha256(payload).hexdigest()}"
             hops = [f"https://github.com/hop/{i}" for i in range(MAX_REDIRECT_HOPS + 1)]
             hop_resps: dict[str, HttpResponseData | Exception] = {
-                api_url: _gh_release_response(("mod.zip", hops[0]))
+                api_url: _gh_release_response(("mod.zip", hops[0], payload_digest))
             }
             for i in range(MAX_REDIRECT_HOPS):
                 hop_resps[hops[i]] = HttpResponseData(302, {"location": hops[i + 1]}, b"")
@@ -1117,6 +1123,7 @@ class TestDownloaderCryptographicAndNetworkOracle:
                     await dl_nl.download_mod("nexus_rdr2_ps_icons", nexus_api_key="K")
 
             # Batch mixed success + error sanitization
+            valid_digest = f"sha256:{hashlib.sha256(valid_zip).hexdigest()}"
             ent_ok = ModCatalogEntry.model_validate(_sample_entry_dict(id="batch_ok"))
             dl_ok_batch = ModDownloader(
                 ModCatalog((ent_ok,)),
@@ -1124,7 +1131,7 @@ class TestDownloaderCryptographicAndNetworkOracle:
                 fetcher=_ScriptedFetcher(
                     {
                         ent_ok.release_api_url: _gh_release_response(
-                            ("ok.zip", "https://objects.githubusercontent.com/ok.zip")
+                            ("ok.zip", "https://objects.githubusercontent.com/ok.zip", valid_digest)
                         ),
                         "https://objects.githubusercontent.com/ok.zip": HttpResponseData(
                             200, {}, valid_zip
@@ -1245,7 +1252,11 @@ class TestDownloaderCryptographicAndNetworkOracle:
                 fetcher=_ScriptedFetcher(
                     {
                         api_j: _gh_release_response(
-                            ("a.zip", "https://objects.githubusercontent.com/a.zip")
+                            (
+                                "a.zip",
+                                "https://objects.githubusercontent.com/a.zip",
+                                f"sha256:{hashlib.sha256(valid_zip).hexdigest()}",
+                            )
                         ),
                         "https://objects.githubusercontent.com/a.zip": HttpResponseData(
                             200, {}, valid_zip

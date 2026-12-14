@@ -50,6 +50,7 @@ MAX_DSX_INSTRUCTIONS: int = 64
 MAX_DSX_PARAMS: int = 32
 MAX_DSX_PARAM_STR_LEN: int = 256
 MAX_BASE64_AUDIO_CHARS: int = 65_536
+MIN_TTL_SECONDS: float = 1e-3
 MAX_TTL_SECONDS: float = 86_400.0
 _WAV_FMT_PCM = WAV_FMT_PCM
 _WAV_FMT_IEEE_FLOAT = WAV_FMT_IEEE_FLOAT
@@ -259,10 +260,17 @@ def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
 
 
 def _validate_ttl_seconds(ttl_seconds: float) -> float:
-    val = _to_finite_positive_float(ttl_seconds, "ttl_seconds")
-    if val > MAX_TTL_SECONDS:
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
+        raise ValueError(f"ttl_seconds must be a finite number, got {ttl_seconds!r}")
+    val = float(ttl_seconds)
+    if not math.isfinite(val) or val < 0.0 or val > MAX_TTL_SECONDS:
         raise ValueError(
-            f"ttl_seconds must be a finite number in (0, {MAX_TTL_SECONDS}], got {ttl_seconds!r}"
+            f"ttl_seconds must be 0 or in [{MIN_TTL_SECONDS}, {MAX_TTL_SECONDS}], "
+            f"got {ttl_seconds!r}"
+        )
+    if 0.0 < val < MIN_TTL_SECONDS:
+        raise ValueError(
+            f"ttl_seconds positive value must be >= {MIN_TTL_SECONDS}s, got {ttl_seconds!r}"
         )
     return val
 
@@ -630,6 +638,8 @@ def _dsx_trigger_side(trig_id: int) -> TriggerSide:
 @dataclass(slots=True)
 class _PendingPacketState:
     triggers: dict[TriggerSide, tuple[TriggerEffect, int, int]] = field(default_factory=dict)
+    thresholds: dict[TriggerSide, int] = field(default_factory=dict)
+    threshold_count: int = 0
     lightbar_rgb: tuple[int, int, int] | None = None
     player_leds: int | None = None
     mute_led: MuteLedMode | None = None
@@ -644,9 +654,7 @@ class _PendingPacketState:
     audio_b64: str | None = None
 
     def clear_mod(self) -> None:
-        self.lightbar_rgb = None
-        self.player_leds = None
-        self.mute_led = None
+        self.lightbar_rgb = self.player_leds = self.mute_led = None
         self.motor_left = self.motor_right = 0
         self.enable_rumble = False
         self.preserve_audio_haptics = None
@@ -654,6 +662,8 @@ class _PendingPacketState:
 
     def reset(self) -> None:
         self.triggers.clear()
+        self.thresholds.clear()
+        self.threshold_count = 0
         self.clear_mod()
         self.haptics, self.haptics_count, self.audio_b64 = None, 0, None
 
@@ -669,13 +679,8 @@ def _stage_led_trigger_or_rumble(
         return
     if itype == DsxInstructionType.TRIGGER_THRESHOLD:
         side_t = _dsx_trigger_side(_as_int(p, 1, 2))
-        pos = _clamp(round((_clamp(_as_int(p, 2, 128), 0, 255) / 255.0) * 9), 0, 9)
-        prev_t = state.triggers.get(side_t)
-        state.triggers[side_t] = (
-            TriggerEffect(mode="feedback", position=pos, strength=3),
-            (prev_t[1] if prev_t else 0) + 1,
-            int(itype),
-        )
+        state.thresholds[side_t] = _clamp(_as_int(p, 2, 0), 0, 255)
+        state.threshold_count += 1
         return
     if itype == DsxInstructionType.RGB_UPDATE:
         state.lightbar_rgb = (
@@ -727,26 +732,26 @@ def _flush_pending_controls(
         try:
             engine.apply_trigger(trig_side, effect, source="MOD_UDP", ttl_seconds=ttl_seconds)
             flushed += count
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             scrubbed = scrub_windows_paths(str(exc))
             _LOGGER.warning("HID error handling DSX instruction type %s: %s", last_type, scrubbed)
             errors.append(scrub_windows_paths(f"Instruction type {last_type} HID error: {exc}"))
+    if state.threshold_count > 0:
+        flushed += state.threshold_count
+        state.thresholds.clear()
+        state.threshold_count = 0
     if state.mod_count > 0:
         cmd = OutputCommand(
-            lightbar_rgb=state.lightbar_rgb,
-            player_leds=state.player_leds,
-            mute_led=state.mute_led,
-            motor_left=state.motor_left,
-            motor_right=state.motor_right,
-            enable_rumble=state.enable_rumble,
-            preserve_audio_haptics=state.preserve_audio_haptics,
+            lightbar_rgb=state.lightbar_rgb, player_leds=state.player_leds,
+            mute_led=state.mute_led, motor_left=state.motor_left, motor_right=state.motor_right,
+            enable_rumble=state.enable_rumble, preserve_audio_haptics=state.preserve_audio_haptics,
         )
         count, last_type = state.mod_count, state.mod_last_type
         state.clear_mod()
         try:
             engine.apply_mod_command(cmd, ttl_seconds=ttl_seconds)
             flushed += count
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             scrubbed = scrub_windows_paths(str(exc))
             _LOGGER.warning("HID error handling DSX instruction type %s: %s", last_type, scrubbed)
             errors.append(scrub_windows_paths(f"Instruction type {last_type} HID error: {exc}"))
@@ -824,10 +829,8 @@ def _flush_coalesced_haptics(
 
 
 def _flush_coalesced_audio(
-    engine: DualSenseWorkbenchEngine,
-    pending_audio_b64: str | None,
-    on_base64_audio: Callable[[str], None] | None,
-    errors: list[str],
+    engine: DualSenseWorkbenchEngine, pending_audio_b64: str | None,
+    on_base64_audio: Callable[[str], None] | None, errors: list[str],
 ) -> bool:
     if pending_audio_b64 is None:
         return False
@@ -838,20 +841,13 @@ def _flush_coalesced_audio(
             engine.process_base64_haptic_audio(pending_audio_b64)
         return True
     except (ValueError, TypeError, struct.error) as exc:
-        errors.append(
-            scrub_windows_paths(
-                f"Instruction type {int(DsxInstructionType.AUDIO_PLAY_BASE64)} error: {exc}"
-            )
-        )
+        tid = int(DsxInstructionType.AUDIO_PLAY_BASE64)
+        errors.append(scrub_windows_paths(f"Instruction type {tid} error: {exc}"))
         return False
     except (OSError, RuntimeError) as exc:
-        scrubbed = scrub_windows_paths(str(exc))
-        _LOGGER.warning("HID error handling coalesced DSX audio: %s", scrubbed)
-        errors.append(
-            scrub_windows_paths(
-                f"Instruction type {int(DsxInstructionType.AUDIO_PLAY_BASE64)} HID error: {exc}"
-            )
-        )
+        tid = int(DsxInstructionType.AUDIO_PLAY_BASE64)
+        _LOGGER.warning("HID error handling coalesced DSX audio: %s", scrub_windows_paths(str(exc)))
+        errors.append(scrub_windows_paths(f"Instruction type {tid} HID error: {exc}"))
         return False
 
 
@@ -909,7 +905,8 @@ def _apply_single_dsx_instruction(
         return 0, False
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
         superseded = (
-            state.mod_count + state.haptics_count + sum(c for _, c, _ in state.triggers.values())
+            state.mod_count + state.haptics_count + state.threshold_count
+            + sum(c for _, c, _ in state.triggers.values())
         )
         state.reset()
         engine.reset_mod_override()

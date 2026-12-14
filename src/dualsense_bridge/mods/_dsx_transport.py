@@ -88,16 +88,25 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
         self._pending_bytes: int = 0
         self._worker_loop: asyncio.AbstractEventLoop | None = None
         self._worker_closed = False
+        self._worker_running = False
         self._worker_thread: threading.Thread | None = None
 
     def activate(self, bound_port: int | None = None) -> None:
         if bound_port is not None:
             self._bound_port = bound_port
-        self._active = True
+        with self._worker_cond:
+            if self.closed_sync_evt.is_set():
+                return
+            self._worker_closed = False
+            self._active = True
 
     def deactivate(self) -> None:
-        self._active = False
-        self._close_worker()
+        with self._worker_cond:
+            self._active = False
+            self._worker_closed = True
+            self._pending_datagrams.clear()
+            self._pending_bytes = 0
+            self._worker_cond.notify_all()
 
     def _close_worker(self) -> None:
         with self._worker_cond:
@@ -158,6 +167,8 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
                 if self._worker_closed:
                     self._pending_datagrams.clear()
                     self._pending_bytes = 0
+                    if self._worker_thread is threading.current_thread():
+                        self._worker_running = False
                     return
                 transport, data, addr, bound = self._pending_datagrams.popleft()
                 self._pending_bytes = max(0, self._pending_bytes - len(data))
@@ -199,12 +210,17 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
             self._pending_datagrams.append((transport, data, addr, bound))
             self._pending_bytes += len(data)
             self._worker_loop = loop
-            if self._worker_thread is None or not self._worker_thread.is_alive():
+            if (
+                not self._worker_running
+                or self._worker_thread is None
+                or not self._worker_thread.is_alive()
+            ):
                 self._worker_thread = threading.Thread(
                     target=self._datagram_worker_loop,
                     name="dsx-udp-datagram-worker",
                     daemon=True,
                 )
+                self._worker_running = True
                 self._worker_thread.start()
             self._worker_cond.notify()
 
@@ -431,6 +447,107 @@ class _CrossLoopGate:
                 self._handoff_locked()
 
 
+def is_task_live(
+    task: asyncio.Task[None] | None, target_loop: asyncio.AbstractEventLoop
+) -> bool:
+    if task is None or task.done():
+        return False
+    t_loop = task.get_loop()
+    return t_loop is target_loop and not t_loop.is_closed()
+
+
+def cancel_stale_task(task: asyncio.Task[None] | None) -> None:
+    if task is None or task.done():
+        if task is not None:
+            _consume_done_task_exception(task)
+        return
+    task.add_done_callback(_consume_done_task_exception)
+    t_loop = task.get_loop()
+    if not t_loop.is_closed():
+        with contextlib.suppress(RuntimeError):
+            t_loop.call_soon_threadsafe(task.cancel)
+
+
+async def cancel_loop_task(
+    lock: threading.Lock, get_task: Callable[[], asyncio.Task[None] | None]
+) -> None:
+    running_loop = asyncio.get_running_loop()
+    while True:
+        with lock:
+            task = get_task()
+        if task is None:
+            return
+        if task.done():
+            _consume_done_task_exception(task)
+            return
+        task.add_done_callback(_consume_done_task_exception)
+        task_loop = task.get_loop()
+        if task_loop is not running_loop:
+            if not task_loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    task_loop.call_soon_threadsafe(task.cancel)
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling() > 0:
+                raise
+
+
+_REJECT_NOTE_MAP: dict[str, str] = {
+    "non_loopback": "non_loopback_rejected",
+    "forbidden_port": "forbidden_port_3240",
+    "self_port": "self_port_rejected",
+    "stopping": "server_stopping",
+    "oversized": "oversized_packet",
+}
+
+
+def check_datagram_peer(
+    addr: _UdpAddr, *, bound_port: int | None
+) -> tuple[str | None, str, str]:
+    if not _is_loopback_peer(addr[0]):
+        return (
+            "non_loopback",
+            "<non-loopback>",
+            "Rejected non-loopback DSX UDP peer: <non-loopback>",
+        )
+    peer_port = addr[1] if len(addr) >= 2 and not isinstance(addr[1], bool) else None
+    if peer_port == FORBIDDEN_DSX_UDP_PORT:
+        return (
+            "forbidden_port",
+            _format_peer(addr),
+            f"Rejected forbidden DSX UDP port {FORBIDDEN_DSX_UDP_PORT}",
+        )
+    if peer_port is not None and bound_port is not None and peer_port == bound_port:
+        return (
+            "self_port",
+            _format_peer(addr),
+            f"Rejected self-port DSX UDP datagram on port {bound_port}",
+        )
+    return None, "", ""
+
+
+def rejection_note_for(reject_reason: str) -> str:
+    return _REJECT_NOTE_MAP.get(reject_reason, "rate_limited")
+
+
+def log_rejected_datagram(
+    reject_reason: str, note: str, addr: _UdpAddr, peer_label: str | None
+) -> None:
+    if reject_reason == "non_loopback":
+        _LOGGER.warning("Rejected non-loopback DSX UDP peer: %s", peer_label)
+    elif reject_reason == "forbidden_port":
+        _LOGGER.warning(
+            "Rejected forbidden DSX UDP port %d from %s", FORBIDDEN_DSX_UDP_PORT, peer_label
+        )
+    elif _LOGGER.isEnabledFor(logging.DEBUG):
+        lbl = peer_label or _format_peer(addr)
+        _LOGGER.debug("Rejected DSX UDP datagram (%s) from %s", note, lbl)
+
+
 __all__ = [
     "_CrossLoopGate",
     "_DsxDatagramProtocol",
@@ -439,5 +556,11 @@ __all__ = [
     "_consume_done_task_exception",
     "_is_transport_live",
     "bind_loopback_datagram",
+    "cancel_loop_task",
+    "cancel_stale_task",
+    "check_datagram_peer",
+    "is_task_live",
+    "log_rejected_datagram",
+    "rejection_note_for",
     "teardown_transport",
 ]

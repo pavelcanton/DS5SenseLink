@@ -250,7 +250,9 @@ class TestDsxWireProtocolOracle:
         assert snap["output"]["mute_led"] == int(MuteLedMode.ON)
         assert snap["output"]["player_leds"] == 0x1B
         assert snap["output"]["motor_left"] == 210 and snap["output"]["motor_right"] == 95
-        assert snap["output"]["left_trigger"]["position"] == 9
+        # PROTO-004: Type 4 TriggerThreshold does not clobber active Resistance (position=2)
+        assert snap["output"]["left_trigger"]["mode"] == "feedback"
+        assert snap["output"]["left_trigger"]["position"] == 2
         assert snap["output"]["right_trigger"]["mode"] == "weapon"
         last_wire = mock.sent_reports[-1].raw_bytes
         assert last_wire[11] == TriggerOpcode.WEAPON
@@ -272,9 +274,10 @@ class TestDsxWireProtocolOracle:
         assert "0xFE" in res2.errors[0]
         assert engine.get_snapshot()["output"]["motor_left"] == 0
         stop_wire = mock.sent_reports[-1].raw_bytes
+        # PROTO-001: explicit RumbleUpdate(0, 0) emits DualSense v2 zero-stop (0x02 + 0x04, 0, 0)
         assert (
-            (stop_wire[1] & 0x03) == 0x00
-            and (stop_wire[39] & 0x04) == 0x00
+            (stop_wire[1] & 0x03) == 0x02
+            and (stop_wire[39] & 0x04) == 0x04
             and stop_wire[3] == 0
             and stop_wire[4] == 0
         )
@@ -1115,8 +1118,9 @@ class TestDsxW2HardeningOracles:
             with pytest.raises(ValueError):
                 DsxUdpServer(engine, host="127.0.0.1", port=bad_port)  # type: ignore[arg-type]
 
-        # A13: ttl_seconds validation in both DsxUdpServer and process_dsx_packet
-        for bad_ttl in (0.0, -5.0, float("nan"), float("inf"), True, 86_401.0):
+        # A13 / QWF-03: ttl_seconds validation (0.0=sticky; negatives/NaN/inf rejected)
+        assert DsxUdpServer(engine, host="127.0.0.1", port=0, ttl_seconds=0.0).ttl_seconds == 0.0
+        for bad_ttl in (-5.0, float("nan"), float("inf"), True, 86_401.0):
             with pytest.raises(ValueError, match="ttl_seconds"):
                 DsxUdpServer(engine, host="127.0.0.1", port=0, ttl_seconds=bad_ttl)
             with pytest.raises(ValueError, match="ttl_seconds"):

@@ -1557,7 +1557,11 @@ class TestJudgeSecurityAndRuntimeRegressions:
                         json.dumps(
                             {
                                 "tag_name": "v2.0.0",
-                                "assets": [{"name": "mod.zip", "browser_download_url": dl_url}],
+                                "assets": [{
+                                    "name": "mod.zip",
+                                    "browser_download_url": dl_url,
+                                    "digest": f"sha256:{hashlib.sha256(zip_v2).hexdigest()}",
+                                }],
                             }
                         ).encode("utf-8"),
                     ),
@@ -1879,7 +1883,11 @@ class TestJudgeSecurityAndRuntimeRegressions:
             rel_url: HttpResponseData(
                 200, {}, json.dumps({
                     "tag_name": "v2.0",
-                    "assets": [{"name": "mod.zip", "browser_download_url": dl_url}],
+                    "assets": [{
+                        "name": "mod.zip",
+                        "browser_download_url": dl_url,
+                        "digest": f"sha256:{z2_sha}",
+                    }],
                 }).encode("utf-8"),
             ),
             dl_url: HttpResponseData(200, {}, z2),
@@ -1976,7 +1984,11 @@ class TestJudgeSecurityAndRuntimeRegressions:
             rel_url: HttpResponseData(
                 200, {}, json.dumps({
                     "tag_name": "v2.0",
-                    "assets": [{"name": "mod.zip", "browser_download_url": dl_url}],
+                    "assets": [{
+                        "name": "mod.zip",
+                        "browser_download_url": dl_url,
+                        "digest": f"sha256:{hashlib.sha256(z2).hexdigest()}",
+                    }],
                 }).encode("utf-8"),
             ),
             dl_url: HttpResponseData(200, {}, z2),

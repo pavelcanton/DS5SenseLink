@@ -977,8 +977,9 @@ class TestCourt4AHardeningRegressions:
         items = run_conflict_checks(_Minimal3MethodProbe())
         assert len(items) == 7
         by_code = {i.code: i for i in items}
-        assert by_code["DS5_DONGLE_READINESS"].level == "warn"
-        assert by_code["DUALSENSE_MIC_ZERO_VOLUME"].level == "warn"
+        # BUG-058: valid 3-method stub without optional dongle/mic probes reports info, not warn
+        assert by_code["DS5_DONGLE_READINESS"].level == "info"
+        assert by_code["DUALSENSE_MIC_ZERO_VOLUME"].level == "info"
 
         # Real WindowsConflictProbe implements both methods cleanly
         real_probe = doc_conflicts.WindowsConflictProbe()

@@ -276,7 +276,7 @@ class AiohttpSafeFetcher:
                 session.get(url, headers=req_headers, allow_redirects=False) as resp,
             ):
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                if resp.status < 200 or resp.status >= 300:
+                if resp.status != 200:
                     return HttpResponseData(status=resp.status, headers=resp_headers, body=b"")
                 content_len = resp_headers.get("content-length")
                 if (

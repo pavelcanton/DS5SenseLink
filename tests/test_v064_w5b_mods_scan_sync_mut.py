@@ -283,7 +283,11 @@ def test_f2_07_autostart_503_and_smart_install_status_and_game_id(
                 body=json.dumps(
                     {
                         "tag_name": "v1.0.0",
-                        "assets": [{"name": "mod.zip", "browser_download_url": dl_url_v1}],
+                        "assets": [{
+                            "name": "mod.zip",
+                            "browser_download_url": dl_url_v1,
+                            "digest": f"sha256:{hashlib.sha256(zip_v1).hexdigest()}",
+                        }],
                     }
                 ).encode("utf-8"),
             ),
@@ -343,7 +347,11 @@ def test_f2_07_autostart_503_and_smart_install_status_and_game_id(
                     body=json.dumps(
                         {
                             "tag_name": "v2.0.0",
-                            "assets": [{"name": "mod.zip", "browser_download_url": dl_url_v2}],
+                            "assets": [{
+                                "name": "mod.zip",
+                                "browser_download_url": dl_url_v2,
+                                "digest": f"sha256:{hashlib.sha256(zip_v2).hexdigest()}",
+                            }],
                         }
                     ).encode("utf-8"),
                 )

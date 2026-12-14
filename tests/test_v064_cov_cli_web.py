@@ -553,9 +553,15 @@ def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
         is False
     )
 
-    assert _cli_runtime.acquire_serve_mutex(
-        "127.0.0.1", 0, open_browser=False, open_url=lambda _u: None
-    ) == (None, False)
+    # CONCURRENCY-019: port=0 still acquires single-instance mutex scoped to data_dir
+    m0, h0 = _cli_runtime.acquire_serve_mutex(
+        "127.0.0.1", 0, open_browser=False, open_url=lambda _u: None, data_dir=tmp_path
+    )
+    try:
+        assert m0 is not None and h0 is False
+    finally:
+        if m0 is not None:
+            m0.release()
     monkeypatch.setattr(_cli_runtime.SingleInstanceMutex, "acquire", lambda _s: False)
     monkeypatch.setattr(_cli_runtime, "handoff_to_running_instance", lambda *_a, **_kw: True)
     _m1, handed = _cli_runtime.acquire_serve_mutex(
@@ -904,12 +910,12 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
         )
         assert closed_tx == [True] and pw_stop == [True]
 
-        # teardown_serve re-raises deferred CancelledError (971)
+        # CONCURRENCY-023: _run_cleanup_step & teardown_serve propagate CancelledError cleanly
         async def _cancel_step() -> None:
             raise asyncio.CancelledError
 
-        ok_step, canc = await _cli_runtime._run_cleanup_step("step", _cancel_step, None)
-        assert ok_step is False and isinstance(canc, asyncio.CancelledError)
+        with pytest.raises(asyncio.CancelledError):
+            await _cli_runtime._run_cleanup_step("step", _cancel_step, None)
         with pytest.raises(asyncio.CancelledError):
             await _cli_runtime.teardown_serve(
                 SimpleNamespace(cleanup=_cancel_step),  # type: ignore[arg-type]

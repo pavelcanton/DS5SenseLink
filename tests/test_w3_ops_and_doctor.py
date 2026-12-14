@@ -1215,12 +1215,12 @@ class TestF9ToF12CatalogUpdaterOracle:
                         "https://github.com/osyka-yuri/InputNextAdapters"
                         "/releases/tag/fallout4/v0.2.0"
                     ),
-                    "assets": [],
+                    "assets": [{"name": "fallout4-mod.zip"}],
                 }
             return {
                 "tag_name": "pkg-a/v2.0.0",
                 "html_url": "https://github.com/owner/flat/releases/tag/pkg-a/v2.0.0",
-                "assets": [],
+                "assets": [{"name": "pkg-a.zip"}],
             }
 
         changes = check_catalog_updates.check_mods_updates(
@@ -1319,7 +1319,7 @@ class TestF9ToF12CatalogUpdaterOracle:
         plus_payload: dict[str, Any] = {
             "tag_name": "v1.0+build1",
             "html_url": "https://github.com/owner/sample-mod/releases/tag/v1.0%2Bbuild1",
-            "assets": [],
+            "assets": [{"name": "mod.zip"}],
         }
         run1 = check_catalog_updates.check_mods_updates(
             mods_file, fetcher=_const_fetcher(plus_payload), write=True

@@ -14,6 +14,7 @@ import errno
 import functools
 import itertools
 import logging
+import math
 import os
 import pathlib
 import re
@@ -155,19 +156,22 @@ def _is_inf_symlink(inf_file: pathlib.Path) -> bool:
         return True
 
 
+def _has_unsafe_win_colon_or_rel(raw: str, *, require_abs: bool = False) -> bool:
+    if ":" in raw:
+        ok = (len(raw) >= 3 and raw[0].isascii() and raw[0].isalpha()
+              and raw[1] == ":" and raw[2] in ("\\", "/") and ":" not in raw[3:])
+        if not ok:
+            return True
+    return require_abs and not pathlib.Path(raw).is_absolute()
 def _has_unsafe_inf_ancestor(path: pathlib.Path) -> bool:
     raw = str(path)
     norm = raw.replace("\\", "/")
-    if (
-        not raw.strip()
-        or norm.startswith(("//", "/??/"))
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
-        or ".." in norm.split("/")
-    ):
+    if (not raw.strip() or norm.startswith(("//", "/??/"))
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+            or ".." in norm.split("/") or _has_unsafe_win_colon_or_rel(raw)):
         return True
     target = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
-    parts = target.parts
-    if not parts:
+    if not (parts := target.parts):
         return True
     cursor = pathlib.Path(parts[0])
     for part in parts[1:]:
@@ -305,8 +309,10 @@ def _parse_driver_inf_version(image_path: str) -> tuple[str | None, str | None]:
     """Read DriverVer date & version from DriverStore .inf next to a .sys image path."""
     cleaned = _extract_service_executable(image_path)
     if (
-        not cleaned or cleaned.replace("\\", "/").startswith(("//", "/??/"))
+        not cleaned
+        or cleaned.replace("\\", "/").startswith(("//", "/??/"))
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or _has_unsafe_win_colon_or_rel(cleaned, require_abs=True)
     ):
         return None, None
     sys_path = pathlib.Path(cleaned)
@@ -466,7 +472,7 @@ class WindowsSystemProbe:
         if sys.platform == "win32":
             try:
                 bound_ports = _query_windows_udp_loopback_bound_ports()
-            except OSError as exc:
+            except (OSError, AttributeError) as exc:
                 logger.debug("GetExtendedUdpTable lookup failed: %s", _scrub_pii_text(str(exc)))
                 bound_ports = None
             if bound_ports is not None:
@@ -792,6 +798,24 @@ def _device_diag_row(device: DeviceInfo) -> dict[str, object]:
     return row
 
 
+def _is_hidhide_installed(probe: SystemProbe) -> bool:
+    with contextlib.suppress(Exception):
+        return bool(probe.query_service("HidHide").installed)
+    return False
+def _standby_dualsense_item(probe: SystemProbe, title: str, audio_out_count: int) -> DiagnosticItem:
+    rec = "Подключите DualSense по USB-C (удерживайте PS 10 сек после Bluetooth)."
+    details: dict[str, object] = {"hid_count": 0, "audio_outputs": audio_out_count}
+    if _is_hidhide_installed(probe):
+        rec = (f"{rec} Обнаружен фильтр HidHide (от DS4Windows/DSX): "
+               "добавьте DS5SenseLink.exe в белый список HidHide Configuration Client.")
+        details.update({"hidhide_installed": True, "hid_cloaking_suspected": True})
+    return DiagnosticItem(
+        code="DUALSENSE_HARDWARE", title=title, level="info",
+        summary="Контроллер DualSense не найден. Мост находится в режиме ожидания (Standby).",
+        recommendation=rec, details=details,
+    )
+
+
 def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
     title = "Контроллер DualSense и аудиоустройства"
     try:
@@ -808,12 +832,7 @@ def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
     ds_in = [ep for ep in audio_eps if ep.is_dualsense and ep.direction == "input"]
     audio_out_count = sum(1 for ep in audio_eps if ep.direction == "output")
     if not devices:
-        return DiagnosticItem(
-            code="DUALSENSE_HARDWARE", title=title, level="info",
-            summary="Контроллер DualSense не найден. Мост находится в режиме ожидания (Standby).",
-            recommendation="Подключите DualSense по USB-C (удерживайте PS 10 сек после Bluetooth).",
-            details={"hid_count": 0, "audio_outputs": audio_out_count},
-        )
+        return _standby_dualsense_item(probe, title, audio_out_count)
     if any(d.connection_mode == "usb" for d in devices) and not ds_out:
         return DiagnosticItem(
             code="DUALSENSE_HARDWARE",
@@ -836,6 +855,15 @@ def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
     )
 
 
+def _safe_invalid_port_repr(udp_port: object) -> tuple[str, object]:
+    if isinstance(udp_port, float):
+        return str(udp_port), udp_port if math.isfinite(udp_port) else None
+    if isinstance(udp_port, int) and not isinstance(udp_port, bool):
+        if abs(udp_port) > 10**18:
+            return "<overflow-int>", "<overflow-int>"
+        return str(udp_port), udp_port
+    label = str(udp_port)[:64]
+    return label, udp_port if isinstance(udp_port, (bool, str)) or udp_port is None else label
 def _check_dsx_udp_port(
     probe: SystemProbe, udp_port: int = DSX_DEFAULT_UDP_PORT, *, own_dsx_port: int | None = None
 ) -> DiagnosticItem:
@@ -844,11 +872,12 @@ def _check_dsx_udp_port(
         or not (0 <= udp_port <= 65535) or udp_port == RUDESKTOP_DEFAULT_PORT
     )
     if bad_port:
+        label, safe_val = _safe_invalid_port_repr(udp_port)
         return DiagnosticItem(
-            code="DSX_UDP_PORT", title=f"Порт DSX UDP {udp_port}", level="error",
-            summary=f"Недопустимый или зарезервированный порт DSX UDP {udp_port} (3240 — USB/IP).",
+            code="DSX_UDP_PORT", title=f"Порт DSX UDP {label}", level="error",
+            summary=f"Недопустимый или зарезервированный порт DSX UDP {label} (3240 — USB/IP).",
             recommendation=f"Укажите 0 (выкл) или порт 1..65535, кроме {RUDESKTOP_DEFAULT_PORT}.",
-            details={"udp_port": udp_port, "available": False, "owned_by_self": False},
+            details={"udp_port": safe_val, "available": False, "owned_by_self": False},
         )
     if udp_port == 0:
         return DiagnosticItem(
@@ -856,12 +885,9 @@ def _check_dsx_udp_port(
             summary="Локальный DSX UDP-сервер отключён (--udp-port 0).",
             details={"udp_port": 0, "available": False, "owned_by_self": False},
         )
-    valid_own_port = (
-        own_dsx_port is not None
-        and not isinstance(own_dsx_port, bool)
-        and isinstance(own_dsx_port, int)
-    )
-    if valid_own_port and own_dsx_port == udp_port:
+    valid_own = (own_dsx_port is not None and not isinstance(own_dsx_port, bool)
+                 and isinstance(own_dsx_port, int))
+    if valid_own and own_dsx_port == udp_port:
         return DiagnosticItem(
             code="DSX_UDP_PORT", title=f"Порт DSX UDP {udp_port}", level="ok",
             summary=f"Локальный UDP 127.0.0.1:{udp_port} активен и занят этим экземпляром Bridge.",
@@ -879,25 +905,15 @@ def _check_dsx_udp_port(
         recommendation=rec,
         details={"udp_port": udp_port, "available": free, "owned_by_self": False},
     )
-
-
 _DEGRADED_CHECK_RECS: dict[str, str] = {
     "OS_AUDIO_LOOPBACK": "Повторите проверку или перезапустите службу Windows Audio (audiosrv).",
-    "PORT_3240_CONFLICT": (
-        "Проверьте, не занят ли порт 3240 службой RuDesktop, и используйте порт 3241 для USB/IP."
-    ),
+    "PORT_3240_CONFLICT": "Проверьте порт 3240 (RuDesktop) и используйте порт 3241 для USB/IP.",
     "USBIP_WIN2_DRIVER": "Откройте Диспетчер устройств Windows и проверьте статус usbip2_ude.",
-    "VIRTUAL_GAMEPAD_DRIVERS": (
-        "Проверьте установленные службы виртуальных геймпадов в Диспетчере устройств Windows."
-    ),
+    "VIRTUAL_GAMEPAD_DRIVERS": "Проверьте виртуальные драйверы геймпадов в Диспетчере устройств.",
     "BLUETOOTH_RADIO": "Откройте параметры Bluetooth Windows и проверьте, включён ли адаптер.",
-    "DUALSENSE_HARDWARE": (
-        "Переподключите DualSense по USB-C и повторите проверку диагностики."
-    ),
+    "DUALSENSE_HARDWARE": "Переподключите DualSense по USB-C и повторите проверку диагностики.",
     "DSX_UDP_PORT": "Проверьте, не занят ли локальный UDP-порт 6969 другой программой.",
 }
-
-
 def _run_check_safe(
     code: str, title: str, check_fn: Callable[[], DiagnosticItem]
 ) -> DiagnosticItem:
@@ -911,38 +927,40 @@ def _run_check_safe(
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=f"Проверка диагностики завершилась с ошибкой: {err_msg}",
-            recommendation=rec,
-            details={"probe_error": err_msg},
+            recommendation=rec, details={"probe_error": err_msg},
         )
-
-
+def _resolve_effective_dsx_port(dsx_udp_port: int | None, own_dsx_port: int | None) -> int:
+    if dsx_udp_port is not None:
+        return dsx_udp_port
+    if (isinstance(own_dsx_port, int) and not isinstance(own_dsx_port, bool)
+            and 1 <= own_dsx_port <= 65535 and own_dsx_port != RUDESKTOP_DEFAULT_PORT):
+        return own_dsx_port
+    return DSX_DEFAULT_UDP_PORT
+def _probe_port_3240_safe(p: SystemProbe) -> tuple[DiagnosticItem, int]:
+    try:
+        return _check_port_3240_and_rudesktop(p)
+    except Exception as exc:
+        err_msg = _scrub_pii_text(str(exc))
+        return DiagnosticItem(
+            code="PORT_3240_CONFLICT", title="TCP-порт 3240 (не проверен)", level="warn",
+            summary=f"Проверка диагностики завершилась с ошибкой: {err_msg}",
+            recommendation=_DEGRADED_CHECK_RECS["PORT_3240_CONFLICT"],
+            details={"probe_error": err_msg, "recommended_port": RECOMMENDED_USBIP_PORT},
+        ), RECOMMENDED_USBIP_PORT
 def run_diagnostics(
-    probe: SystemProbe | None = None,
-    *,
-    dsx_udp_port: int = DSX_DEFAULT_UDP_PORT,
-    own_dsx_port: int | None = None,
-    conflict_probe: BaseConflictProbe | None = None,
-    catalog_games: Sequence[Any] | None = None,
-    dongle_telemetry: Any | None = None,
+    probe: SystemProbe | None = None, *, dsx_udp_port: int | None = None,
+    own_dsx_port: int | None = None, conflict_probe: BaseConflictProbe | None = None,
+    catalog_games: Sequence[Any] | None = None, dongle_telemetry: Any | None = None,
 ) -> DiagnosticReport:
     """Run all non-destructive read-only environment checks and return a DiagnosticReport."""
     p = probe or WindowsSystemProbe()
+    effective_dsx_port = _resolve_effective_dsx_port(dsx_udp_port, own_dsx_port)
     try:
         os_build = p.get_os_build()
     except Exception as exc:
         logger.debug("OS build probe failed: %s", _scrub_pii_text(str(exc)))
         os_build = 0
-    rec_port = RECOMMENDED_USBIP_PORT
-    try:
-        port_item, rec_port = _check_port_3240_and_rudesktop(p)
-    except Exception as exc:
-        err_msg = _scrub_pii_text(str(exc))
-        port_item = DiagnosticItem(
-            code="PORT_3240_CONFLICT", title="TCP-порт 3240 (не проверен)", level="warn",
-            summary=f"Проверка диагностики завершилась с ошибкой: {err_msg}",
-            recommendation=_DEGRADED_CHECK_RECS["PORT_3240_CONFLICT"],
-            details={"probe_error": err_msg, "recommended_port": RECOMMENDED_USBIP_PORT},
-        )
+    port_item, rec_port = _probe_port_3240_safe(p)
     safe = _run_check_safe
     items: list[DiagnosticItem] = [
         safe("OS_AUDIO_LOOPBACK", "Захват звука WASAPI", lambda: _check_os_loopback(os_build)),
@@ -951,17 +969,11 @@ def run_diagnostics(
         safe("VIRTUAL_GAMEPAD_DRIVERS", "Виртуальные драйверы", lambda: _check_optional_drivers(p)),
         safe("BLUETOOTH_RADIO", "Bluetooth-адаптер", lambda: _check_bluetooth(p)),
         safe("DUALSENSE_HARDWARE", "Оборудование DualSense", lambda: _check_dualsense_hardware(p)),
-        safe(
-            "DSX_UDP_PORT", "Порт DSX UDP",
-            lambda: _check_dsx_udp_port(p, dsx_udp_port, own_dsx_port=own_dsx_port),
-        ),
+        safe("DSX_UDP_PORT", "Порт DSX UDP",
+             lambda: _check_dsx_udp_port(p, effective_dsx_port, own_dsx_port=own_dsx_port)),
     ]
     if conflict_probe is not None or probe is None:
-        items.extend(
-            run_conflict_checks(
-                conflict_probe,
-                catalog_games=catalog_games,
-                dongle_telemetry=dongle_telemetry,
-            )
-        )
+        items.extend(run_conflict_checks(
+            conflict_probe, catalog_games=catalog_games, dongle_telemetry=dongle_telemetry,
+        ))
     return DiagnosticReport(os_build=os_build, recommended_usbip_port=rec_port, items=tuple(items))

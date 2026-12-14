@@ -121,6 +121,14 @@ _BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 _BLOCKED_ZIP_FILENAMES: frozenset[str] = frozenset({"desktop.ini"})
+_BLOCKED_ANTICHEAT_DIR_SEGMENTS: frozenset[str] = frozenset({
+    "easyanticheat", "easyanticheat_eos", "battleye", "eaanticheat", "nprotect",
+    "gameguard", "vanguard", "ricochet", "xigncode", "xigncode3", "wellbia",
+    "equ8", "hyperion", "punkbuster", "anticheatexpert",
+})
+_BLOCKED_ANTICHEAT_FILE_PREFIXES: tuple[str, ...] = (
+    "easyanticheat", "eaanticheat", "beclient", "beservice",
+)
 _BENIGN_DOC_CONFIG_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".md", ".json", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".log", ".rst"}
 )
@@ -374,6 +382,11 @@ def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pa
             raise ValueError(f"ZIP member component exceeds max length: {raw_name!r}")
         if part.endswith((".", " ")) or is_windows_reserved_name(part):
             raise ValueError(f"Unsafe Windows filename component blocked in ZIP: {raw_name!r}")
+    if any(p.casefold() in _BLOCKED_ANTICHEAT_DIR_SEGMENTS for p in parts[:-1]) or (
+        parts[-1].casefold() in _BLOCKED_ANTICHEAT_DIR_SEGMENTS
+        or parts[-1].casefold().startswith(_BLOCKED_ANTICHEAT_FILE_PREFIXES)
+    ):
+        raise ValueError(f"Protected anti-cheat directory or file blocked in ZIP: {raw_name!r}")
     if len("/".join(parts)) > _MAX_ZIP_RELPATH_LEN:
         raise ValueError(f"ZIP member path exceeds max length ({_MAX_ZIP_RELPATH_LEN})")
     rel = pathlib.Path(*parts)
@@ -473,7 +486,13 @@ def _ensure_parent_dirs(
             "Refusing to create directory outside containment root: "
             f"{scrub_windows_paths(str(directory))}"
         )
+    if _is_symlink_or_junction(stop_root):
+        raise ValueError(
+            "Refusing to traverse symlink/junction containment root: "
+            f"{scrub_windows_paths(str(stop_root))}"
+        )
     missing: list[pathlib.Path] = []
+    found_existing = False
     cur = directory
     while cur != stop_root and cur.is_relative_to(stop_root):
         if _is_symlink_or_junction(cur):
@@ -487,8 +506,9 @@ def _ensure_parent_dirs(
                     "File/directory collision: ancestor path is a file: "
                     f"{scrub_windows_paths(str(cur))}"
                 )
-            break
-        missing.append(cur)
+            found_existing = True
+        elif not found_existing:
+            missing.append(cur)
         cur = cur.parent
     for new_dir in reversed(missing):
         new_dir.mkdir()
