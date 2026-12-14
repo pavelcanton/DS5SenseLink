@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dualsense_bridge.core._runtime._fs_guard import (
+    _has_ctrl_or_bidi,
     is_safe_exe_basename,
     is_windows_reserved_name,
 )
@@ -43,23 +44,11 @@ PassthroughMode = Literal[
 ]
 _SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SAFE_MOD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_SAFE_EXE_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._ -]{0,127}\.exe$", re.IGNORECASE)
 _ALLOWED_TELEMETRY_SOURCES: frozenset[str] = VALID_TELEMETRY_SOURCES
 
 
 def _has_disallowed_control_char(text: str) -> bool:
-    for ch in text:
-        cp = ord(ch)
-        if (
-            cp < 0x20
-            or cp == 0x7F
-            or 0x80 <= cp <= 0x9F
-            or 0xD800 <= cp <= 0xDFFF
-            or 0x2028 <= cp <= 0x202E
-            or 0x2066 <= cp <= 0x2069
-        ):
-            return True
-    return False
+    return _has_ctrl_or_bidi(text)
 
 
 class GameCatalogEntry(BaseModel):
@@ -355,7 +344,7 @@ def list_running_process_candidates(
         low = raw_name.lower()
         if not low.endswith(".exe") or low in _SYSTEM_EXES_FILTER or low in seen:
             continue
-        if _SAFE_EXE_NAME_RE.match(raw_name) and not is_windows_reserved_name(raw_name):
+        if is_safe_exe_basename(raw_name):
             seen[low] = _title_hint_from_exe(raw_name)
     return [{"exe_name": k, "title_hint": seen[k]} for k in sorted(seen)[:limit]]
 

@@ -274,14 +274,14 @@ class PowerGuardian:
         if state.battery_status != "discharging":
             return None
         pct = state.battery_percent
-        if pct >= 15:
+        if pct >= 20:
             self._hb_10 = False
         if pct >= 10:
             self._hb_5 = False
         if pct <= 5 and not self._hb_5:
             self._hb_5 = self._hb_10 = True
             return 5
-        if pct <= 10 and not self._hb_10:
+        if pct <= 15 and not self._hb_10:
             self._hb_10 = True
             return 10
         return None

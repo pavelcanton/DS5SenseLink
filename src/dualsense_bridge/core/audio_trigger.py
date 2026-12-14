@@ -465,25 +465,49 @@ class A2TReleaseHoldGate:
         self._last_cmd: OutputCommand | None = None
         self._held_left: TriggerEffect | None = None
         self._held_right: TriggerEffect | None = None
+        self._displaced_left: TriggerEffect | None = None
+        self._displaced_right: TriggerEffect | None = None
 
     def clear(self) -> None:
         with self._lock:
             self._last_cmd = None
             self._held_left = None
             self._held_right = None
+            self._displaced_left = None
+            self._displaced_right = None
 
-    def record_fire(self, cmd: OutputCommand, *, release_safe_gate: bool) -> None:
+    def record_fire(
+        self,
+        cmd: OutputCommand,
+        *,
+        release_safe_gate: bool,
+        l2: int | None = None,
+        r2: int | None = None,
+    ) -> None:
         with self._lock:
-            if release_safe_gate:
-                self._last_cmd = cmd
-                if cmd.left_trigger is not None:
-                    self._held_left = None
-                if cmd.right_trigger is not None:
-                    self._held_right = None
-            else:
-                self._last_cmd = None
-                self._held_left = None
-                self._held_right = None
+            if not release_safe_gate:
+                self._last_cmd = self._held_left = self._held_right = None
+                self._displaced_left = self._displaced_right = None
+                return
+            prev, self._last_cmd = self._last_cmd, cmd
+            if cmd.left_trigger is not None:
+                self._held_left = self._displaced_left = None
+            elif prev is not None and prev.left_trigger is not None:
+                if l2 is None:
+                    self._displaced_left = prev.left_trigger
+                elif l2 >= _TRIGGER_PULL_GATE:
+                    self._held_left, self._displaced_left = prev.left_trigger, None
+                else:
+                    self._displaced_left = None
+            if cmd.right_trigger is not None:
+                self._held_right = self._displaced_right = None
+            elif prev is not None and prev.right_trigger is not None:
+                if r2 is None:
+                    self._displaced_right = prev.right_trigger
+                elif r2 >= _TRIGGER_PULL_GATE:
+                    self._held_right, self._displaced_right = prev.right_trigger, None
+                else:
+                    self._displaced_right = None
 
     def has_hold(self) -> bool:
         with self._lock:
@@ -502,7 +526,16 @@ class A2TReleaseHoldGate:
             if yield_active:
                 had = self._held_left is not None or self._held_right is not None
                 self._last_cmd = self._held_left = self._held_right = None
+                self._displaced_left = self._displaced_right = None
                 return had
+            if self._displaced_left is not None:
+                disp_l, self._displaced_left = self._displaced_left, None
+                if l2 >= _TRIGGER_PULL_GATE:
+                    self._held_left = disp_l
+            if self._displaced_right is not None:
+                disp_r, self._displaced_right = self._displaced_right, None
+                if r2 >= _TRIGGER_PULL_GATE:
+                    self._held_right = disp_r
             if "AUDIO_TRIGGER" not in active_layers and self._last_cmd is not None:
                 last_cmd, self._last_cmd = self._last_cmd, None
                 if last_cmd.left_trigger is not None and l2 >= _TRIGGER_PULL_GATE:
@@ -536,15 +569,20 @@ class A2TReleaseHoldGate:
     ) -> bool:
         with self._lock:
             last_cmd, self._last_cmd = self._last_cmd, None
-            if had_layer and eff_gate and last_cmd is not None:
-                l_act = last_cmd.left_trigger is not None
-                r_act = last_cmd.right_trigger is not None
+            disp_l, disp_r = self._displaced_left, self._displaced_right
+            self._displaced_left = self._displaced_right = None
+            if had_layer and eff_gate and (
+                last_cmd is not None or disp_l is not None or disp_r is not None
+            ):
+                eff_l = (last_cmd.left_trigger if last_cmd is not None else None) or disp_l
+                eff_r = (last_cmd.right_trigger if last_cmd is not None else None) or disp_r
+                l_act, r_act = eff_l is not None, eff_r is not None
                 l_held = l_act and l2 >= _TRIGGER_PULL_GATE
                 r_held = r_act and r2 >= _TRIGGER_PULL_GATE
                 if l_held:
-                    self._held_left = last_cmd.left_trigger
+                    self._held_left = eff_l
                 if r_held:
-                    self._held_right = last_cmd.right_trigger
+                    self._held_right = eff_r
                 return (l_act or r_act) and ((not l_act or l_held) and (not r_act or r_held))
             if not eff_gate:
                 self._held_left = self._held_right = None

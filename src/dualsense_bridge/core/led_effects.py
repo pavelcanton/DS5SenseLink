@@ -178,29 +178,29 @@ class DynamicLightbarController:
             self._emit_timestamps.clear()
             self._audio_ema, self._flash_start = 0.0, 0.0
             self._emit_count = self._rate_limited_count = self._delta_suppressed_count = 0
-            self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
-            self._flash_mode = self._flash_rgb = self._flash_until = None
+            self._reset_flash_locked(clear_last_rgb=True)
+    def _reset_flash_locked(self, *, clear_last_rgb: bool) -> None:
+        self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
+        self._flash_mode = self._flash_rgb = self._flash_until = None
+        if clear_last_rgb:
+            self._last_emitted_rgb = None
     def clear_flash(self) -> None:
         """Immediately expire any active mode-change Lightbar flash pulse."""
         with self._lock:
-            self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
-            self._flash_mode = self._flash_rgb = self._flash_until = None
+            self._reset_flash_locked(clear_last_rgb=self._flash_active)
     def has_active_flash(self, *, now: float | None = None) -> bool:
         """Return True while a temporary mode-change Lightbar pulse is active."""
         exp_ts = None if now is None else _validate_explicit_timestamp(now)
         with self._lock:
             if not self._flash_active or self._flash_until is None:
                 return False
+            until = self._flash_until - _TIME_EPSILON_S
             if exp_ts is None:
-                if not self._flash_wall_clock:
+                if not self._flash_wall_clock or time.monotonic() < until:
                     return True
-                if time.monotonic() < self._flash_until - _TIME_EPSILON_S:
-                    return True
-                self._flash_active = self._flash_wall_clock = False
-                self._flash_mode = self._flash_rgb = self._flash_until = None
+                self._reset_flash_locked(clear_last_rgb=True)
                 return False
-            lo, hi = self._flash_start - _TIME_EPSILON_S, self._flash_until - _TIME_EPSILON_S
-            return lo <= exp_ts < hi
+            return (self._flash_start - _TIME_EPSILON_S) <= exp_ts < until
     def trigger_mode_flash(
         self, mode_id: str, *, yield_active: bool = False, r2: int = 0,
         duration_s: float = MODE_FLASH_DURATION_S, now: float | None = None,
@@ -246,8 +246,7 @@ class DynamicLightbarController:
         if self._flash_wall_clock and ts < self._flash_start - _TIME_EPSILON_S:
             self._flash_start, self._flash_until, self._flash_wall_clock = ts, ts + span, False
         if ts >= self._flash_until - _TIME_EPSILON_S or ts < self._flash_start - _TIME_EPSILON_S:
-            self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
-            self._flash_mode = self._flash_rgb = self._flash_until = self._last_emitted_rgb = None
+            self._reset_flash_locked(clear_last_rgb=True)
             return None
         prog = min(1.0, max(0.0, (ts - self._flash_start) / span))
         rgb = _scale_rgb(self._flash_rgb, max(0.3, 1.0 - 0.65 * prog))

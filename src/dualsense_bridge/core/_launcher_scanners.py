@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import pathlib
+import re
 import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
@@ -39,16 +41,7 @@ from dualsense_bridge.core.game_detector import GameMetadata
 logger = logging.getLogger("dualsense_bridge.core.game_scanner")
 
 LauncherKind = Literal[
-    "steam",
-    "epic",
-    "rockstar",
-    "xbox",
-    "gog",
-    "ubisoft",
-    "ea",
-    "heroic",
-    "battlenet",
-    "custom",
+    "steam", "epic", "rockstar", "xbox", "gog", "ubisoft", "ea", "heroic", "battlenet", "custom",
 ]
 
 _DEFAULT_EPIC_MANIFEST_DIR = pathlib.Path(
@@ -61,13 +54,11 @@ _ROCKSTAR_REG_KEYS: tuple[tuple[str, str], ...] = (
     (r"SOFTWARE\WOW6432Node\Rockstar Games\GTAV Enhanced", "gta5_enhanced"),
 )
 _SAFE_SUBPATH_LAYOUTS: tuple[tuple[str, ...], ...] = (
-    (),
-    ("*",),
-    ("bin", "*"),
-    ("Binaries", "Win64"),
-    ("*", "Binaries", "Win64"),
-    ("Content", "*", "Binaries", "Win64"),
-    ("*", "*", "Win64"),
+    (), ("*",), ("bin", "*"), ("Content", "bin", "*"),
+    ("Binaries", "Win64"), ("Binaries", "WinGDK"), ("Binaries", "Win32"),
+    ("*", "Binaries", "Win64"), ("*", "Binaries", "WinGDK"), ("*", "Binaries", "Win32"),
+    ("Content", "*", "Binaries", "Win64"), ("Content", "*", "Binaries", "WinGDK"),
+    ("Content", "*", "Binaries", "Win32"), ("*", "*", "Win64"),
 )
 
 
@@ -119,30 +110,19 @@ class InstalledGame:
         return data
 
 
-def _resolve_catalog(
-    catalog: tuple[GameMetadata, ...] | None,
-) -> tuple[GameMetadata, ...]:
+def _resolve_catalog(catalog: tuple[GameMetadata, ...] | None) -> tuple[GameMetadata, ...]:
     return _game_detector.GAME_CATALOG if catalog is None else catalog
 
 
 def _make_installed_game(
-    game: GameMetadata,
-    *,
-    launcher: LauncherKind,
-    install_dir: pathlib.Path,
-    exe_found: str | None,
+    game: GameMetadata, *, launcher: LauncherKind,
+    install_dir: pathlib.Path, exe_found: str | None,
 ) -> InstalledGame:
     return InstalledGame(
-        game_id=game.game_id,
-        title=game.title,
-        launcher=launcher,
-        install_dir=str(install_dir),
-        exe_found=exe_found,
-        recommended_mods=game.recommended_mods,
-        steam_app_id=game.steam_app_id,
-        passthrough_mode=game.passthrough_mode,
-        profile_id=game.profile_id,
-        category=game.category,
+        game_id=game.game_id, title=game.title, launcher=launcher, install_dir=str(install_dir),
+        exe_found=exe_found, recommended_mods=game.recommended_mods,
+        steam_app_id=game.steam_app_id, passthrough_mode=game.passthrough_mode,
+        profile_id=game.profile_id, category=game.category,
     )
 
 
@@ -164,13 +144,10 @@ def _find_matching_exe(install_dir: pathlib.Path, exe_names: tuple[str, ...]) ->
 
 
 def _scan_dir_for_catalog_exes(
-    install_dir: pathlib.Path,
-    by_exe: dict[str, GameMetadata],
-    seen_ids: set[str] | None = None,
+    install_dir: pathlib.Path, by_exe: dict[str, GameMetadata], seen_ids: set[str] | None = None,
 ) -> list[tuple[GameMetadata, str]]:
     """Scan bounded install_dir layouts via os.scandir, returning all unseen catalog matches."""
-    is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
-    if is_sym(install_dir):
+    if _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)(install_dir):
         return []
     matches: list[tuple[GameMetadata, str]] = []
     local_seen: set[str] = set()
@@ -179,9 +156,8 @@ def _scan_dir_for_catalog_exes(
             for hit in _find_all_safe_exes_in_dir(leaf_dir, by_exe):
                 low = hit.name.lower()
                 game = by_exe[low]
-                if game.game_id in local_seen or (
-                    seen_ids is not None and game.game_id in seen_ids
-                ):
+                gid = game.game_id
+                if gid in local_seen or (seen_ids is not None and gid in seen_ids):
                     continue
                 local_seen.add(game.game_id)
                 canonical = next((e for e in game.exe_names if e.lower() == low), hit.name)
@@ -190,9 +166,7 @@ def _scan_dir_for_catalog_exes(
 
 
 def _scan_dir_for_catalog_exe(
-    install_dir: pathlib.Path,
-    by_exe: dict[str, GameMetadata],
-    seen_ids: set[str] | None = None,
+    install_dir: pathlib.Path, by_exe: dict[str, GameMetadata], seen_ids: set[str] | None = None,
 ) -> tuple[GameMetadata, str] | None:
     """Scan bounded install_dir layouts via os.scandir, returning first unseen catalog match."""
     matches = _scan_dir_for_catalog_exes(install_dir, by_exe, seen_ids=seen_ids)
@@ -378,12 +352,11 @@ def _parse_steam_acf(
     if full_dir is None:
         logger.warning("Skipping invalid or out-of-root Steam installdir in %s", acf.name)
         return None
-    seen_ids.add(game.game_id)
+    exe_found = _find_matching_exe(full_dir, game.exe_names)
+    if exe_found is not None:
+        seen_ids.add(game.game_id)
     return _make_installed_game(
-        game,
-        launcher="steam",
-        install_dir=full_dir,
-        exe_found=_find_matching_exe(full_dir, game.exe_names),
+        game, launcher="steam", install_dir=full_dir, exe_found=exe_found
     )
 
 
@@ -406,12 +379,20 @@ def _scan_steam_common_fallback(
     common_root: pathlib.Path,
     by_exe: dict[str, GameMetadata],
     seen_ids: set[str],
+    *,
+    claimed_dirs: set[pathlib.Path] | None = None,
 ) -> list[InstalledGame]:
     """T1-LIB-04 fallback: detect catalog games in steamapps/common lacking valid .acf files."""
     if not common_root.is_dir():
         return []
     found: list[InstalledGame] = []
     for child in sorted(_list_safe_child_dirs(common_root, "*", limit=_MAX_LAYOUT_SCAN_DIRS)):
+        if claimed_dirs is not None:
+            try:
+                if child.resolve() in claimed_dirs:
+                    continue
+            except OSError:
+                continue
         for game, exe_found in _scan_dir_for_catalog_exes(child, by_exe, seen_ids=seen_ids):
             if game.game_id in seen_ids:
                 continue
@@ -424,6 +405,12 @@ def _scan_steam_common_fallback(
     return found
 
 
+def _merge_steam_hit(merged: dict[str, InstalledGame], item: InstalledGame) -> None:
+    existing = merged.get(item.game_id)
+    if existing is None or (existing.exe_found is None and item.exe_found is not None):
+        merged[item.game_id] = item
+
+
 def scan_steam_libraries(
     catalog: tuple[GameMetadata, ...] | None = None,
     *,
@@ -434,8 +421,9 @@ def scan_steam_libraries(
     by_appid = {g.steam_app_id: g for g in active if g.steam_app_id is not None}
     by_exe = {exe.lower(): g for g in active for exe in g.exe_names}
     raw_roots = _discover_steam_roots() if steam_roots is None else steam_roots
-    found: list[InstalledGame] = []
+    merged: dict[str, InstalledGame] = {}
     seen_ids: set[str] = set()
+    claimed_dirs: set[pathlib.Path] = set()
     for raw_root in raw_roots:
         safe_root = _resolve_local_dir(str(raw_root))
         if safe_root is None:
@@ -448,9 +436,14 @@ def scan_steam_libraries(
             for acf in _list_safe_dir_files(steamapps, prefix="appmanifest_", suffix=".acf"):
                 item = _parse_steam_acf(acf, common_root, by_appid, seen_ids)
                 if item is not None:
-                    found.append(item)
-            found.extend(_scan_steam_common_fallback(common_root, by_exe, seen_ids))
-    return found
+                    _merge_steam_hit(merged, item)
+                    with contextlib.suppress(OSError):
+                        claimed_dirs.add(pathlib.Path(item.install_dir).resolve())
+            for fb in _scan_steam_common_fallback(
+                common_root, by_exe, seen_ids, claimed_dirs=claimed_dirs
+            ):
+                _merge_steam_hit(merged, fb)
+    return list(merged.values())
 
 
 def _extract_epic_launch_exe(raw_launch: object) -> tuple[bool, str]:
@@ -469,16 +462,12 @@ def _extract_epic_launch_exe(raw_launch: object) -> tuple[bool, str]:
 
 
 def _parse_epic_item(
-    item_file: pathlib.Path,
-    by_exe: dict[str, GameMetadata],
-    seen_ids: set[str],
+    item_file: pathlib.Path, by_exe: dict[str, GameMetadata], seen_ids: set[str],
 ) -> InstalledGame | None:
     try:
         data = loads_strict_json(_read_manifest_text(item_file), max_depth=16)
     except (OSError, ValueError, RecursionError) as exc:
-        logger.debug(
-            "Skipping unreadable Epic manifest %s (%s)", item_file.name, type(exc).__name__
-        )
+        logger.debug("Skipping unreadable Epic %s (%s)", item_file.name, type(exc).__name__)
         return None
     if not isinstance(data, dict):
         logger.warning("Skipping non-object Epic manifest %s", item_file.name)
@@ -492,10 +481,7 @@ def _parse_epic_item(
     exe_found: str | None = None
     if game is None or game.game_id in seen_ids:
         hit = _scan_dir_for_catalog_exe(loc_path, by_exe, seen_ids=seen_ids)
-        if hit is not None:
-            game, exe_found = hit
-        else:
-            game = None
+        game, exe_found = hit if hit is not None else (None, None)
     else:
         canonical = next((e for e in game.exe_names if e.lower() == launch_exe), None)
         exe_found = _find_matching_exe(loc_path, game.exe_names) or canonical
@@ -506,9 +492,7 @@ def _parse_epic_item(
 
 
 def scan_epic_manifests(
-    catalog: tuple[GameMetadata, ...] | None = None,
-    *,
-    manifests_dir: pathlib.Path | None = None,
+    catalog: tuple[GameMetadata, ...] | None = None, *, manifests_dir: pathlib.Path | None = None,
 ) -> list[InstalledGame]:
     """Scan local Epic Games Launcher .item JSON manifests (strictly read-only)."""
     target_dir = _DEFAULT_EPIC_MANIFEST_DIR if manifests_dir is None else manifests_dir
@@ -573,10 +557,35 @@ def scan_rockstar_installs(
     return found
 
 
+_XML_PREDEF: dict[str, str] = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
+_XML_ENT_RE = re.compile(
+    r"&(?:#(?:[xX]([0-9a-fA-F]{1,8})|([0-9]{1,10}))|(amp|lt|gt|quot|apos));"
+)
+def _unescape_xml_attr(val: str) -> str:
+    if "&" not in val:
+        return val
+    def _repl(m: re.Match[str]) -> str:
+        hx, dec, named = m.group(1), m.group(2), m.group(3)
+        if named is not None:
+            return _XML_PREDEF[named]
+        cp = int(hx, 16) if hx is not None else int(dec)
+        return "\x00" if (cp <= 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF) else chr(cp)
+    return _XML_ENT_RE.sub(_repl, val)
+def _find_xml_tag_end(xml_text: str, start: int) -> int:
+    quote: str | None = None
+    for i in range(start, len(xml_text)):
+        ch = xml_text[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ">":
+            return i
+    return -1
 def _parse_xml_tag_attrs(tag_body: str) -> dict[str, str]:
     attrs: dict[str, str] = {}
-    i = 0
-    n = len(tag_body)
+    i, n = 0, len(tag_body)
     while i < n and not tag_body[i].isspace() and tag_body[i] != "/":
         i += 1
     while i < n:
@@ -596,15 +605,12 @@ def _parse_xml_tag_attrs(tag_body: str) -> dict[str, str]:
             i += 1
         if i >= n or tag_body[i] not in ('"', "'"):
             continue
-        quote = tag_body[i]
-        v_end = tag_body.find(quote, i + 1)
+        v_end = tag_body.find(tag_body[i], i + 1)
         if v_end == -1:
             break
-        attrs[key] = tag_body[i + 1 : v_end]
+        attrs[key] = _unescape_xml_attr(tag_body[i + 1 : v_end])
         i = v_end + 1
     return attrs
-
-
 def _parse_xbox_game_config_exes(xml_text: str) -> list[str]:
     """Entity-safe linear XML parser for MicrosoftGame.config (rejects DOCTYPE/ENTITY)."""
     if not xml_text or "\x00" in xml_text:
@@ -613,8 +619,7 @@ def _parse_xbox_game_config_exes(xml_text: str) -> list[str]:
     if "<!doctype" in low or "<!entity" in low:
         return []
     exes: list[str] = []
-    pos = 0
-    n = len(xml_text)
+    pos, n = 0, len(xml_text)
     while pos < n:
         lt = xml_text.find("<", pos)
         if lt == -1:
@@ -623,15 +628,21 @@ def _parse_xbox_game_config_exes(xml_text: str) -> list[str]:
             end_c = xml_text.find("-->", lt + 4)
             pos = n if end_c == -1 else end_c + 3
             continue
-        gt = xml_text.find(">", lt + 1)
+        if xml_text.startswith("<![CDATA[", lt):
+            end_cd = xml_text.find("]]>", lt + 9)
+            pos = n if end_cd == -1 else end_cd + 3
+            continue
+        if xml_text.startswith("<?", lt):
+            end_pi = xml_text.find("?>", lt + 2)
+            pos = n if end_pi == -1 else end_pi + 2
+            continue
+        gt = _find_xml_tag_end(xml_text, lt + 1)
         if gt == -1:
             break
-        body = xml_text[lt + 1 : gt].strip()
-        pos = gt + 1
+        body, pos = xml_text[lt + 1 : gt].strip(), gt + 1
         if not body or body[0] in ("/", "?", "!"):
             continue
-        tag = body.split(None, 1)[0].rstrip("/").rsplit(":", 1)[-1].lower()
-        if tag == "executable":
+        if body.split(None, 1)[0].rstrip("/").rsplit(":", 1)[-1].lower() == "executable":
             exe = _extract_safe_exe_basename(_parse_xml_tag_attrs(body).get("name"))
             if exe is not None and exe not in exes:
                 exes.append(exe)
