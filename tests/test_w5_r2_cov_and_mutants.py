@@ -1434,3 +1434,50 @@ def test_live_hw_ds5dongle_800hz_slot_quantization_and_doctor_banner() -> None:
     snap_neg = DS5DongleSnapshot(detected=True, firmware_version="0.8.0", rssi_dbm=-54)
     it_neg = check_ds5_dongle_readiness(probe_st, dongle_telemetry=snap_neg)
     assert "DS5Dongle v0.8.0 · -54 dBm" in it_neg.summary
+
+
+@pytest.mark.unit
+def test_pre_rc_mutation_boundary_oracles() -> None:
+    """Kill boundary mutants on trigger decoders & PowerGuardian stick/config bounds."""
+    from dualsense_bridge.core.power_guardian import (
+        _STICK_DELTA,
+        PowerGuardian,
+        PowerGuardianConfig,
+        _detect_activity,
+        _snapshot_anchor,
+    )
+    from dualsense_bridge.protocol.constants import TriggerOpcode
+    from dualsense_bridge.protocol.reports import InputState
+    from dualsense_bridge.protocol.triggers import decode_trigger_feedback, validate_trigger_opcode
+
+    # IntEnum subclass of int MUST be accepted by validate_trigger_opcode (kills And->Or on L50)
+    validate_trigger_opcode(TriggerOpcode.WEAPON)
+    validate_trigger_opcode(TriggerOpcode.FEEDBACK)
+
+    # All 5 mode branches in decode_trigger_feedback (kills Eq->NotEq on L430..L460)
+    assert decode_trigger_feedback(0x13, "feedback").motor_status == "resisting"
+    assert decode_trigger_feedback(0x00, "feedback").motor_status == "idle"
+    assert decode_trigger_feedback(0x02, "feedback").motor_status == "standby"
+    assert decode_trigger_feedback(0x00, "weapon").motor_status == "weapon_ready"
+    assert decode_trigger_feedback(0x15, "weapon").motor_status == "weapon_wall"
+    assert decode_trigger_feedback(0x25, "weapon").motor_status == "weapon_fired"
+    assert decode_trigger_feedback(0x00, "vibration").motor_status == "standby"
+    assert decode_trigger_feedback(0x14, "vibration").motor_status == "vibrating"
+    assert decode_trigger_feedback(0x00, "off").motor_status == "idle"
+    assert decode_trigger_feedback(0x30, "off").motor_status == "state_0x3"
+    assert decode_trigger_feedback(0x00, "bow").motor_status == "idle"
+    assert decode_trigger_feedback(0x12, "bow").motor_status == "active"
+    assert decode_trigger_feedback(0x42, "bow").motor_status == "state_0x4"
+
+    # Exact inclusive endpoints on PowerGuardianConfig (kills LtE->Lt on L51)
+    cfg_lo = PowerGuardianConfig(eco_battery_threshold_pct=5, eco_motor_power_reduction=0)
+    cfg_hi = PowerGuardianConfig(eco_battery_threshold_pct=50, eco_motor_power_reduction=0xFF)
+    assert cfg_lo.eco_battery_threshold_pct == 5 and cfg_hi.eco_motor_power_reduction == 0xFF
+    assert PowerGuardian(cfg_lo).config == cfg_lo
+
+    # Exact _STICK_DELTA boundary on lx/ly/rx/ry (kills GtE->Gt on L197..L198)
+    base = InputState(lx=128, ly=128, rx=128, ry=128)
+    anchor = _snapshot_anchor(base)
+    for axis in ("lx", "ly", "rx", "ry"):
+        assert _detect_activity(anchor, InputState(**{axis: 128 + _STICK_DELTA - 1})) is False
+        assert _detect_activity(anchor, InputState(**{axis: 128 + _STICK_DELTA})) is True
