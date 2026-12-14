@@ -54,24 +54,26 @@ _AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)[ \t]++[^\s'\",;)]++")
 _SECRET_KV_RE = re.compile(
     r"(?i)(['\"]?+\b(?:x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
     r"|serial_number|serial|mac_address|mac|token|password|secret)\b['\"]?+"
-    r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+[^\s'\",;&})><]++)"
+    r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+"
+    r"(?!<(?:path|redacted|mac|ip|user|host|email)>)[^\s'\",;&})>]++)"
 )
 MOCK_STATE_LOCK = threading.Lock()
 _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
 _URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
 _WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"
-_WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++(?![A-Za-z]:){_WIN_SEG})*+"
+_WIN_STOP = r"(?![^\r\n'\",;:|<>?*\s\\/=]*+(?:[:=]|[ \t]++[:=])|(?i:Bearer|Basic)[ \t])"
+_WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++{_WIN_STOP}{_WIN_SEG})*+"
 _POSIX_WORD = r"(?:[A-Za-z0-9._-]++|'(?=[A-Za-z0-9._-]))++"
 _POSIX_DIR = rf"{_POSIX_WORD}(?:[ ]++{_POSIX_WORD})*+/"
 _PATH_SCRUB_RE = re.compile(
     r"((?i:https?://)[^\s'\"<>]++)"
-    r"|(?i:file://)[^\s'\"<>|;,?*]++"
+    r"|(?i:file://)(?:/?+[A-Za-z]:[\\/]|/++|(?=\S))"
     + _WIN_TAIL
     + r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]++\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]++)"
     + _WIN_TAIL
     + r"|\\\\[^\\\r\n'\",;:|<>?*\s]++\\"
     + _WIN_TAIL
-    + r"|(?<![A-Za-z0-9_:])//[^/\s'\"<>|;,?*]++/[^\s'\"<>|;,?*]*+"
+    + r"|(?<![A-Za-z0-9_:])//[^/\s'\"<>|;,?*]++/"
     + _WIN_TAIL
     + r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/)|(?=[A-Za-z0-9_.-]))"
     + _WIN_TAIL
@@ -97,16 +99,10 @@ _PAYLOAD_READ_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 _TRIGGER_ALLOWED_KEYS: frozenset[str] = frozenset(TriggerConfigModel.model_fields.keys())
-
-
 class UnsupportedMediaTypeError(Exception):
     """Raised when a JSON endpoint receives a non-JSON Content-Type."""
-
-
 class PayloadTooLargeError(ValueError):
     """Raised when a JSON request body exceeds the maximum allowed byte cap (HTTP 413)."""
-
-
 def _strict_json_dumps(data: Any) -> str:
     return json.dumps(data, allow_nan=False)
 def strict_json_response(

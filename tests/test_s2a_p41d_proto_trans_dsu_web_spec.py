@@ -737,6 +737,43 @@ def test_sec016_http_error_sanitizer_scrubs_windows_and_unc_paths_before_env_pii
         )
         assert kv_path_msg == "Failed <path>"
         assert "secretsub" not in kv_path_msg and "supersecret" not in kv_path_msg
+
+        # Path followed by space-separated MAC or secret KV MUST redact both path and trailing PII
+        path_mac = sanitize_error_message(
+            ValueError(r"Failed C:\Users\AliceGamerSec016\config.json for aa:bb:cc:dd:ee:ff")
+        )
+        assert path_mac == "Failed <path> <mac>"
+        assert "bb:cc" not in path_mac and "config.json" not in path_mac
+
+        path_kv_mac = sanitize_error_message(
+            ValueError(r"Failed C:\Users\AliceGamerSec016\config.json mac=aa:bb:cc:dd:ee:ff")
+        )
+        assert path_kv_mac == "Failed <path> mac=<redacted>"
+        assert "bb:cc" not in path_kv_mac
+
+        unc_mac = sanitize_error_message(
+            ValueError(r"Error \\HostBoxSec016\AdminShare\dump.bin device aa:bb:cc:dd:ee:ff")
+        )
+        assert unc_mac == "Error <path> <mac>"
+        assert "bb:cc" not in unc_mac and "dump.bin" not in unc_mac
+
+        path_nexus = sanitize_error_message(
+            ValueError(r"Failed C:\Users\AliceGamerSec016\config.json nexus_api_key: mynexuskey123")
+        )
+        assert path_nexus == "Failed <path> nexus_api_key: <redacted>"
+        assert "mynexuskey123" not in path_nexus
+
+        path_lt_pw = sanitize_error_message(
+            ValueError(r"Failed C:\Users\AliceGamerSec016\config.json password=my<secret")
+        )
+        assert path_lt_pw == "Failed <path> password=<redacted>"
+        assert "my<secret" not in path_lt_pw
+
+        file_url_kv = sanitize_error_message(
+            ValueError(r"Failed file:///C:/Program Files/My App/cfg.json api_key=abc123")
+        )
+        assert file_url_kv == "Failed <path> api_key=<redacted>"
+        assert "Program Files" not in file_url_kv and "abc123" not in file_url_kv
     finally:
         if orig_user is None:
             os.environ.pop("USERNAME", None)

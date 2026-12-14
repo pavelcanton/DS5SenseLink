@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Annotated, Any
 
 import aiohttp
@@ -450,9 +451,11 @@ def _toggle_mock_mode(engine: Any, enabled: bool) -> tuple[dict[str, Any], dict[
     with MOCK_STATE_LOCK:
         res = engine.set_explicit_mock(enabled)
         if not enabled and engine.is_mock:
-            engine.set_mock_input(
-                l2=0, r2=0, lx=128, ly=128, rx=128, ry=128, buttons_0=0, buttons_1=0, dpad=8
-            )
+            with contextlib.suppress(RuntimeError):
+                engine.set_mock_input(
+                    l2=0, r2=0, lx=128, ly=128, rx=128, ry=128,
+                    buttons_0=0, buttons_1=0, dpad=8, battery_percent=90,
+                )
         return res, engine.get_snapshot()
 
 
