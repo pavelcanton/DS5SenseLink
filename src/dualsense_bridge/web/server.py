@@ -559,10 +559,11 @@ def _is_explicit_mock_active(eng: _eng.DualSenseWorkbenchEngine) -> bool:
     snap = eng.get_snapshot()
     return bool(snap.get("is_mock")) and bool(snap.get("explicit_mock"))
 def _apply_mock_input_and_snapshot(eng: _eng.DualSenseWorkbenchEngine, upd: dict[str, Any]) -> Any:
-    if not _is_explicit_mock_active(eng):
-        raise ValueError("Mock input controls are only active in --mock mode")
-    eng.set_mock_input(**upd)
-    return eng.get_snapshot()["input"]
+    with _hu.MOCK_STATE_LOCK:
+        if not _is_explicit_mock_active(eng):
+            raise ValueError("Mock input controls are only active in --mock mode")
+        eng.set_mock_input(**upd)
+        return eng.get_snapshot()["input"]
 @_api_route
 async def _handle_mock_input(request: web.Request) -> Any:
     eng = _eng_of(request)

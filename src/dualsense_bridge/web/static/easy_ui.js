@@ -492,7 +492,6 @@
       if (state.demoPostTimer !== null) { clearTimeout(state.demoPostTimer); state.demoPostTimer = null; }
       state.demoPostPending = false;
       state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0";
-      if (state.isMock && state.demoActive) await api().apiJson("/api/mock/input", "POST", { l2: 0, r2: 0, lx: 128, ly: 128 }).catch(() => {});
       await setMockModeUnified(false, "simple"); renderHeroFromSnapshot(snapOrEmpty());
     }));
     const probeBtn = el("button", { id: "easy-btn-probe-dongle", type: "button", className: "btn btn-secondary btn-xs", textContent: "🔄 Проверить адаптер" });

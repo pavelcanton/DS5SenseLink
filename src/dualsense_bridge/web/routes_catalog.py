@@ -15,6 +15,7 @@ from dualsense_bridge.core.game_detector import list_running_process_candidates
 from dualsense_bridge.core.profiles import ProfileConfigModel, sanitize_profile_id
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
 from dualsense_bridge.web.http_utils import (
+    MOCK_STATE_LOCK,
     StrictBool,
     check_present_bools,
     check_present_ints,
@@ -446,12 +447,13 @@ class FeelPlaygroundRequest(BaseModel):
 
 
 def _toggle_mock_mode(engine: Any, enabled: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-    if not enabled and engine.is_mock:
-        engine.set_mock_input(
-            l2=0, r2=0, lx=128, ly=128, rx=128, ry=128, buttons_0=0, buttons_1=0
-        )
-    res = engine.set_explicit_mock(enabled)
-    return res, engine.get_snapshot()
+    with MOCK_STATE_LOCK:
+        res = engine.set_explicit_mock(enabled)
+        if not enabled and engine.is_mock:
+            engine.set_mock_input(
+                l2=0, r2=0, lx=128, ly=128, rx=128, ry=128, buttons_0=0, buttons_1=0, dpad=8
+            )
+        return res, engine.get_snapshot()
 
 
 async def _handle_mock_mode(request: web.Request) -> web.Response:

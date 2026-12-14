@@ -9,6 +9,7 @@ import pathlib
 import re
 import secrets
 import ssl
+import threading
 import zipfile
 import zlib
 from collections.abc import Mapping
@@ -53,8 +54,9 @@ _AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)[ \t]++[^\s'\",;)]++")
 _SECRET_KV_RE = re.compile(
     r"(?i)(['\"]?+\b(?:x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
     r"|serial_number|serial|mac_address|mac|token|password|secret)\b['\"]?+"
-    r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+[^\s'\",;&})>]++)"
+    r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+[^\s'\",;&})><]++)"
 )
+MOCK_STATE_LOCK = threading.Lock()
 _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
 _URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
 _WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"

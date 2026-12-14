@@ -661,7 +661,7 @@ class DsuMotionServer:
             try:
                 await self._close_and_drain(s_tx, s_loop, loop, s_evt, s_sync, s_close, pending)
             finally:
-                if s_tx is not None:
+                if s_tx is not None or pending:
                     self._clear_bound_if_gen(my_gen)
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
