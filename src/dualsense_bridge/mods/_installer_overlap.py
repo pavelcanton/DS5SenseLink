@@ -739,8 +739,8 @@ def _stage_handoff_backup_copies(
     backup_copy_fn: Callable[[pathlib.Path, pathlib.Path, pathlib.Path], None],
     is_sym: Callable[[pathlib.Path], bool],
     saved_files: list[tuple[pathlib.Path, pathlib.Path | None]],
-) -> pathlib.Path | None:
-    undo_dir: pathlib.Path | None = None
+    undo_holder: list[pathlib.Path],
+) -> None:
     resolved_roots: dict[pathlib.Path, tuple[pathlib.Path, set[pathlib.Path]]] = {}
     for idx, (src_bkp, peer_files_root, rel_path) in enumerate(plan.backup_copies):
         cached = resolved_roots.get(peer_files_root)
@@ -753,16 +753,16 @@ def _stage_handoff_backup_copies(
         safe_root, vdirs = cached
         dst_path = _verify_rel_no_symlink(safe_root, rel_path, vdirs, is_sym)
         if dst_path.is_file():
-            if undo_dir is None:
+            if not undo_holder:
                 undo_dir = plan.backup_root / f".handoff_undo_{uuid.uuid4().hex}"
+                undo_holder.append(undo_dir)
                 undo_dir.mkdir(parents=True, exist_ok=False)
-            saved_copy = undo_dir / f"f_{idx}.bak"
+            saved_copy = undo_holder[0] / f"f_{idx}.bak"
             shutil.copy2(dst_path, saved_copy)
             saved_files.append((dst_path, saved_copy))
         else:
             saved_files.append((dst_path, None))
         backup_copy_fn(src_bkp, safe_root, rel_path)
-    return undo_dir
 
 
 def commit_overlapping_uninstall_plan(
@@ -775,11 +775,11 @@ def commit_overlapping_uninstall_plan(
     """Commit planned peer backup copies, manifests & stale unlinks atomically with rollback."""
     if not (plan.backup_copies or plan.updated_manifests or plan.stale_backups):
         return
-    undo_dir: pathlib.Path | None = None
+    undo_holder: list[pathlib.Path] = []
     saved_files: list[tuple[pathlib.Path, pathlib.Path | None]] = []
     saved_manifests: list[tuple[pathlib.Path, bytes | object]] = []
     try:
-        undo_dir = _stage_handoff_backup_copies(plan, backup_copy_fn, is_sym, saved_files)
+        _stage_handoff_backup_copies(plan, backup_copy_fn, is_sym, saved_files, undo_holder)
         for mf_path, omf in plan.updated_manifests:
             saved_manifests.append((mf_path, _read_prev_manifest_bytes(mf_path, is_sym)))
             write_json(mf_path, omf)
@@ -787,9 +787,9 @@ def commit_overlapping_uninstall_plan(
         _rollback_handoff_commit(saved_files, saved_manifests, is_sym)
         raise
     finally:
-        if undo_dir is not None and undo_dir.exists():
+        if undo_holder and undo_holder[0].exists():
             with contextlib.suppress(OSError, ValueError):
-                _safe_rmtree(undo_dir)
+                _safe_rmtree(undo_holder[0])
     _unlink_stale_handoff_backups(plan, is_sym)
 
 

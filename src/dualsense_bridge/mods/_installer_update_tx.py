@@ -324,9 +324,10 @@ def _snapshot_and_swap_v1_locked(
         eff_staging = stage_dir.is_dir()
         if eff_staging:
             _copy_regular_tree_safe(stage_dir, tx_dir / "old_staging")
-    _record_swap_ctx(tx_ctx, target_root, tx_dir, eff_staging, game_id, snap_rels)
     v1_marker = tx_dir / "v1_uninstalling.flag"
-    v1_marker.write_text(safe_id, encoding="utf-8")
+    if not v1_marker.exists():
+        v1_marker.write_text(safe_id, encoding="utf-8")
+    _record_swap_ctx(tx_ctx, target_root, tx_dir, eff_staging, game_id, snap_rels)
     _remove_live_commit_marker(backup_dir)
     rollback_fn(
         target_root, backup_dir / "files", plan.direct_created, plan.direct_backed_up,
@@ -831,6 +832,7 @@ def _rollback_live_v2_state_locked(
             raise ValueError(f"Corrupt live v2 install manifest for mod {safe_id!r}")
         rollback_fn = _facade_hook("_rollback_changes", _rollback_changes)
         rollback_fn(safe_target, backup_dir / "files", v2_c, v2_b, require_backups=True)
+        _remove_live_commit_marker(backup_dir)
         return
     bkp_files = backup_dir / "files"
     preserved = collect_preserved_backup_rels(
@@ -871,7 +873,8 @@ def _restore_peer_snapshots_locked(
             raise ValueError(f"Refusing symlink/junction peer marker for {safe_peer!r}")
         if not live_peer_dir.exists() and not peer_flag.exists():
             continue
-        peer_flag.write_text(safe_peer, encoding="utf-8")
+        if not peer_flag.exists():
+            peer_flag.write_text(safe_peer, encoding="utf-8")
         if live_peer_dir.exists():
             rmtree_fn(live_peer_dir)
         _copy_regular_tree_safe(
@@ -908,7 +911,8 @@ def restore_update_snapshot_locked(
         if not v1_marker.exists():
             _rollback_live_v2_state_locked(safe_id, backup_dir, safe_target, is_sym)
         rmtree_fn(backup_dir)
-    v1_marker.write_text(safe_id, encoding="utf-8")
+    if not v1_marker.exists():
+        v1_marker.write_text(safe_id, encoding="utf-8")
     _restore_peer_snapshots_locked(installer, tx_dir, tx_resolved, is_sym, rmtree_fn)
     _copy_regular_tree_safe(old_backup, backup_dir, exclude_root_names=("install_manifest.json",))
     _restore_staging_only_locked(installer, safe_id, tx_dir, had_staging)

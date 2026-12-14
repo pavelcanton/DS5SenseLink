@@ -684,6 +684,23 @@ def test_bug_012_non_lifo_uninstall_preserves_peer_state_on_winerr32(
     assert not (game_dir / "a_created.ini").exists()
     assert not (game_dir / "a_locked.dll").exists()
 
+    # Mid-stage PermissionError inside _stage_handoff_backup_copies leaves zero .handoff_undo_* dirs
+    game_u, st_u, bk_u = tmp_path / "game_u", tmp_path / "st_u", tmp_path / "bk_u"
+    game_u.mkdir()
+    (game_u / "shared.dll").write_bytes(b"VANILLA_U")
+    inst_u = ModInstaller(staging_root=st_u, backup_root=bk_u)
+    inst_u.stage_local_zip("mod_a", "a.zip", _make_zip_bytes({"shared.dll": b"A_U"}))
+    inst_u.stage_local_zip("mod_b", "b.zip", _make_zip_bytes({"shared.dll": b"B_U"}))
+    inst_u.install_staged_zip("mod_a", game_u, game_id="rdr2")
+    inst_u.install_staged_zip("mod_b", game_u, game_id="rdr2")
+    with (
+        _hold_exclusive_win32_lock(bk_u / "mod_b" / "files" / "shared.dll"),
+        pytest.raises(PermissionError),
+    ):
+        inst_u.uninstall_mod("mod_a")
+    assert list(bk_u.glob(".handoff_undo_*")) == []
+    assert (bk_u / "mod_b" / "files" / "shared.dll").read_bytes() == b"A_U"
+
 
 # =============================================================================
 # BUG-013: Orphaned crash-recovery backups enforce target_game_dir affinity
