@@ -499,7 +499,7 @@ def test_concurrency009_dsu_cross_loop_start_stop_serialized_no_10048() -> None:
     def _start_only_worker() -> None:
         async def _run_s() -> None:
             for r in range(4):
-                ss_barriers[r].wait(timeout=5.0)
+                await asyncio.to_thread(ss_barriers[r].wait, timeout=5.0)
                 p = await srv.start()
                 with ports_lock:
                     ss_ports.append(p)
@@ -517,6 +517,37 @@ def test_concurrency009_dsu_cross_loop_start_stop_serialized_no_10048() -> None:
         assert not t.is_alive()
     assert ss_errors == [], f"Cross-loop start/start errors: {ss_errors!r}"
     assert ss_ports == [port] * 8
+    asyncio.run(srv.stop())
+
+    # Cross-loop cancellation storm: cancelling start() mid-bind MUST NEVER cause WinError 10048
+    cancel_errors: list[BaseException] = []
+    cancel_barriers = [threading.Barrier(3) for _ in range(10)]
+
+    def _cancel_worker(idx: int) -> None:
+        async def _run_c() -> None:
+            for r in range(10):
+                await asyncio.to_thread(cancel_barriers[r].wait, timeout=5.0)
+                task = asyncio.create_task(srv.start())
+                if idx == 0:
+                    asyncio.get_running_loop().call_soon(task.cancel)
+                await asyncio.wait([task])
+                if not task.cancelled():
+                    task.result()
+                if idx == 1:
+                    await srv.stop()
+
+        try:
+            asyncio.run(_run_c())
+        except BaseException as exc:
+            cancel_errors.append(exc)
+
+    c_threads = [threading.Thread(target=_cancel_worker, args=(i,)) for i in range(3)]
+    for t in c_threads:
+        t.start()
+    for t in c_threads:
+        t.join(timeout=20.0)
+        assert not t.is_alive()
+    assert cancel_errors == [], f"Cross-loop cancel storm errors: {cancel_errors!r}"
     asyncio.run(srv.stop())
 
     # Stopped-before-closed foreign loop waiting on _CrossLoopAsyncLock MUST NOT deadlock
@@ -774,6 +805,45 @@ def test_sec016_http_error_sanitizer_scrubs_windows_and_unc_paths_before_env_pii
         )
         assert file_url_kv == "Failed <path> api_key=<redacted>"
         assert "Program Files" not in file_url_kv and "abc123" not in file_url_kv
+
+        # Python dict reprs, quoted KVs/MACs, and parenthesized/bracketed/quoted Basic/Bearer
+        dict_msg = sanitize_error_message(
+            ValueError(
+                r"Error loading C:\Users\AliceGamerSec016\profiles\p.json "
+                "{'nexus_api_key': 'NexusSecret42'}"
+            )
+        )
+        assert "NexusSecret42" not in dict_msg and "profiles" not in dict_msg
+        assert "<redacted>" in dict_msg
+
+        quoted_mac = sanitize_error_message(
+            ValueError(r"Failed C:\Users\AliceGamerSec016\config.json for 'aa:bb:cc:dd:ee:ff'")
+        )
+        assert "bb:cc" not in quoted_mac and "<mac>" in quoted_mac
+
+        for auth_raw, secret_tok in (
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json (Basic dXNlcjpzZWNyZXQ=)",
+                "dXNlcjpzZWNyZXQ=",
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json [Basic dXNlcjpwYXNz=]",
+                "dXNlcjpwYXNz=",
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json (Bearer eyJabc=def)",
+                "eyJabc=def",
+            ),
+            (
+                "Failed C:\\Users\\AliceGamerSec016\\cfg.json 'Bearer\tMyJwtSecretToken'",
+                "MyJwtSecretToken",
+            ),
+        ):
+            cleaned_auth = sanitize_error_message(ValueError(auth_raw))
+            assert secret_tok not in cleaned_auth and "<redacted>" in cleaned_auth
+
+        prefixed_ph = sanitize_error_message(ValueError("password=<path>realSecretPass"))
+        assert "realSecretPass" not in prefixed_ph and "<redacted>" in prefixed_ph
     finally:
         if orig_user is None:
             os.environ.pop("USERNAME", None)

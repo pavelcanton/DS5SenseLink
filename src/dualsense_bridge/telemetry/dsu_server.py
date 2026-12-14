@@ -235,10 +235,9 @@ def _close_transport_safely(
         if loop is None or _is_on_loop(loop):
             transport.close()
             return False
+        loop.call_soon_threadsafe(transport.close)
         if loop.is_running():
-            loop.call_soon_threadsafe(transport.close)
             return True
-        transport.close()
         _close_raw_socket(transport)
         return False
     except RuntimeError:
@@ -336,12 +335,8 @@ def build_dsu_packet(
     buf[20:] = raw_payload
     _DSU_U32.pack_into(buf, 8, zlib.crc32(buf) & 0xFFFFFFFF)
     return bytes(buf)
-
-
 class _DsuCrcError(ValueError):
     """Internal ValueError subclass for IEEE CRC-32 verification mismatches."""
-
-
 def parse_dsu_client_packet(datagram: bytes | bytearray | memoryview) -> DsuClientPacket:
     """Validate and decode an incoming CemuHook DSU client packet (`DSUC`)."""
     if type(datagram) is bytes:
@@ -489,7 +484,7 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
         if self._closed_event is not None:
             self._closed_event.set()
         if self._closed_sync_event is not None:
-            self._closed_sync_event.set()
+            self._server._finish_close_event(self._closed_sync_event)
 
 
 class DsuMotionServer:
@@ -550,7 +545,6 @@ class DsuMotionServer:
     def _last_emitted_seq(self) -> int: return self._slots[0].last_emitted_seq
     @_last_emitted_seq.setter
     def _last_emitted_seq(self, value: int) -> None: self._slots[0].last_emitted_seq = int(value)
-
     def __del__(
         self, _suppress: Any = contextlib.suppress, _close_fn: Any = _close_transport_safely,
     ) -> None:
@@ -559,13 +553,30 @@ class DsuMotionServer:
             if transport is not None:
                 self._transport = self._loop = None
                 _close_fn(transport, loop)
-
     def _get_lifecycle_lock(self) -> _CrossLoopAsyncLock: return self._lifecycle_lock
     def _on_transport_closed(self, transport: asyncio.DatagramTransport | None) -> None:
         with self._state_lock:
             if transport is not None and self._transport is transport:
                 self._transport = self._protocol = self._bound_host = self._bound_port = None
                 self._loop = self._closed_event = self._closed_sync_event = None
+    def _track_abort_close(
+        self, proto: _DsuDatagramProtocol, loop: asyncio.AbstractEventLoop,
+        c_sync: threading.Event, tx: asyncio.DatagramTransport | None = None,
+    ) -> None:
+        proto.mark_unready()
+        target = tx if tx is not None else proto._transport
+        with self._state_lock:
+            if not c_sync.is_set():
+                self._closing_events.add(c_sync)
+        if target is not None:
+            if tx is not None:
+                _close_transport_safely(tx, loop)
+            _close_raw_socket(target)
+            get_ex = getattr(target, "get_extra_info", None)
+            if not callable(get_ex) or get_ex("socket") is None:
+                self._finish_close_event(c_sync)
+        elif not c_sync.is_set():
+            loop.call_soon(self._finish_close_event, c_sync)
     async def _bind_and_validate_socket(self, loop: asyncio.AbstractEventLoop) -> tuple[
         asyncio.DatagramTransport, _DsuDatagramProtocol, str, int, asyncio.Event, threading.Event
     ]:
@@ -574,18 +585,24 @@ class DsuMotionServer:
         ep_kw: dict[str, Any] = {"local_addr": (bind_host, self._port)}
         if family is not None:
             ep_kw["family"] = family
-        transport, proto = await loop.create_datagram_endpoint(
-            lambda: _DsuDatagramProtocol(self, closed_evt, closed_sync_evt, ready=False), **ep_kw
-        )
+        proto_box: list[_DsuDatagramProtocol] = []
+        def _make_proto() -> _DsuDatagramProtocol:
+            p = _DsuDatagramProtocol(self, closed_evt, closed_sync_evt, ready=False)
+            proto_box.append(p)
+            return p
+        try:
+            transport, proto = await loop.create_datagram_endpoint(_make_proto, **ep_kw)
+        except BaseException:
+            if proto_box:
+                self._track_abort_close(proto_box[0], loop, closed_sync_evt)
+            raise
         sock = transport.get_extra_info("sockname")
         b_host, b_port = (str(sock[0]), int(sock[1])) if sock else ("", 0)
         if not sock or (not self._allow_non_loopback and not _is_loopback_peer(b_host)):
-            proto.mark_unready()
-            _close_transport_safely(transport, loop)
+            self._track_abort_close(proto, loop, closed_sync_evt, tx=transport)
             raise ValueError(f"DSU server resolved to non-loopback address: {b_host!r}")
         if b_port == DSU_FORBIDDEN_PORT:
-            proto.mark_unready()
-            _close_transport_safely(transport, loop)
+            self._track_abort_close(proto, loop, closed_sync_evt, tx=transport)
             raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
         return transport, proto, b_host, b_port, closed_evt, closed_sync_evt
     def _clear_bound_if_gen(self, expected_gen: int) -> None:
@@ -667,30 +684,24 @@ class DsuMotionServer:
                 if self._lifecycle_gen != my_gen:
                     return 0
             try:
-                tx, proto, b_host, b_port, c_evt, c_sync = await self._bind_and_validate_socket(
-                    loop
-                )
+                tx, proto, bh, bp, c_evt, c_sync = await self._bind_and_validate_socket(loop)
             except BaseException:
                 self._clear_bound_if_gen(my_gen)
                 raise
-            inv = self._publish_or_invalidate(
-                my_gen, tx, proto, loop, b_host, b_port, c_evt, c_sync
-            )
+            inv = self._publish_or_invalidate(my_gen, tx, proto, loop, bh, bp, c_evt, c_sync)
             if inv is not None:
                 await self._close_and_drain(tx, loop, loop, c_evt, c_sync, inv, ())
                 return 0
-            return b_port
+            return bp
     async def stop(self) -> None:
         """Close the UDP socket, await protocol shutdown, and clear client subscriptions."""
-        running_loop = asyncio.get_running_loop()
+        rl = asyncio.get_running_loop()
         with self._state_lock:
             stop_gen, tx, old_loop, c_evt, c_sync, own_close, pending = (
                 self._detach_transport_locked(clear_clients=True)
             )
         try:
-            await self._close_and_drain(
-                tx, old_loop, running_loop, c_evt, c_sync, own_close, pending
-            )
+            await self._close_and_drain(tx, old_loop, rl, c_evt, c_sync, own_close, pending)
         finally:
             with self._state_lock:
                 if self._lifecycle_gen == stop_gen:
@@ -709,7 +720,6 @@ class DsuMotionServer:
         bat = _encode_dsu_battery(s.latest_state if s is not None else None, active)
         pay = _DSU_PORT_INFO.pack(slot, st, st, conn, mac, bat, 0)
         return build_dsu_packet(DSU_MSG_PORTS_INFO, pay, server_id=self._server_id)
-
     def _build_pad_data_packet_locked(
         self, state: InputState, *, slot_id: int = 0,
         calibration: ImuCalibration | None = None,
@@ -746,7 +756,6 @@ class DsuMotionServer:
         buf[8:12] = b"\x00\x00\x00\x00"
         _DSU_U32.pack_into(buf, 8, zlib.crc32(buf) & 0xFFFFFFFF)
         return bytes(buf)
-
     def _drop_bad_crc(self) -> list[bytes]:
         with self._state_lock:
             self._bad_crc_dropped += 1
@@ -758,10 +767,9 @@ class DsuMotionServer:
     def _consume_reply_budget_locked(self, peer_ip: str, cost: int, now: float) -> bool:
         if cost <= 0 or (not self._allow_non_loopback and _is_loopback_peer(peer_ip)):
             return True
-        need = float(cost)
+        need, gr = float(cost), _DSU_REPLY_GLOBAL_RATE
         g_dt = 0.0 if self._global_reply_ts == -math.inf else max(0.0, now - self._global_reply_ts)
-        g_next = self._global_reply_tokens + g_dt * _DSU_REPLY_GLOBAL_RATE
-        g_tok = min(_DSU_REPLY_GLOBAL_BURST, g_next)
+        g_tok = min(_DSU_REPLY_GLOBAL_BURST, self._global_reply_tokens + g_dt * gr)
         buckets, cap = self._peer_reply_buckets, max(256, self._max_clients * 4)
         p_tok, p_ts = buckets.get(peer_ip, (_DSU_REPLY_PEER_BURST, now))
         p_tok = min(_DSU_REPLY_PEER_BURST, p_tok + max(0.0, now - p_ts) * _DSU_REPLY_PEER_RATE)
@@ -776,7 +784,6 @@ class DsuMotionServer:
         self._global_reply_tokens, self._global_reply_ts = g_tok - need, now
         buckets[peer_ip] = (p_tok - need, now)
         return True
-
     def _handle_datagram(self, data: bytes, addr: _UdpAddr) -> list[bytes]:
         with self._state_lock:
             if not _is_valid_peer_addr(
@@ -966,7 +973,6 @@ class DsuMotionServer:
                 connection_mode=connection_mode, connected=connected, ts_us=ts_us,
             )
         return self._broadcast_on_loop(transport, packet, targets)
-
     def get_status(self) -> dict[str, Any]:
         """Return thread-safe runtime telemetry for the DSU Motion UDP server."""
         now = time.monotonic()
@@ -983,8 +989,6 @@ class DsuMotionServer:
                 "rate_limited_dropped": self._rate_limited_dropped,
                 "connected_slots": [s.slot_id for s in self._slots if s.connected],
             }
-
-
 __all__ = [
     "DSU_DEFAULT_HOST", "DSU_DEFAULT_PORT", "DSU_DEFAULT_SERVER_ID", "DSU_FORBIDDEN_PORT",
     "DSU_MAX_CLIENTS_CAP", "DSU_MAX_CLIENT_TTL_S", "DSU_MAX_DATAGRAM_BYTES", "DSU_MAX_SLOTS",

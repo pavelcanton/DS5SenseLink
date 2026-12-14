@@ -55,13 +55,17 @@ _SECRET_KV_RE = re.compile(
     r"(?i)(['\"]?+\b(?:x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
     r"|serial_number|serial|mac_address|mac|token|password|secret)\b['\"]?+"
     r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+"
-    r"(?!<(?:path|redacted|mac|ip|user|host|email)>)[^\s'\",;&})>]++)"
+    r"(?:<(?:path|redacted|mac|ip|user|host|email)>(?=[^\s'\",;&})>]))?+"
+    r"(?!<(?:path|redacted|mac|ip|user|host|email)>(?=$|[\s'\",;&})>]))[^\s'\",;&})>]++)"
 )
 MOCK_STATE_LOCK = threading.Lock()
 _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
 _URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
 _WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"
-_WIN_STOP = r"(?![^\r\n'\",;:|<>?*\s\\/=]*+(?:[:=]|[ \t]++[:=])|(?i:Bearer|Basic)[ \t])"
+_WIN_STOP = (
+    r"(?![^\r\n,;:|<>?*\s\\/=]*+(?:[:=]|[ \t]++[:=])"
+    r"|[(\[{'\"]*+(?i:Bearer|Basic)[ \t])"
+)
 _WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++{_WIN_STOP}{_WIN_SEG})*+"
 _POSIX_WORD = r"(?:[A-Za-z0-9._-]++|'(?=[A-Za-z0-9._-]))++"
 _POSIX_DIR = rf"{_POSIX_WORD}(?:[ ]++{_POSIX_WORD})*+/"
@@ -179,8 +183,6 @@ def _scrub_paths(text: str) -> str:
         red = _EMAIL_PII_RE.sub("<email>", red)
     cleaned = _DISALLOWED_TEXT_RE.sub(" ", red).strip()
     return (cleaned[:277] + "...") if len(cleaned) > 280 else cleaned
-
-
 def _sanitize_log_route(path: str) -> str:
     return "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in path)[:120]
 def _format_validation_error(exc: ValidationError) -> str:

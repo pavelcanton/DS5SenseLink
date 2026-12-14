@@ -150,7 +150,7 @@ def _collect_dist_license_entries(pkg_name: str) -> list[tuple[pathlib.Path, str
         sub_parts: list[str] = []
         if "licenses" in parts:
             idx = parts.index("licenses")
-            sub_parts = list(parts[idx + 1 : -1])
+            sub_parts = [p for p in parts[idx + 1 : -1] if p not in ("", ".", "..")]
         dest_dir = (
             f"licenses/third_party/{norm}/{'/'.join(sub_parts)}"
             if sub_parts
