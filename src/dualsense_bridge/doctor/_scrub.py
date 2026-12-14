@@ -710,7 +710,7 @@ def _scrub_ipv6(c: str) -> str:
     if "[" in c:
         c = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, c)
     pat = _IPV6_CANDIDATE_RE if _has_json_esc(c) else _IPV6_CANDIDATE_FAST_RE
-    return pat.sub(_scrub_ipv6_repl, c)
+    return _ipv6.scrub_ipv6_text(c, pat, _scrub_ipv6_repl)
 
 
 def scrub_hw_net_and_env_pii(text: str) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Callable
 
 IPV6_BODY = (
     r"(?:[0-9A-Fa-f]{0,4}:){2,8}"
@@ -12,6 +13,10 @@ IPV6_BODY = (
 )
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _HYPHEN_MAC_TAIL_RE = re.compile(r"(?:-[0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f])")
+_LONG_HEX_COLON_RUN_RE = re.compile(
+    r"(?:(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){9,}+[0-9A-Fa-f]{0,2}(?![0-9A-Fa-f:])"
+    r"|(?:[0-9A-Fa-f]{1,4}:){16,}+[0-9A-Fa-f]{0,4})"
+)
 
 
 def _parse_ipv6_with_trim(addr_text: str, raw: str) -> tuple[ipaddress.IPv6Address | None, str]:
@@ -183,4 +188,25 @@ def scrub_ipv6_candidate(raw: str, addr_text: str, text: str, start: int) -> str
     return f"{pref}<ip>{suffix}"
 
 
-__all__ = ["IPV6_BODY", "scrub_ipv6_candidate"]
+def scrub_ipv6_text(
+    text: str, pat: re.Pattern[str], repl: Callable[[re.Match[str]], str]
+) -> str:
+    """Linear-time IPv6 scrubber skipping long colon-hex dumps without regex backtracking."""
+    if _LONG_HEX_COLON_RUN_RE.search(text) is None:
+        return pat.sub(repl, text)
+    out: list[str] = []
+    pos, n = 0, len(text)
+    for m in _LONG_HEX_COLON_RUN_RE.finditer(text):
+        s, e = m.start(), m.end()
+        if e < n and text[e] == ":":
+            e = max(s, e - 16)
+        if s > pos:
+            out.append(pat.sub(repl, text[pos:s]))
+        out.append(text[s:e])
+        pos = e
+    if pos < n:
+        out.append(pat.sub(repl, text[pos:]))
+    return "".join(out)
+
+
+__all__ = ["IPV6_BODY", "scrub_ipv6_candidate", "scrub_ipv6_text"]
