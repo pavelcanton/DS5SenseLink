@@ -50,9 +50,9 @@ def _split_ipv6_port(
     base_a = addr_text[:-1] if trail else addr_text
     rcol = base_a.rfind(":")
     port_s = base_a[rcol + 1 :] if rcol != -1 else ""
-    if not (port_s.isdigit() and 1 <= int(port_s) <= 65535):
+    if not (port_s.isdigit() and 0 <= int(port_s) <= 65535):
         return None, ""
-    if require_unicast and not _is_unicast_ipv6_lead(base_a.partition(":")[0]):
+    if require_unicast and len(port_s) < 5 and not _is_unicast_ipv6_lead(base_a.partition(":")[0]):
         return None, ""
     fa, _ = _parse_ipv6_with_trim(base_a[:rcol], base_a[:rcol])
     return (fa, f":{port_s}{trail}") if fa is not None else (None, "")
@@ -108,9 +108,25 @@ def _peel_mid_chain_mac(raw: str, addr_text: str, text: str, start: int) -> str 
     return None if addr is None else f"{raw[:cut]}<ip>{suf}"
 
 
+def _has_trailing_mac_after_ipv6(text: str, start: int, end: int) -> bool:
+    lo, hi = start, end
+    while lo > 0 and (text[lo - 1] == ":" or text[lo - 1] in _HEX_CHARS) and start - lo < 120:
+        lo -= 1
+    while hi < len(text) and (text[hi] == ":" or text[hi] in _HEX_CHARS) and hi - end < 120:
+        hi += 1
+    chain = text[lo:hi]
+    if len(chain) < 20 or chain[-18] != ":":
+        return False
+    tail_mac = chain[-17:].split(":")
+    if len(tail_mac) != 6 or not all(len(p) == 2 for p in tail_mac):
+        return False
+    return _parse_ipv6_with_trim(chain[:-18], chain[:-18])[0] is not None
+
+
 def scrub_ipv6_candidate(raw: str, addr_text: str, text: str, start: int) -> str:
     """Validate and scrub IPv6 candidate, handling \\f/\\b escapes, ports, hex labels & chains."""
-    if _is_pure_2hex_chain(text, start, start + len(raw)):
+    end = start + len(raw)
+    if _is_pure_2hex_chain(text, start, end) or _has_trailing_mac_after_ipv6(text, start, end):
         return raw
     if (mac_split := _peel_mid_chain_mac(raw, addr_text, text, start)) is not None:
         return mac_split

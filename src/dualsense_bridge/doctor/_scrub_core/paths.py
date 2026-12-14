@@ -40,7 +40,15 @@ _NEXT_PATH_OR_FLAG = (
 )
 _UI_VERBS = (
     r"(?-i:check|verify|see|open|run|use|switch|select|choose|set|enable|disable|restart|toggle|try"
-    r"|проверьте|откройте|выберите|переключите|используйте|смотрите|включите|отключите)\b"
+    r"|проверьте|откройте|выберите|переключите|используйте|смотрите|включите|отключите)(?=[ \t]+)"
+)
+_UI_ACR = r"(?-i:[A-Z][A-Z0-9]{1,6})"
+_UI_TOK = r"[A-Za-z0-9\u0400-\u04ff-]{1,14}"
+_TRIAD_END = r"(?=$|[\s,;!?)\]}]|(?:\.(?=$|\s)))"
+_UI_SLASH_TRIAD = (
+    rf"(?:{_UI_ACR}/{_UI_TOK}/{_UI_TOK}|{_UI_TOK}/{_UI_ACR}/{_UI_TOK}"
+    rf"|{_UI_TOK}/{_UI_TOK}/{_UI_ACR}"
+    rf"|(?-i:[a-z]{{1,5}}/[a-z]{{1,5}}/[a-z]{{1,5}})){_TRIAD_END}"
 )
 _PROSE_VERBS = (
     r"(?-i:does|has|have|missing|failed|uses|using|into|onto|via|недоступ[а-я]+|отсутствует)\b"
@@ -87,9 +95,11 @@ _FILE_EXT_BEFORE_PROSE = (
 )
 _FS_R2_TOK = r"[^\s\\/\"'<>|;,\(\)\[\]\{\}\r\n.]"
 _FS_R2_ATOM = rf"(?:{_FS_R2_TOK}|\.(?=\w))"
+_FS_R2_PAREN = r"\([^\r\n\\/\"'<>|;\(\)]{1,40}\)"
+_FS_R2_UNIT = rf"(?:{_FS_R2_ATOM}|{_FS_R2_PAREN})+"
 _FS_R2_SEG = (
-    rf"{_FS_R2_ATOM}+(?:[ \t]+(?:(?:of|from|for|and|&|для|из|от|и)[ \t]+{_FS_R2_ATOM}+"
-    rf"|(?!{_PROSE_STOPWORDS})(?!{_ACRONYM_SLASH}){_FS_R2_ATOM}+)){{0,3}}"
+    rf"{_FS_R2_UNIT}(?:,?[ \t]+(?:(?:of|from|for|and|&|для|из|от|и)[ \t]+{_FS_R2_UNIT}"
+    rf"|(?!{_PROSE_STOPWORDS})(?!{_ACRONYM_SLASH}){_FS_R2_UNIT})){{0,3}}"
 )
 _FS_SENT_CONT = (
     r"(?:is|was|are|were|has|have|had|does|did|can|may|could|would|should|must|cannot|not"
@@ -124,8 +134,7 @@ _FS_DIR_TAIL = (
     rf"(?:(?:{_FS_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}"
     rf"(?:/|[ \t]+(?:and|&|и)[ \t]+{_DIR_UNIT}/{_FS_LEAF_EOS})"
     rf"|(?:{_DIR_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_UI_VERBS})(?!{_DATE_SLASH})"
-    r"(?!(?-i:for|in)[ \t]+[^\s/._]+/[^\s/._]+/[^\s/._]+(?=$|[\s.,;:!?)\]}]))"
-    rf"{_DIR_UNIT}){{1,12}}/{_FS_CONFIRM_MULTI_OR_FILE})"
+    rf"(?!{_UI_SLASH_TRIAD}){_DIR_UNIT}){{1,12}}/{_FS_CONFIRM_MULTI_OR_FILE})"
 )
 DIR_SEGMENT = (
     rf"(?:(?!{_FILE_EXT_BEFORE_PROSE})"

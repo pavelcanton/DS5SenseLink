@@ -439,13 +439,19 @@ def is_angle_url_ctx(text: str, pos: int) -> bool:
     lo = max(0, pos - 4096)
     if (nl := text.rfind("\n", lo, pos)) != -1:
         lo = nl + 1
-    lt = text.rfind("<", lo, pos)
-    for _ in range(8):
-        if lt == -1:
+    in_q: str | None = None
+    for i in range(pos - 1, lo - 1, -1):
+        ch = text[i]
+        if in_q is not None:
+            if ch == in_q:
+                in_q = None
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+        elif ch == ">":
             return False
-        if _HTML_ATTR_OPEN_RE.fullmatch(text, lt, pos) is not None:
-            return True
-        lt = text.rfind("<", lo, lt)
+        elif ch == "<":
+            return _HTML_ATTR_OPEN_RE.fullmatch(text, i, pos) is not None
     return False
 
 
@@ -453,26 +459,90 @@ _HTML_TAG_TOKEN_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]{0,63}/?>")
 _HTML_TAGS_RUN_RE = re.compile(r"(?:</?[A-Za-z][A-Za-z0-9_-]{0,63}/?>)+")
 
 
-def has_unmatched_close_tag(s: str) -> bool:
-    """Return True if s contains a closing </tag> without a preceding open tag in s."""
-    if "</" not in s:
-        return False
+def _tag_delta(tok: str) -> int:
+    if tok.endswith("/>"):
+        return 0
+    return -1 if tok.startswith("</") else 1
+
+
+def _build_tag_depth_table(s: str, end: int) -> tuple[list[int], list[int], list[int]]:
+    starts: list[int] = []
+    d_after: list[int] = []
     depth = 0
-    for tm in _HTML_TAG_TOKEN_RE.finditer(s):
-        tok = tm.group(0)
-        if tok.endswith("/>"):
-            continue
-        if tok.startswith("</"):
-            if depth == 0:
-                return True
-            depth -= 1
-        else:
-            depth += 1
-    return False
+    for tm in _HTML_TAG_TOKEN_RE.finditer(s, 0, end):
+        depth = max(0, depth + _tag_delta(tm.group(0)))
+        starts.append(tm.start())
+        d_after.append(depth)
+    if not starts:
+        return starts, d_after, []
+    suf_min = [0] * len(d_after)
+    cur = d_after[-1]
+    for k in range(len(d_after) - 1, -1, -1):
+        if d_after[k] < cur:
+            cur = d_after[k]
+        suf_min[k] = cur
+    return starts, d_after, suf_min
+
+
+def find_html_url_host_at(
+    rest: str, *, require_slash: bool = False, stop_at_lt: bool = False
+) -> tuple[int, int] | None:
+    """O(N) finder for the real '@host[/...]' boundary outside unclosed HTML tags."""
+    if "@" not in rest:
+        return None
+    scan_end = len(rest) if require_slash else rest.rfind("@")
+    starts, d_after, suf_min = _build_tag_depth_table(rest, scan_end)
+    n_t, ti, pos = len(starts), 0, rest.find("@")
+    while pos != -1:
+        while ti < n_t and starts[ti] < pos:
+            ti += 1
+        cur_d = d_after[ti - 1] if ti > 0 else 0
+        if not (cur_d > 0 and ti < n_t and suf_min[ti] < cur_d):
+            sl = rest.find("/", pos + 1)
+            lt_i = rest.find("<", pos + 1) if stop_at_lt else -1
+            end_i = sl if lt_i == -1 else (lt_i if sl == -1 else min(sl, lt_i))
+            if not require_slash or sl != -1:
+                hp = rest[pos + 1 : (len(rest) if end_i == -1 else end_i)]
+                if "<" not in hp and ">" not in hp and "@" not in hp and (
+                    not require_slash or STRICT_HOST_RE.fullmatch(hp) is not None
+                ):
+                    return pos, end_i
+        pos = rest.find("@", pos + 1)
+    return None
+
+
+def _precompute_url_host_end(s: str) -> tuple[bool, int, int]:
+    """O(N) precompute: (bare_host_ok, first_at, cred_host_end) for O(1) boundary checks."""
+    first_at = s.find("@")
+    auth_end = len(s)
+    for sep_c in "/?#<":
+        if (idx := s.find(sep_c, 0, auth_end)) != -1:
+            auth_end = idx
+    bare_ok = (
+        auth_end > 0
+        and (first_at == -1 or first_at >= auth_end)
+        and STRICT_HOST_RE.fullmatch(s[:auth_end]) is not None
+    )
+    cred_host_end = -1
+    if first_at != -1 and (hit := find_html_url_host_at(s, stop_at_lt=True)) is not None:
+        at_i, sl_i = hit
+        he = len(s) if sl_i == -1 else sl_i
+        for sep_c in "?#<":
+            if (idx := s.find(sep_c, at_i + 1, he)) != -1:
+                he = idx
+        if he > at_i + 1 and STRICT_HOST_RE.fullmatch(s[at_i + 1 : he]) is not None:
+            cred_host_end = he
+    return bare_ok, first_at, cred_host_end
+
+
+def _host_done_before(lt: int, bare_ok: bool, first_at: int, cred_host_end: int) -> bool:
+    if cred_host_end != -1 and cred_host_end <= lt:
+        return True
+    return bare_ok and (first_at == -1 or first_at >= lt)
 
 
 def find_html_url_boundary(text: str, url_start: int, url_end: int) -> int:
-    """Split a URL at an HTML boundary tag separating a complete URL from email/URL/path."""
+    """O(N) splitter at HTML tag runs separating a complete URL from another URL/email/path."""
     if "<" not in text[url_start:url_end]:
         return -1
     scheme_end = text.find("://", url_start, url_end)
@@ -480,21 +550,27 @@ def find_html_url_boundary(text: str, url_start: int, url_end: int) -> int:
         return -1
     body_s = scheme_end + 3
     raw = text[body_s:url_end]
-    if (tm := _HTML_TAGS_RUN_RE.search(raw)) is None:
-        return -1
-    lt, after_tags = tm.start(), tm.end()
-    before = raw[:lt].replace("\x01", "")
-    after = raw[after_tags:].replace("\x01", "")
-    if _KNOWN_SCHEME_PREFIX_RE.match(after) or after.startswith("mailto:"):
-        return body_s + lt
-    auth_b = before.partition("/")[0].partition("?")[0].partition("#")[0]
-    if "@" in auth_b and STRICT_HOST_RE.fullmatch(auth_b.rsplit("@", 1)[1]) is not None:
-        return body_s + lt
-    if auth_b and "@" not in auth_b and STRICT_HOST_RE.fullmatch(auth_b) is not None:
-        if _BARE_CSV_EMAIL_RE.match(after) is not None:
+    raw_c = raw.replace("\x01", "") if "\x01" in raw else raw
+    bare_ok, first_at, cred_he = _precompute_url_host_end(raw_c)
+    depth = 0
+    for tm in _HTML_TAGS_RUN_RE.finditer(raw):
+        lt, after_tags = tm.start(), tm.end()
+        win = raw[after_tags : after_tags + 260].replace("\x01", "")
+        if _KNOWN_SCHEME_PREFIX_RE.match(win) or win.startswith("mailto:"):
             return body_s + lt
-        if tm.group(0).startswith("</") and (not after or after[0] in "/?#"):
+        lt_c = lt if raw_c is raw else lt - raw.count("\x01", 0, lt)
+        if _BARE_CSV_EMAIL_RE.match(win) is not None and _host_done_before(
+            lt_c, bare_ok, first_at, cred_he
+        ):
             return body_s + lt
+        if (
+            depth == 0 and tm.group(0).startswith("</")
+            and (not win or win[0] in "/?#")
+            and _host_done_before(lt_c, bare_ok, first_at, cred_he)
+        ):
+            return body_s + lt
+        for sub in _HTML_TAG_TOKEN_RE.finditer(tm.group(0)):
+            depth = max(0, depth + _tag_delta(sub.group(0)))
     return -1
 
 
@@ -517,44 +593,78 @@ def angle_url_gt_cut(text: str, val_start: int, raw: str) -> int | None:
     return gt if is_angle_url_ctx(text, url_s) else None
 
 
-def split_html_url_creds(scheme: str, body: str, full: str, after_at: str = "") -> str | None:
-    """Resolve HTML-tag URL boundaries, embedded 2nd schemes & '/@mention' inside HTML creds."""
-    if "<" not in body or (tm := _HTML_TAGS_RUN_RE.search(body)) is None:
+def _scrub_complete_url_chunk(scheme: str, seg: str) -> str:
+    if "@" not in seg:
+        return f"{scheme}{seg}"
+    if "<" in seg:
+        full_seg = f"{scheme}{seg}"
+        b = find_html_url_boundary(full_seg, 0, len(full_seg))
+        if b > len(scheme):
+            cut = b - len(scheme)
+            return f"{_scrub_complete_url_chunk(scheme, seg[:cut])}{seg[cut:]}"
+    if "<" not in seg:
+        auth, sep, tail = seg.partition("/")
+        if "@" in auth:
+            return f"{scheme}<redacted>@{auth.rsplit('@', 1)[1]}{sep}{tail}"
+        return f"{scheme}{seg}"
+    if (hit := find_html_url_host_at(seg)) is not None:
+        return f"{scheme}<redacted>@{seg[hit[0] + 1 :]}"
+    return f"{scheme}<redacted>@{seg.rsplit('@', 1)[1]}"
+
+
+def _email_after_tag(body: str, after_tags: int, last_at: int, after_at: str) -> bool:
+    if after_tags > last_at:
+        tail = body[after_tags:]
+        return len(tail) <= 128 and _BARE_CSV_EMAIL_RE.match(f"{tail}@{after_at}") is not None
+    return _BARE_CSV_EMAIL_RE.match(body, after_tags) is not None
+
+
+def _scrub_single_html_cred_chunk(scheme: str, body: str, after_at: str) -> str | None:
+    if "<" not in body:
+        if "/" in body and "@" not in body.partition("/")[0]:
+            return f"{scheme}{body}@"
         return None
-    lt, after_tags = tm.start(), tm.end()
-    before, after = body[:lt], body[after_tags:]
-    if (s2 := _KNOWN_SCHEME_PREFIX_RE.search(body, after_tags)) is not None:
-        sub_body = body[s2.end() :]
-        sub_res = split_html_url_creds(s2.group(0), sub_body, f"{s2.group(0)}{sub_body}@", after_at)
-        return f"{scheme}{body[: s2.start()]}" + (
-            sub_res if sub_res is not None else f"{s2.group(0)}<redacted>@"
-        )
-    if "@" in before and STRICT_HOST_RE.fullmatch(h := before.rsplit("@", 1)[1]) is not None:
-        return f"{scheme}<redacted>@{h}{body[lt:]}@"
-    if (
-        before and "@" not in before and STRICT_HOST_RE.fullmatch(before) is not None
-        and (
-            _BARE_CSV_EMAIL_RE.match(f"{after}@{after_at}") is not None
-            or (tm.group(0).startswith("</") and after.startswith("/"))
-        )
-    ):
-        return full
-    if "@" not in body or "/" not in body:
-        return None
-    pos = body.find("@")
-    while pos != -1:
-        right = body[pos + 1 :]
-        host = right.partition("/")[0]
-        if (
-            "/" in right and STRICT_HOST_RE.fullmatch(host) is not None
-            and not has_unmatched_close_tag(right)
-        ):
-            return f"{scheme}<redacted>@{right}@"
-        pos = body.find("@", pos + 1)
+    bare_ok, first_at, cred_he = _precompute_url_host_end(body)
+    last_at, n_b, depth = body.rfind("@"), len(body), 0
+    for tm in _HTML_TAGS_RUN_RE.finditer(body):
+        lt, after_tags = tm.start(), tm.end()
+        if _host_done_before(lt, bare_ok, first_at, cred_he):
+            is_close_sep = (
+                depth == 0 and tm.group(0).startswith("</")
+                and after_tags < n_b and body[after_tags] in "/?#"
+            )
+            if is_close_sep or _email_after_tag(body, after_tags, last_at, after_at):
+                return f"{_scrub_complete_url_chunk(scheme, body[:lt])}{body[lt:]}@"
+        for sub in _HTML_TAG_TOKEN_RE.finditer(tm.group(0)):
+            depth = max(0, depth + _tag_delta(sub.group(0)))
+    if "@" in body and "/" in body and (hit := find_html_url_host_at(body, require_slash=True)):
+        return f"{scheme}<redacted>@{body[hit[0] + 1 :]}@"
     return None
 
 
+def split_html_url_creds(scheme: str, body: str, full: str, after_at: str = "") -> str | None:
+    """O(N) HTML-tag URL multi-chain scrubber, boundary splitter & '/@mention' resolver."""
+    if "<" not in body:
+        return None
+    splits: list[tuple[int, int, str]] = []
+    for tm in _HTML_TAGS_RUN_RE.finditer(body):
+        if (sm := _KNOWN_SCHEME_PREFIX_RE.match(body, tm.end())) is not None:
+            splits.append((tm.start(), sm.end(), sm.group(0)))
+    if not splits:
+        return _scrub_single_html_cred_chunk(scheme, body, after_at)
+    parts: list[str] = []
+    cur_scheme, cur_start = scheme, 0
+    for tag_s, next_body_s, next_scheme in splits:
+        parts.append(_scrub_complete_url_chunk(cur_scheme, body[cur_start:tag_s]))
+        parts.append(body[tag_s : next_body_s - len(next_scheme)])
+        cur_scheme, cur_start = next_scheme, next_body_s
+    last_body = body[cur_start:]
+    last_res = _scrub_single_html_cred_chunk(cur_scheme, last_body, after_at)
+    parts.append(last_res if last_res is not None else f"{cur_scheme}<redacted>@")
+    return "".join(parts)
+
+
 __all__ = [
-    "STRICT_HOST_RE", "angle_url_gt_cut", "find_html_url_boundary", "find_wrapped_url_close",
-    "has_unmatched_close_tag", "is_angle_url_ctx", "split_html_url_creds",
+    "STRICT_HOST_RE", "angle_url_gt_cut", "find_html_url_boundary", "find_html_url_host_at",
+    "find_wrapped_url_close", "is_angle_url_ctx", "split_html_url_creds",
 ]

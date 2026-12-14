@@ -9,7 +9,8 @@ from typing import Any
 _OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]\"'.!?")
 _QUOTED_NEXT_KEY_RE = re.compile(r"""^(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])[ \t]*[:=#]""")
 _BEFORE_KV_ASSIGN_RE = re.compile(
-    r"""(?:^|[\s,;&({\[])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])?[ \t]*[:=#][ \t]*$"""
+    r"""(?:^|[\s,;&({\[])(?:\*{1,3})?[A-Za-z0-9_/-]{1,64}"""
+    r"""(?:\\"|["']|\*{1,3})?[ \t]*[:=#](?:\*{1,3})?[ \t]*$"""
 )
 _NEXT_JSON_KEY_RE = re.compile(r"""^[ \t]*,[ \t]*"[^"\r\n]{1,64}"[ \t]*:""")
 _KV_AFTER_ESC_RE = re.compile(
@@ -39,7 +40,10 @@ _ML_OPT_LOG_PREF = (
     r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})[^\r\n]{0,32}?"
     r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)[\s:\[\]|]+)?"
 )
-_ML_KEY_PAT = r"\w[\w./-]{0,48}(?:[ \t]+\w[\w./-]{0,32})?[ \t]*[:=][ \t]*(?:[bBrRuUfF]{1,2})?"
+_ML_KEY_PAT = (
+    r"(?:-[ \t]+)?(?:\*{1,3})?\w[\w./-]{0,48}(?:[ \t]+\w[\w./-]{0,32})?(?:\*{1,3})?"
+    r"[ \t]*[:=](?:\*{1,3})?[ \t]*(?:[bBrRuUfF]{1,2})?"
+)
 _ML_SAME_Q_KEY_RES: dict[tuple[str, bool], re.Pattern[str]] = {
     ('"', True): re.compile(
         _ML_OPT_LOG_PREF + r'\\"(?:[^"\r\n\\]++|\\\\[^\r\n]|\\(?!"))++\\"[ \t]*[:=]'
@@ -232,26 +236,39 @@ def _rewind_unclosed_ml(
     return last_eol, ok_tok
 
 
-def _is_non_tok_line(text: str, line_s: int) -> bool:
-    if line_s >= len(text) or _ML_LOG_ONLY_RE.match(text, line_s) is not None:
-        return True
-    nl = text.find("\n", line_s)
-    seg = text[line_s : (len(text) if nl == -1 else nl)].strip()
-    return not seg or bool(
-        " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
-    )
-
-
-def _ml_cache_hit(
-    text: str, close_cache: list[Any] | None, slot: int, nl_pos: int
-) -> bool:
+def _ml_cache_get(close_cache: list[Any] | None, slot: int, nl_pos: int) -> int | None:
     if close_cache is None or len(close_cache) <= slot or close_cache[slot] is None:
-        return False
+        return None
     c_start, c_end = close_cache[slot]
-    if not (c_start <= nl_pos < c_end):
-        return False
-    nxt_s = nl_pos + (2 if text.startswith("\r\n", nl_pos) else 1)
-    return _is_non_tok_line(text, nxt_s)
+    return int(c_end) if c_start <= nl_pos < c_end else None
+
+
+def _scan_unclosed_prefix(
+    text: str, nl_pos: int, c_end: int, sk: re.Pattern[str], sv: re.Pattern[str], *, is_pem: bool
+) -> int:
+    j, last_eol = nl_pos, nl_pos
+    while (j := j + (2 if text.startswith("\r\n", j) else 1)) < c_end:
+        nl = text.find("\n", j, c_end)
+        eol = c_end if nl == -1 else (nl - 1 if nl > j and text[nl - 1] == "\r" else nl)
+        seg = text[j:eol].strip()
+        if not is_pem and last_eol == nl_pos and (
+            not seg or " " in seg or "\t" in seg or seg[0] in "{["
+        ):
+            return -1
+        lg = _ML_LOG_ONLY_RE.match(text, j) is not None
+        if lg or _ml_hard_break(text, j, sk, sv, is_pem=is_pem, lg=lg):
+            break
+        if not seg:
+            if not is_pem:
+                break
+            last_eol, j = eol, eol
+            continue
+        if not is_pem and (
+            " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
+        ):
+            return -1
+        last_eol, j = eol, eol
+    return last_eol if last_eol > nl_pos else -1
 
 
 def _ml_cache_set(close_cache: list[Any] | None, slot: int, nl_pos: int, safe_stop: int) -> None:
@@ -326,13 +343,11 @@ def _scan_ml_val_end(
     *, edq: bool = False, close_cache: list[Any] | None = None,
 ) -> int:
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
-    slot = 7 + 2 * int(q == "'") + int(edq)
-    if not is_pem and _ml_cache_hit(text, close_cache, slot, nl_pos):
-        return -1
+    slot = 7 + 2 * int(q == "'") + int(edq) + 4 * int(is_pem)
     sk, sv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
+    if (c_end := _ml_cache_get(close_cache, slot, nl_pos)) is not None:
+        return _scan_unclosed_prefix(text, nl_pos, c_end, sk, sv, is_pem=is_pem)
     lim, j, last_eol, safe_stop = len(text), nl_pos, nl_pos, len(text)
-    # [0]=unused, [1]=first_blank_eol, [2]=first_log_eol, [3]=log_streak, [4]=blank_streak,
-    # [5]=all_tok, [6]=tok_log, [7]=tok_blk, [8]=cur_log_s, [9]=cur_blk_s
     st: list[Any] = [0, -1, -1, 0, 0, True, False, False, -1, -1]
     while (j := j + (2 if text.startswith("\r\n", j) else 1)) < lim:
         lg = _ML_LOG_ONLY_RE.match(text, j) is not None
@@ -351,21 +366,19 @@ def _scan_ml_val_end(
             break
         if cnt > 0 and lg and st[3] >= 1:
             safe_stop = min(safe_stop, st[8])
-        elif cnt > 0 and _is_ml_closing_quote(text, line_s, j, cnt, fq, edq=edq, is_log=lg):
+            break
+        if cnt > 0 and _is_ml_closing_quote(text, line_s, j, cnt, fq, edq=edq, is_log=lg):
             return fq + 1
         stop_b = _ml_update_state(text, line_s, j, last_eol, st, is_pem=is_pem, lg=lg)
         last_eol = j
         if stop_b:
             safe_stop = min(safe_stop, st[9])
             break
+    _ml_cache_set(close_cache, slot, nl_pos, safe_stop)
     last_eol, ok_tok = _rewind_unclosed_ml(
         last_eol, st[2], -1 if is_pem else st[1], all_tok=st[5], tok_log=st[6], tok_blk=st[7]
     )
-    if last_eol > nl_pos and (is_pem or ok_tok):
-        return last_eol
-    if not is_pem:
-        _ml_cache_set(close_cache, slot, nl_pos, safe_stop)
-    return -1
+    return last_eol if (last_eol > nl_pos and (is_pem or ok_tok)) else -1
 
 
 def _scan_block_delim_end(
@@ -465,12 +478,32 @@ def _scan_triple_quoted_val(text: str, start: int, tok: str) -> tuple[int, str, 
     )
 
 
+_YAML_SQ_AFTER_RE = re.compile(r"[ \t]*(?:$|[\r\n#,;)}\]])")
+
+
+def _is_yaml_sq_leading_apos(text: str, start: int) -> bool:
+    n = len(text)
+    nl = text.find("\n", start + 3)
+    eol = n if nl == -1 else (nl - 1 if nl > start and text[nl - 1] == "\r" else nl)
+    if "'''" in text[start + 3 : eol]:
+        return False
+    i = start + 1
+    while i < eol:
+        if text[i] == "'":
+            if i + 1 < eol and text[i + 1] == "'":
+                i += 2
+                continue
+            return _YAML_SQ_AFTER_RE.match(text, i + 1) is not None
+        i += 1
+    return False
+
+
 def scan_quoted_val(
     text: str, start: int, *, close_cache: list[Any] | None = None
 ) -> tuple[int, str, str, str]:
     """Scan single-, double-, or triple-quoted KV/header values with multiline recovery."""
     q = text[start]
-    if text.startswith(q * 3, start):
+    if text.startswith(q * 3, start) and not (q == "'" and _is_yaml_sq_leading_apos(text, start)):
         return _scan_triple_quoted_val(text, start, q * 3)
     i, n, bs, cand = start + 1, len(text), 0, -1
     while i < n and text[i] not in ("\r", "\n"):
@@ -480,7 +513,7 @@ def scan_quoted_val(
             continue
         if ch == q:
             if bs % 2 == 0:
-                if q == "'" and i > start + 1 and i + 1 < n and text[i + 1] == "'":
+                if q == "'" and i + 1 < n and text[i + 1] == "'":
                     bs, i = 0, i + 2
                     continue
                 if cand != -1 and _is_opening_kv_quote(text, i, i + 1, q):
@@ -663,30 +696,78 @@ def _next_after_non_key(text: str, q2: int, q: str, *, edq: bool) -> int:
     return q2 if _is_valid_key_open_quote(text, q2 - 1 if edq else q2, q) else q2 + 1
 
 
-def _next_sep_jump(text: str, pos: int, n: int, seps: list[int]) -> int:
-    best = n
-    for idx, ch in ((0, ":"), (1, "="), (2, "#")):
-        p = seps[idx]
-        if p != -1 and p < pos:
-            p = text.find(ch, pos)
-            seps[idx] = p
-        if p != -1 and p < best:
-            best = p
-    if best == n:
-        return n
-    if best == seps[3]:
-        return max(pos, seps[4])
-    b = best
-    while b > pos and text[b - 1] in " \t\u00a0\r\n*":
-        b -= 1
-    seps[3], seps[4] = best, b - 1030
-    return max(pos, seps[4])
+def _quote_bs_ok(text: str, pos: int, *, edq: bool) -> bool:
+    bs, k = 0, pos - 1
+    while k >= 0 and text[k] == "\\":
+        bs, k = bs + 1, k - 1
+    return (bs % 4 == 1) if edq else (bs % 2 == 0)
+
+
+def _next_qkey_close(
+    text: str, scan: int, n: int, seps: list[int], q: str, *, edq: bool
+) -> tuple[int, int]:
+    cur = scan
+    while cur < n:
+        best = n
+        for idx, ch in ((0, ":"), (1, "="), (2, "#")):
+            p = seps[idx]
+            if p != -1 and p < cur:
+                p = text.find(ch, cur)
+                seps[idx] = p
+            if p != -1 and p < best:
+                best = p
+        if best == n:
+            return -1, n
+        b = best
+        while b > cur and text[b - 1] in " \t\u00a0\r\n*":
+            b -= 1
+        if (
+            b > cur and text[b - 1] == q
+            and (not edq or (b >= 2 and text[b - 2] == "\\"))
+            and _quote_bs_ok(text, b - 1, edq=edq)
+        ):
+            return b - 1, best
+        cur = best + 1
+    return -1, n
+
+
+def _find_q1_for_q2(text: str, line_lo: int, q2: int, q: str, *, edq: bool) -> int:
+    if q == "'" and not edq and "''" in text[line_lo:q2]:
+        cur = line_lo
+        while cur < q2:
+            q1, _ = _find_unesc_quote(text, cur, q2, q, edq=False, stop_nl=False)
+            if q1 == -1:
+                return -1
+            if not _is_valid_key_open_quote(text, q1, q):
+                cur = q1 + 1
+                continue
+            end_q, _ = _find_unesc_quote(
+                text, q1 + 1, q2 + 1, q, edq=False, stop_nl=True, allow_doubled=True
+            )
+            if end_q in (q2, -1):
+                return q1 if end_q == q2 else -1
+            cur = _next_after_non_key(text, end_q, q, edq=False)
+        return -1
+    cur = q2
+    while cur > line_lo:
+        j = text.rfind(q, line_lo, cur)
+        if j == -1:
+            return -1
+        if _quote_bs_ok(text, j, edq=edq):
+            return j
+        cur = j
+    return -1
 
 
 def _match_qkey_sep(text: str, q2: int, n: int) -> re.Match[str] | None:
     if q2 + 1 >= n or text[q2 + 1] not in ":=#* \t\u00a0\r\n":
         return None
     return _QUOTED_KEY_SEP_RE.match(text, q2 + 1)
+
+
+def _decode_matched_qkey(text: str, q1: int, q2: int, q: str, *, edq: bool) -> str:
+    raw = text[q1 + 1 : (q2 - 1 if edq else q2)]
+    return _decode_quoted_key(raw, unescape_sq=(q == "'" and not edq)) if len(raw) >= 2 else ""
 
 
 def _scrub_quoted_key_pass(
@@ -697,34 +778,31 @@ def _scrub_quoted_key_pass(
     is_mac: Callable[[str], bool], is_sn: Callable[[str], bool],
     safe_vals: frozenset[str], safe_hdr_vals: frozenset[str],
 ) -> str:
-    n, i, emitted, kq = len(text), 0, 0, (f"\\{q}" if edq else q)
+    n, pos, scan, emitted, kq = len(text), 0, 0, 0, (f"\\{q}" if edq else q)
     close_cache: list[Any] = [None, None, None, None, None]
     out: list[str] = []
-    seps = [-2, -2, -2, -1, -1]
-    while (i := _next_sep_jump(text, i, n, seps)) < n:
-        q1, _ = _find_unesc_quote(text, i, n, q, edq=edq, stop_nl=False)
-        if q1 == -1:
-            break
-        if not _is_valid_key_open_quote(text, q1 - 1 if edq else q1, q):
-            i = q1 + 1
-            continue
-        q2, stop = _find_unesc_quote(
-            text, q1 + 1, min(n, q1 + 1028), q, edq=edq, stop_nl=True,
-            allow_doubled=(q == "'" and not edq),
-        )
+    seps, min_span = [-2, -2, -2], (4 if edq else 3)
+    while scan < n:
+        q2, best = _next_qkey_close(text, scan, n, seps, q, edq=edq)
         if q2 == -1:
-            i = (stop + 1) if (stop < n and text[stop] in ("\r", "\n")) else max(q1 + 1, stop)
+            break
+        lo = max(pos, q2 - 1028)
+        line_lo = max(lo, text.rfind("\n", lo, q2) + 1, text.rfind("\r", lo, q2) + 1)
+        q1 = _find_q1_for_q2(text, line_lo, q2, q, edq=edq)
+        if (
+            q1 == -1 or (q2 - q1) < min_span
+            or not _is_valid_key_open_quote(text, q1 - 1 if edq else q1, q)
+            or (sm := _match_qkey_sep(text, q2, n)) is None
+        ):
+            scan = best + 1
             continue
-        sm = _match_qkey_sep(text, q2, n)
-        raw_body = text[q1 + 1 : (q2 - 1 if edq else q2)] if sm is not None else ""
-        dec = _decode_quoted_key(raw_body, unescape_sq=(q == "'" and not edq)) if raw_body else ""
-        if sm is None or not dec or not _key_matches_policy(
+        dec = _decode_matched_qkey(text, q1, q2, q, edq=edq)
+        if not dec or not _key_matches_policy(
             dec, sm.group(1), is_secret=is_secret, is_mac=is_mac, is_sn=is_sn
         ):
-            i = _next_after_non_key(text, q2, q, edq=edq)
+            pos = scan = sm.end()
             continue
-        nk = norm_key(dec)
-        val_start, is_hdr = sm.end(), ("authorization" in nk or "cookie" in nk)
+        val_start, is_hdr = sm.end(), ("authorization" in (nk := norm_key(dec)) or "cookie" in nk)
         res = _scrub_quoted_val_at(
             text, val_start, key_pos=q1 - 1 if edq else q1, kq=kq,
             crossed_nl="\n" in text[q2 + 1 : val_start], quoted_only=quoted_only,
@@ -732,10 +810,10 @@ def _scrub_quoted_key_pass(
             safe_vals=safe_vals, safe_hdr_vals=safe_hdr_vals, close_cache=close_cache,
         )
         if res is None:
-            i = val_start
+            pos = scan = val_start
             continue
         out.extend((text[emitted:val_start], res[1]))
-        i = emitted = res[0]
+        pos = scan = emitted = res[0]
     return text if not out else "".join((*out, text[emitted:]))
 
 
@@ -765,15 +843,14 @@ def scrub_quoted_keys(
     return cleaned
 
 
-_SEP_SCAN_RE = re.compile(r"[:=#](?:\*{1,3}[ \t\u00a0]*(?:\r?\n[ \t]*)?|\s*)")
-_KEY_END_CHARS: frozenset[str] = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/*"
+_SEP_SCAN_RE = re.compile(
+    r"(?<=[\w./*-])[ \t\u00a0]*+([:=#])(?:\*{1,3}[ \t\u00a0]*(?:\r?\n[ \t]*)?|\s*)"
 )
 
 
 def search_prefix_near_sep(
     text: str, prefix_re: re.Pattern[str], cursor: int,
-    *, hint_re: re.Pattern[str] | None = None,
+    *, hint_re: re.Pattern[str] | None = None, skip_redacted: bool = False,
 ) -> re.Match[str] | None:
     """Find next prefix_re match covering the current [:=#] separator in strict O(N) time."""
     n = len(text)
@@ -781,15 +858,18 @@ def search_prefix_near_sep(
         return prefix_re.search(text, cursor)
     pos, floor = cursor, cursor
     while pos < n and (sm := _SEP_SCAN_RE.search(text, pos)) is not None:
+        if (
+            skip_redacted
+            and "\n" not in text[sm.start(1) : sm.end()]
+            and text.startswith(('"[REDACTED]"', "'[REDACTED]'"), sm.end())
+        ):
+            pos = floor = sm.end() + 12
+            continue
         key_end = sm.start()
-        while key_end > floor and text[key_end - 1].isspace():
-            key_end -= 1
         line_s = text.rfind("\n", max(floor, key_end - 192), key_end) + 1
         win_lo = max(floor, line_s)
-        if (
-            key_end - win_lo >= 2
-            and (text[key_end - 1] in _KEY_END_CHARS or text[key_end - 1].isalnum())
-            and (hint_re is None or hint_re.search(text, win_lo, key_end) is not None)
+        if key_end - win_lo >= 2 and (
+            hint_re is None or hint_re.search(text, win_lo, key_end) is not None
         ):
             end_lim = min(n, sm.end() + 16)
             if sm.end() < n and text[sm.end()] in "|>":
@@ -798,25 +878,25 @@ def search_prefix_near_sep(
                     j += 1
                 end_lim = min(n, j + 4)
             m = prefix_re.search(text, win_lo, end_lim)
-            if m is not None and m.start() <= sm.start() < m.end() <= sm.end():
+            if m is not None and m.start() <= sm.start(1) < m.end() <= sm.end():
                 return m
         pos = floor = sm.end()
     return None
 
 
 def check_json_depth(obj: Any, *, max_depth: int = 32) -> None:
-    """Reject deeply nested decoded JSON structures iteratively (zero recursion)."""
-    stack: list[tuple[Any, int]] = [(obj, 0)]
+    """Reject deeply nested decoded JSON structures iteratively (1-based depth, zero recursion)."""
+    stack: list[tuple[Any, int]] = [(obj, 1)]
     while stack:
         cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON exceeds maximum nesting depth of {max_depth}")
         if isinstance(cur, dict):
-            if depth >= max_depth:
-                raise ValueError("JSON nesting depth exceeded")
-            stack.extend((v, depth + 1) for v in cur.values() if isinstance(v, (dict, list)))
-        elif isinstance(cur, list):
-            if depth >= max_depth:
-                raise ValueError("JSON nesting depth exceeded")
-            stack.extend((v, depth + 1) for v in cur if isinstance(v, (dict, list)))
+            stack.extend(
+                (v, depth + 1) for v in cur.values() if isinstance(v, (dict, list, tuple))
+            )
+        elif isinstance(cur, (list, tuple)):
+            stack.extend((v, depth + 1) for v in cur if isinstance(v, (dict, list, tuple)))
 
 
 ACTIVE_ENV_SKIP = _ACTIVE_ENV_SKIP

@@ -187,19 +187,20 @@ _WASAPI_ENDPOINT_RE = re.compile(
     r"\{[0-9.]+\}\.\{[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}",
     re.IGNORECASE,
 )
-_IPV6_ZONE_CHAR = r"(?:[A-Za-z0-9_~-]|%[0-9A-Fa-f]{2})"
+_IPV6_ZONE_CHAR = r"(?:[\w~-]|%[0-9A-Fa-f]{2})"
 _IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
+_IPV6_END_GUARD = (
+    r"(?::[0-6]\d{4})?(?![A-Za-z0-9_]|::|:[0-9A-Fa-f]{1,4}(?![A-Za-z0-9_])|\.[0-9A-Fa-f])"
+)
 _IPV6_CANDIDATE_FAST_RE = re.compile(
     rf"(?<![A-Za-z0-9_])({_IPV6_BODY}"
-    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
-    r"(?![A-Za-z0-9_~-])|(?::[1-6]\d{4})?(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+(?![\w~-])|{_IPV6_END_GUARD}))"
 )
 _IPV6_CANDIDATE_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})({_IPV6_BODY}"
-    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
-    r"(?![A-Za-z0-9_~-])|(?::[1-6]\d{4})?(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+(?![\w~-])|{_IPV6_END_GUARD}))"
 )
 _JSON_ESC_MARKERS: tuple[str, ...] = ("\\n", "\\r", "\\t", "\\f", "\\b", "\\u")
 
@@ -289,11 +290,14 @@ def _scrub_home_dir(text: str) -> str:
 
 
 def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | None:
+    tail_s = f"{tail}@"
+    if "://" in tail:
+        tail_s = _URL_CREDS_RE.sub(_scrub_url_creds_repl, tail_s)
     if "@" in before:
         if _ub.STRICT_HOST_RE.fullmatch(h := before.rsplit("@", 1)[1]) is not None:
-            return f"{match.group(1)}<redacted>@{h}{tail}@"
+            return f"{match.group(1)}<redacted>@{h}{tail_s}"
     elif _ub.STRICT_HOST_RE.fullmatch(before) is not None:
-        return match.group(0)
+        return f"{match.group(1)}{before}{tail_s}"
     return None
 
 
@@ -303,16 +307,16 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res := _split_url_creds_at(match, body[: em.start()], body[em.start() :])
     ) is not None:
         return res
+    if ">" in body and _ub.is_angle_url_ctx(s, p):
+        gt = body.find(">")
+        if (res := _split_url_creds_at(match, body[:gt], body[gt:])) is not None:
+            return res
     if (
         hres := _ub.split_html_url_creds(
             match.group(1), body, match.group(0), s[match.end() : match.end() + 260]
         )
     ) is not None:
         return hres
-    if ">" in body and _ub.is_angle_url_ctx(s, p):
-        gt = body.find(">")
-        if (res := _split_url_creds_at(match, body[:gt], body[gt:])) is not None:
-            return res
     scan_end, lim = match.end(), min(len(s), match.end() + 128)
     while scan_end < lim and not s[scan_end].isspace():
         scan_end += 1
@@ -332,7 +336,9 @@ def _scrub_prefix_values(
     cursor, n, close_cache = 0, len(text), [None, None, None, None, None]
     while cursor < n:
         m = (
-            _sv.search_prefix_near_sep(text, prefix_re, cursor, hint_re=hint_re)
+            _sv.search_prefix_near_sep(
+                text, prefix_re, cursor, hint_re=hint_re, skip_redacted=True
+            )
             if use_sep_scan else prefix_re.search(text, cursor)
         )
         if m is None:
@@ -835,7 +841,10 @@ def _scrub_secrets_and_net(c: str) -> str:
                 c, _KV_PREFIX_RE, quoted_only=False, hint_re=_HAS_KV_KEY_HINT_RE
             )
     c = _scrub_ipv6(c)
-    c = _INLINE_MAC_RE.sub("<mac>", c) if (":" in c or "-" in c) else c
+    if ":" in c or "-" in c:
+        c = _INLINE_MAC_RE.sub("<mac>", c)
+        if ":<mac>" in c or "<mac>:" in c:
+            c = _scrub_ipv6(c)
     if "." in c:
         c = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, _DOT_MAC_RE.sub("<mac>", c))
     return _scrub_active_env_tokens(c)

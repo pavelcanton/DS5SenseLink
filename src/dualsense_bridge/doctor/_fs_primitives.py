@@ -551,26 +551,11 @@ def _scrub_clean_single_url(
     )
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
-    if sep and "<" in authority and "@" in path_part and not (
-        "@" in authority
-        and "<" not in (ah := authority.rsplit("@", 1)[1])
-        and ">" not in ah
-        and not _ub.has_unmatched_close_tag(path_part.rpartition("@")[0])
-    ):
-        at_idx = rest.find("@", len(authority) + 1)
-        while at_idx != -1:
-            sl_idx = rest.find("/", at_idx + 1)
-            hp = rest[at_idx + 1 : (len(rest) if sl_idx == -1 else sl_idx)]
-            tail_after = "" if sl_idx == -1 else rest[sl_idx + 1 :]
-            if (
-                "<" not in hp and ">" not in hp and "@" not in hp
-                and not _ub.has_unmatched_close_tag(tail_after.rpartition("@")[0])
-            ):
-                authority, sep, path_part = (
-                    (rest, "", "") if sl_idx == -1 else (rest[:sl_idx], "/", rest[sl_idx + 1 :])
-                )
-                break
-            at_idx = rest.find("@", at_idx + 1)
+    if sep and "<" in authority and "@" in rest and (hit := _ub.find_html_url_host_at(rest)):
+        sl_idx = hit[1]
+        authority, sep, path_part = (
+            (rest, "", "") if sl_idx == -1 else (rest[:sl_idx], "/", rest[sl_idx + 1 :])
+        )
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
         path_part = path_part.split("&", 1)[0]
     if "://" in path_part and "@" in path_part:

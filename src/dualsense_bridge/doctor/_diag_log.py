@@ -35,6 +35,7 @@ from dualsense_bridge.doctor._fs_primitives import (
     _verify_open_handle_path,
 )
 from dualsense_bridge.doctor._scrub import scrub_diag_value, scrub_pii_text
+from dualsense_bridge.doctor._scrub_core.values import check_json_depth as _check_json_depth
 from dualsense_bridge.paths import is_symlink_or_reparse_point, user_data_dir
 
 DIAG_LOG_RING_SIZE: int = 200
@@ -65,23 +66,6 @@ def _has_reparse_ancestor(path: pathlib.Path) -> bool:
     if not raw or "\x00" in raw or raw.replace("\\", "/").startswith(("//", "/??/")):
         return True
     return _has_symlink_or_junction_ancestor(path)
-
-
-def _check_json_depth(value: Any, *, max_depth: int = 16) -> None:
-    stack: list[tuple[Any, int]] = [(value, 1)]
-    while stack:
-        item, depth = stack.pop()
-        if depth > max_depth:
-            raise ValueError(f"JSON exceeds maximum nesting depth of {max_depth}")
-        if isinstance(item, dict):
-            children: Any = item.values()
-        elif isinstance(item, (list, tuple)):
-            children = item
-        else:
-            continue
-        for child in children:
-            if isinstance(child, (dict, list, tuple)):
-                stack.append((child, depth + 1))
 
 
 _SHARED_READ_K32: Any | None = None

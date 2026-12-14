@@ -215,7 +215,9 @@ def _looks_like_json_open(text: str, start: int) -> tuple[bool, int]:
     )
 
 
-_JSON_OPEN_SQ_RUN_RE, _JSON_CLOSE_SQ_RUN_RE = re.compile(r"\[{34,}"), re.compile(r"\]{2,}")
+_JSON_OPEN_SQ_RUN_RE, _JSON_CLOSE_SQ_RUN_RE, _JSON_STR_EVENT_RE = (
+    re.compile(r"\[{34,}"), re.compile(r"\]{2,}"), re.compile(r'["\\{\[\r\n]')
+)
 _LOG_LINE_START_RE = re.compile(
     r"(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}"
     r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|-]))"
@@ -262,31 +264,32 @@ def _scan_json_str_body(
     text: str, start: int, *, allow_nl: bool = True
 ) -> tuple[int, int, int, bool]:
     """Scan JSON string body; returns (next_i, first_open, last_open, closed)."""
-    lim, i, esc, first_op, last_op = min(len(text), start + _JSON_MAX_BYTES), start, False, -1, -1
-    while i < lim:
-        ch = text[i]
-        if ch in "\r\n":
-            nxt_i = i + (2 if text.startswith("\r\n", i) else 1)
+    lim, i, first_op, last_op = min(len(text), start + _JSON_MAX_BYTES), start, -1, -1
+    while (m := _JSON_STR_EVENT_RE.search(text, i, lim)) is not None:
+        p, ch = m.start(), m.group(0)
+        if ch == '"':
+            return p + 1, first_op, last_op, True
+        if ch == "\\":
+            i = (p + 2) if (p + 1 < lim and text[p + 1] in '"\\') else (p + 1)
+        elif ch in "{[":
+            first_op, last_op, i = (p if first_op == -1 else first_op), p, p + 1
+        else:
+            nxt_i = p + (2 if text.startswith("\r\n", p) else 1)
             if not allow_nl or (nxt_i < lim and _LOG_LINE_START_RE.match(text, nxt_i) is not None):
-                return i, first_op, last_op, False
-            esc, i = False, nxt_i
-            continue
-        if ch in "{[":
-            first_op, last_op = (i if first_op == -1 else first_op), i
-        if not esc and ch == '"':
-            return i + 1, first_op, last_op, True
-        esc, i = (not esc) and ch == "\\", i + 1
-    return i, first_op, last_op, False
+                return p, first_op, last_op, False
+            i = nxt_i
+    return lim, first_op, last_op, False
 
 
 def _seek_json_root(text: str, i: int, stack: _JStack) -> tuple[int, str]:
-    if (ch := text[i]) not in "{[":
-        return i + 1, ""
-    ok, ws_end = _looks_like_json_open(text, i)
-    if ok:
-        stack.append((_CLOSE_FOR[ch], i, [], 0, False, 1))
-        return i + 1, ch
-    return (ws_end if ws_end > i else i + 1), ""
+    p1, p2 = text.find("{", i), text.find("[", i)
+    if (j := p2 if p1 == -1 else (p1 if p2 == -1 else min(p1, p2))) == -1:
+        return len(text), ""
+    ok, ws_end = _looks_like_json_open(text, j)
+    if not ok:
+        return (ws_end if ws_end > j else j + 1), ""
+    stack.append((_CLOSE_FOR[text[j]], j, [], 0, False, 1))
+    return j + 1, text[j]
 
 
 def _push_json_open(text: str, i: int, stack: _JStack) -> int:
@@ -925,9 +928,7 @@ def _scan_crossed_nl_yaml(
     if text[ls:val_start].strip(" \t"):
         return False, None
     if _ys.is_yaml_dash_item(text, val_start):
-        if quoted_only:
-            return True, None
-        return True, _ys.scan_yaml_list(
+        return True, None if quoted_only else _ys.scan_yaml_list(
             text, val_start, val_start, val_start - ls, close_cache=close_cache
         )
     if _ys.YAML_CHILD_KV_RE.match(text, val_start) is not None:
@@ -951,11 +952,9 @@ def scan_prefix_value(
         if handled:
             return yres
     if text.startswith(('\\"', "\\'"), val_start) or (val_start < n and text[val_start] in "\"'"):
-        res = (
-            _sv.scan_edq_val(text, val_start, text[val_start + 1], close_cache=close_cache)
-            if text.startswith(('\\"', "\\'"), val_start)
-            else _sv.scan_quoted_val(text, val_start, close_cache=close_cache)
-        )
+        is_edq = text.startswith(('\\"', "\\'"), val_start)
+        res = (_sv.scan_edq_val(text, val_start, text[val_start + 1], close_cache=close_cache)
+               if is_edq else _sv.scan_quoted_val(text, val_start, close_cache=close_cache))
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if (plen := _sv.match_py_str_prefix(text, val_start)) > 0:
         res = _scan_py_str_val(text, val_start, plen, close_cache=close_cache)

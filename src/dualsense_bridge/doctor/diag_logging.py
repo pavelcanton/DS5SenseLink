@@ -76,7 +76,7 @@ def format_doctor_support_bundle_json(report: Any, *, app_version: str) -> str:
     bundle = build_support_bundle(
         report, app_version=app_version, os_build=int(getattr(report, "os_build", 0))
     )
-    return json.dumps(bundle, indent=2, ensure_ascii=True)
+    return json.dumps(bundle, indent=2, ensure_ascii=True, allow_nan=False)
 
 
 def write_support_bundle_file(
@@ -86,7 +86,9 @@ def write_support_bundle_file(
     logs_dir = _ensure_safe_logs_dir(data_dir)
     dest = logs_dir / "dualsense-support-bundle.json"
     safe = scrub_diag_value(dict(bundle))
-    _atomic_write_safe_text(dest, json.dumps(safe, indent=2, ensure_ascii=True) + "\n")
+    _atomic_write_safe_text(
+        dest, json.dumps(safe, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    )
     return dest
 
 
