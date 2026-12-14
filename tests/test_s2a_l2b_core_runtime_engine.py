@@ -475,13 +475,38 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
     eng_gp._policy.sync_foreground_game("fps_demo.exe", gm, connection_mode="usb", now=1.0)
     assert eng_gp._arbiter.resolve().active_source == "GAME_PROFILE"
     updated_fps = ProfileConfigModel(
-        id="fps_shooter", name="Updated FPS", lightbar_rgb=(77, 88, 99)
+        id="fps_shooter",
+        name="Updated FPS",
+        lightbar_rgb=(77, 88, 99),
+        haptics_dsp={"haptics_gain": 2.15},
+        led_mode="battery",
+        trigger_detents={"enabled": True},
+        reactive_triggers={"enabled": True},
     ).model_dump(mode="json")
     svc_gp.import_bundle(
         {"schema_version": 1, "kind": _cb.BACKUP_KIND, "profiles": [updated_fps]},
         mode="merge", dry_run=False,
     )
     assert eng_gp._arbiter.resolve().command.lightbar_rgb == (77, 88, 99)
+    assert eng_gp.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(2.15)
+    assert eng_gp._fw2.get_led_effects_status()["config"]["mode"] == "battery"
+    assert eng_gp._fw3.get_trigger_detents_status()["config"]["enabled"] is True
+    assert eng_gp.get_reactive_triggers_status()["config"]["enabled"] is True
+
+    # Unrelated ignored_exes merge must preserve active GAME_PROFILE behavioral overrides
+    svc_gp.import_bundle(
+        {
+            "schema_version": 1,
+            "kind": _cb.BACKUP_KIND,
+            "easy_prefs": {"ignored_exes": ["notepad.exe"]},
+        },
+        mode="merge",
+        dry_run=False,
+    )
+    assert eng_gp.get_snapshot()["audio"]["haptics_config"]["haptics_gain"] == pytest.approx(2.15)
+    assert eng_gp._fw2.get_led_effects_status()["config"]["mode"] == "battery"
+    assert eng_gp._fw3.get_trigger_detents_status()["config"]["enabled"] is True
+    assert eng_gp.get_reactive_triggers_status()["config"]["enabled"] is True
 
     # (4c) Merge against malformed easy_prefs.json (bare string / int) never splits chars or crashes
     eng_m, _ = _make_engine(tmp_path / "b2_mal")
@@ -1317,7 +1342,9 @@ def test_concurrency_028_config_backup_serialization_and_concurrent_delete_tocto
 # CONCURRENCY-029: start_live_haptics concurrent yield/hotplug & queued channel test cancel
 # =====================================================================
 @pytest.mark.unit
-def test_concurrency_029_engine_audio_disconnected_start_and_queued_channel_cancel() -> None:
+def test_concurrency_029_engine_audio_disconnected_start_and_queued_channel_cancel(
+    tmp_path: pathlib.Path,
+) -> None:
     coord = _ea.EngineAudioCoordinator()
     tx = _FakePhysicalTransport("usb", connected=False)
     yielding = [False]
@@ -1409,6 +1436,38 @@ def test_concurrency_029_engine_audio_disconnected_start_and_queued_channel_canc
         assert st_reconn.pause_reason == "native_usb_yield"
     finally:
         real_w.stop()
+
+    # Engine-level mid-start manual_pause must preserve exact pause_reason='manual_pause'
+    eng_mp = DualSenseWorkbenchEngine(
+        _FakePhysicalTransport("usb", connected=False),
+        profile_dir=tmp_path / "c29_mp",
+        explicit_mock=False,
+    )
+    real_w2 = eng_mp._live_haptics
+    orig_start2 = real_w2.start
+
+    def _start_then_manual_pause(**kw: Any) -> LiveHapticsStatus:
+        res_st = orig_start2(**kw)
+        eng_mp._policy.set_manual_pause(True, connection_mode="usb")
+        return res_st
+
+    eng_mp._live_haptics = cast(
+        Any,
+        SimpleNamespace(
+            set_headphones_connected=real_w2.set_headphones_connected,
+            get_status=real_w2.get_status,
+            set_paused=real_w2.set_paused,
+            reconfigure_transport=real_w2.reconfigure_transport,
+            start=_start_then_manual_pause,
+            stop=real_w2.stop,
+        ),
+    )
+    try:
+        st_mp = _pe.start_engine_live_haptics_unlocked(eng_mp, "auto")
+        assert st_mp.paused is True
+        assert st_mp.pause_reason == "manual_pause"
+    finally:
+        real_w2.stop()
 
     # M10B-12: queued run_channel_test aborts when cancel_active_burst() arrives while waiting
     coord2 = _ea.EngineAudioCoordinator()

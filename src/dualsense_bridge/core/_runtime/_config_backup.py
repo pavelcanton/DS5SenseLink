@@ -461,9 +461,12 @@ class ConfigBackupService:
             and (mode == "replace" or ag_pid.casefold() in incoming_folded)
         ):
             with contextlib.suppress(KeyError, OSError, RuntimeError, ValueError):
-                tx_mode = pol.effective_connection_mode(getattr(self._engine, "_transport", None))
-                pol.apply_yield_and_game_layer(ag, connection_mode=tx_mode, now=None)
-                sync_effective_profile_overrides(self._engine)
+                with getattr(pol, "lock", contextlib.nullcontext()):
+                    tx_mode = pol.effective_connection_mode(
+                        getattr(self._engine, "_transport", None)
+                    )
+                    pol.apply_yield_and_game_layer(ag, connection_mode=tx_mode, now=None)
+                    sync_effective_profile_overrides(self._engine)
                 if callable(flush := getattr(self._engine, "flush_output", None)):
                     flush(note="backup_game_profile")
 
@@ -481,6 +484,13 @@ class ConfigBackupService:
                 kw["force_profile_games"] = store.get_force_profile_games()
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._engine.set_connection_policy(**kw)
+        if "dismissed_mod_suggestions" in easy or mode == "replace":
+            chains = getattr(self._engine, "_auto_chains", None)
+            if chains is not None and hasattr(chains, "_dismissed_mod_suggestions"):
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    fresh_dismissed = set(store.get_dismissed_mod_suggestions())
+                    with getattr(chains, "_lock", contextlib.nullcontext()):
+                        chains._dismissed_mod_suggestions = fresh_dismissed
         if isinstance(easy.get("easy_mode"), dict):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 ctrl = self._engine.get_easy_controller()
@@ -526,6 +536,11 @@ class ConfigBackupService:
             store._write_doc_locked(doc, is_corrupt=is_corrupt)
         self._hydrate_live_easy_prefs(easy, mode)
 
+    def _sync_active_profile_locked(self) -> None:
+        pol = getattr(self._engine, "_policy", None)
+        with getattr(pol, "lock", contextlib.nullcontext()):
+            sync_effective_profile_overrides(self._engine)
+
     def _apply_pro_settings(self, pro: dict[str, Any], mode: BackupImportMode) -> None:
         store = resolve_engine_settings_store(self._engine)
         if mode == "replace":
@@ -535,15 +550,18 @@ class ConfigBackupService:
             }
             store.save_snapshot(full, preserve_extras=False)
             apply_pro_settings_live(self._engine, full)
+            self._sync_active_profile_locked()
             return
         if not pro:
             cur_id = getattr(self._engine, "default_profile_id", None)
             if isinstance(cur_id, str) and cur_id:
                 apply_pro_settings_live(self._engine, {"default_profile_id": cur_id})
+            self._sync_active_profile_locked()
             return
         merged = {**store.load(), **{k: v for k, v in pro.items() if k != "schema_version"}}
         store.save_snapshot(merged, preserve_extras=True)
         apply_pro_settings_live(self._engine, merged)
+        self._sync_active_profile_locked()
 
     def _capture_rollback_state(self, *, mode: BackupImportMode) -> dict[str, Any]:
         pro_store = resolve_engine_settings_store(self._engine)
@@ -598,6 +616,7 @@ class ConfigBackupService:
                 pro_store.restore_raw_files(main_raw, bak_raw)
         with contextlib.suppress(OSError, ValueError, RuntimeError):
             apply_pro_settings_live(self._engine, snap["pro_live"])
+            self._sync_active_profile_locked()
         if not snap.get("easy_corrupt"):
             easy_store = self._engine.get_easy_prefs_store()
             with contextlib.suppress(OSError, ValueError, RuntimeError):

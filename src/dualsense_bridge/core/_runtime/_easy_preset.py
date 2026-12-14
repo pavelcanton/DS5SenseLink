@@ -216,12 +216,15 @@ class EasyPresetController:
         ):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 upd({"chords_enabled": chords})
-        yg = doc.get("direct_hid_yield_games")
-        if isinstance(yg, list) and (yg or clear_missing_yield) and callable(
-            sp := getattr(self._engine, "set_connection_policy", None)
-        ):
+        yg, fg = doc.get("direct_hid_yield_games"), doc.get("force_profile_games")
+        kw: dict[str, Any] = {}
+        if isinstance(yg, list) and (yg or clear_missing_yield):
+            kw["direct_hid_yield_games"] = frozenset(str(g) for g in yg)
+        if isinstance(fg, list) and (fg or clear_missing_yield):
+            kw["force_profile_games"] = frozenset(str(g) for g in fg)
+        if kw and callable(sp := getattr(self._engine, "set_connection_policy", None)):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                sp(direct_hid_yield_games=frozenset(str(g) for g in yg))
+                sp(**kw)
         if isinstance(em := doc.get("easy_mode"), dict):
             self._apply_hydrated_easy_mode(em, is_rehydrate=is_rehydrate)
     def _persist_state(
