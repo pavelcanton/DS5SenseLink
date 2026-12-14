@@ -336,7 +336,8 @@ def _snapshot_and_swap_v1_locked(
         plan, backup_copy_fn=_backup_existing_target, write_json=write_json, is_sym=is_sym
     )
     rmtree_fn(backup_dir)
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(FileNotFoundError):
+        _make_writable(v1_marker)
         v1_marker.unlink()
     return snap_rels, eff_staging, True
 
@@ -865,14 +866,22 @@ def _restore_peer_snapshots_locked(
                 f"Missing or unsafe install_manifest.json in peer snapshot {safe_peer!r}"
             )
         live_peer_dir = _safe_child_dir(installer._backup_root, safe_peer, "backup")
-        if not live_peer_dir.exists():
+        peer_flag = tx_dir / f"restoring_peer_{safe_peer}.flag"
+        if is_sym(peer_flag):
+            raise ValueError(f"Refusing symlink/junction peer marker for {safe_peer!r}")
+        if not live_peer_dir.exists() and not peer_flag.exists():
             continue
-        rmtree_fn(live_peer_dir)
+        peer_flag.write_text(safe_peer, encoding="utf-8")
+        if live_peer_dir.exists():
+            rmtree_fn(live_peer_dir)
         _copy_regular_tree_safe(
             peer_snap, live_peer_dir, exclude_root_names=("install_manifest.json",)
         )
         mf_rel = pathlib.Path("install_manifest.json")
         _atomic_restore_backup_file(peer_mf, live_peer_dir, mf_rel, live_peer_dir / mf_rel)
+        with contextlib.suppress(FileNotFoundError):
+            _make_writable(peer_flag)
+            peer_flag.unlink()
 
 
 def restore_update_snapshot_locked(
@@ -899,6 +908,7 @@ def restore_update_snapshot_locked(
         if not v1_marker.exists():
             _rollback_live_v2_state_locked(safe_id, backup_dir, safe_target, is_sym)
         rmtree_fn(backup_dir)
+    v1_marker.write_text(safe_id, encoding="utf-8")
     _restore_peer_snapshots_locked(installer, tx_dir, tx_resolved, is_sym, rmtree_fn)
     _copy_regular_tree_safe(old_backup, backup_dir, exclude_root_names=("install_manifest.json",))
     _restore_staging_only_locked(installer, safe_id, tx_dir, had_staging)

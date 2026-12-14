@@ -319,6 +319,38 @@ def test_bug_001_non_lifo_overlapping_update_and_reinstall_handoff(
     health_d = inst_d.verify_installed_health("mod_b")
     assert len(health_d) == 1 and health_d[0].healthy is True
 
+    # Case E: Retry-idempotency when Attempt 1 restore fails after copying old_backup
+    game_e = tmp_path / "game_e"
+    game_e.mkdir()
+    (game_e / "shared.dll").write_bytes(b"VANILLA_E0")
+    st_e, bk_e = tmp_path / "st_e", tmp_path / "bk_e"
+    inst_e = ModInstaller(staging_root=st_e, backup_root=bk_e)
+    inst_e.stage_local_zip(
+        "mod_a", "a1.zip", _make_zip_bytes({"shared.dll": b"A1_E", "a_only.dll": b"A1_ONLY_E"})
+    )
+    inst_e.stage_local_zip("mod_b", "b1.zip", _make_zip_bytes({"shared.dll": b"MOD_B_LIVE_E"}))
+    inst_e.install_staged_zip("mod_a", game_e, version="1.0", game_id="rdr2")
+    inst_e.install_staged_zip("mod_b", game_e, version="1.0", game_id="rdr2")
+    (game_e / "collide_dir").mkdir()
+    inst_e.stage_local_zip(
+        "mod_a", "a2.zip", _make_zip_bytes({"shared.dll": b"A2_E", "collide_dir": b"BAD"})
+    )
+    # Lock staged a2.zip with FILE_SHARE_READ so Attempt 1 fails in _restore_staging_only
+    h_st = k32.CreateFileW(
+        str(st_e / "mod_a" / "a2.zip"), _GENERIC_READ, 1, None, _OPEN_EXISTING,
+        _FILE_ATTRIBUTE_NORMAL, None,
+    )
+    assert h_st is not None and h_st != _INVALID_HANDLE_VALUE
+    try:
+        with pytest.raises(ValueError, match="directory"):
+            asyncio.run(inst_e.atomic_reinstall_staged_zip("mod_a", game_e, version="2.0"))
+    finally:
+        k32.CloseHandle(h_st)
+    restarted_e = ModInstaller(staging_root=st_e, backup_root=bk_e)
+    assert (game_e / "shared.dll").read_bytes() == b"MOD_B_LIVE_E"
+    assert (game_e / "a_only.dll").read_bytes() == b"A1_ONLY_E"
+    assert sorted(m["mod_id"] for m in restarted_e.list_installed()) == ["mod_a", "mod_b"]
+
 
 # =============================================================================
 # BUG-002: restore_update_snapshot_locked restores v2 backups before deleting backup_dir
