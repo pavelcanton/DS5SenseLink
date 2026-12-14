@@ -415,6 +415,8 @@ def test_win32_timer_sync_and_context_managers(monkeypatch: pytest.MonkeyPatch) 
         assert _wt.sync_high_res_timer_1ms(True, held=False) is True
         assert _wt._TIMER_REFCOUNT == 1
         assert _wt.sync_high_res_timer_1ms(enabled=False) is False
+        assert _wt._TIMER_REFCOUNT == 1
+        assert _wt.sync_high_res_timer_1ms(False, held=True) is False
         assert _wt._TIMER_REFCOUNT == 0
 
         with _wt._high_res_timer_scope(1, _dll_loader=_loader) as ok1:

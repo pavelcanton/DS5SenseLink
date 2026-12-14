@@ -572,7 +572,11 @@ class Win32WasapiDualSenseRender:
             period = _try_init_wasapi_client3(cur, WASAPI_RENDER_FLAGS, mix_ptr_val)
             if period is not None:
                 try:
-                    evt = self._attach_render_event(cur, k32)
+                    evt = (
+                        self._attach_render_event(cur)
+                        if k32 is None
+                        else self._attach_render_event(cur, k32)
+                    )
                     owned = None
                     return cur, evt, period, True
                 except OSError as exc:
@@ -584,7 +588,11 @@ class Win32WasapiDualSenseRender:
                     owned = cur
             try:
                 _init_wasapi_client(cur, WASAPI_RENDER_FLAGS, mix_ptr_val, duration_100ns=0)
-                evt = self._attach_render_event(cur, k32)
+                evt = (
+                    self._attach_render_event(cur)
+                    if k32 is None
+                    else self._attach_render_event(cur, k32)
+                )
                 owned = None
                 return cur, evt, 0, True
             except OSError as exc:

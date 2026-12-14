@@ -1085,10 +1085,10 @@ def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_st
             on_frame=_record, forza_port=0, f1_port=0, beamng_port=-1, codemasters_port=0,
             shm_reader=lambda n, _s: shm_store.get(n),
         )
+        mgr._safe_poll_once = lambda: None
         await mgr.start(poll_hz=60.0)
         try:
             assert mgr._task is not None
-            mgr._task.cancel()
             assert mgr.poll_once() is not None  # activate ac_acc
             events.clear()
 
@@ -1719,16 +1719,22 @@ def test_w2_fix05_telemetry_manager_closed_cross_loop_lifecycle_and_gc() -> None
             shm_reader=lambda _n, _s: None,
         )
 
-    # 1. Closed loop without stop(): is_running==False, ports fallback, fresh start & stop succeed
+    # 1. Closed loop without stop(): BUG-063 auto-closes sockets on task cancel, restart succeeds
     mgr = _mk(port)
-    asyncio.run(mgr.start(poll_hz=60.0))  # Deliberately exit loop without stop()!
+    captured_socks: list[socket.socket] = []
+
+    async def _start_and_capture() -> None:
+        await mgr.start(poll_hz=60.0)
+        captured_socks.append(mgr._sockets["forza"])
+
+    asyncio.run(_start_and_capture())  # Deliberately exit loop without stop()!
     assert mgr.is_running is False
     st = mgr.get_status()
     assert st["running"] is False and st["ports"]["forza"] == port
-    old_sock = mgr._sockets["forza"]
-    assert old_sock.fileno() != -1
+    assert len(captured_socks) == 1 and captured_socks[0].fileno() == -1
+    assert mgr._sockets == {}
     asyncio.run(mgr.stop())
-    assert old_sock.fileno() == -1 and mgr._sockets == {}
+    assert mgr._sockets == {}
 
     # Closed loop followed directly by start() on a fresh loop rebinds exact same port
     asyncio.run(mgr.start(poll_hz=60.0))
@@ -1778,7 +1784,9 @@ def test_w2_fix05_telemetry_manager_closed_cross_loop_lifecycle_and_gc() -> None
     # 3. GC (__del__) closes unclosed sockets and frees OS UDP port when dropped after loop close
     port_gc = _pick_free_udp_port()
     mgr_gc = _mk(port_gc)
-    asyncio.run(mgr_gc.start(poll_hz=60.0))
+    raw_loop_gc = asyncio.new_event_loop()
+    raw_loop_gc.run_until_complete(mgr_gc.start(poll_hz=60.0))
+    raw_loop_gc.close()
     gc_sock = mgr_gc._sockets["forza"]
     assert gc_sock.fileno() != -1
     del mgr_gc

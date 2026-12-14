@@ -1544,8 +1544,8 @@ class TestTelemetryReceiverConcurrencyOracle:
                 assert any("on_frame callback failed" in r.message for r in caplog.records)
                 assert mgr._task is not None and not mgr._task.done()
 
-                # Stop background task temporarily to test deterministic poll_once behavior
-                mgr._task.cancel()
+                # Pause background polling to test deterministic poll_once behavior
+                mgr._safe_poll_once = lambda: None
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                     # Forza active + F1 ignored packet -> Forza NOT double-dispatched
                     sender.sendto(
@@ -1654,10 +1654,10 @@ class TestTelemetryReceiverConcurrencyOracle:
                 codemasters_port=-1,
                 shm_reader=lambda _n, _s: None,
             )
+            mgr._safe_poll_once = lambda: None
             await mgr.start(poll_hz=60.0)
             try:
                 assert mgr._task is not None
-                mgr._task.cancel()
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                     sender.sendto(
                         encode_forza_packet("fh4", is_race_on=0),
@@ -2644,10 +2644,10 @@ class TestWave2ReceiversAndInitHardOracles:
             )
             shm_store[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=20)
             shm_store[r"Local\acevo_pmf_physics"] = None
+            monkeypatch.setattr(mgr_udp, "_safe_poll_once", lambda: None)
             await mgr_udp.start(poll_hz=60.0)
             try:
                 assert mgr_udp._task is not None
-                mgr_udp._task.cancel()
                 assert mgr_udp.poll_once() is not None  # Activate ac_acc
                 dispatched.clear()
                 # Simultaneous live Forza UDP + ac_acc pause

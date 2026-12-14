@@ -2090,8 +2090,11 @@ def test_w1_f06_com_thread_affinity_couninit_guard_and_context_managers() -> Non
     c_wasapi._co_init_tid = threading.get_ident()
     c_wasapi._client, c_wasapi._capture, c_wasapi._event = cli1.ptr, cap1.ptr, k32_1.CreateEventW()
     _close_in_other_thread(c_wasapi)
-    assert ole1.couninit_calls == 0 and not c_wasapi._co_init and c_wasapi._co_init_tid is None
+    assert ole1.couninit_calls == 0 and c_wasapi._co_init
+    assert c_wasapi._co_init_tid == threading.get_ident()
     assert cli1.refcount == 0 and cap1.refcount == 0 and not k32_1.open_handles
+    c_wasapi.close()
+    assert ole1.couninit_calls == 1 and not c_wasapi._co_init and c_wasapi._co_init_tid is None
 
     with wct.Win32WasapiLoopbackCapture() as ctx_cap:
         assert isinstance(ctx_cap, wct.Win32WasapiLoopbackCapture)
@@ -2105,8 +2108,11 @@ def test_w1_f06_com_thread_affinity_couninit_guard_and_context_managers() -> Non
     r_wasapi._co_init_tid = threading.get_ident()
     r_wasapi._client, r_wasapi._render = cli2.ptr, ren2.ptr
     _close_in_other_thread(r_wasapi)
-    assert ole2.couninit_calls == 0 and not r_wasapi._co_init and r_wasapi._co_init_tid is None
+    assert ole2.couninit_calls == 0 and r_wasapi._co_init
+    assert r_wasapi._co_init_tid == threading.get_ident()
     assert cli2.refcount == 0 and ren2.refcount == 0
+    r_wasapi.close()
+    assert ole2.couninit_calls == 1 and not r_wasapi._co_init and r_wasapi._co_init_tid is None
 
     with wct.Win32WasapiDualSenseRender() as ctx_ren:
         assert isinstance(ctx_ren, wct.Win32WasapiDualSenseRender)
@@ -2119,8 +2125,11 @@ def test_w1_f06_com_thread_affinity_couninit_guard_and_context_managers() -> Non
     c_proc._co_init_tid = threading.get_ident()
     c_proc._client, c_proc._capture, c_proc._event = cli3.ptr, cap3.ptr, k32_3.CreateEventW()
     _close_in_other_thread(c_proc)
-    assert ole3.couninit_calls == 0 and not c_proc._co_init and c_proc._co_init_tid is None
+    assert ole3.couninit_calls == 0 and c_proc._co_init
+    assert c_proc._co_init_tid == threading.get_ident()
     assert cli3.refcount == 0 and cap3.refcount == 0 and not k32_3.open_handles
+    c_proc.close()
+    assert ole3.couninit_calls == 1 and not c_proc._co_init and c_proc._co_init_tid is None
 
 
 @pytest.mark.unit
