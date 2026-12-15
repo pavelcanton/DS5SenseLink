@@ -546,7 +546,7 @@
     const lbHex = connected ? rgbToHex(out.lightbar_rgb) : "#334155";
     const src = String(arb.active_source || "DEFAULT").trim() || "DEFAULT", lbl = String(arb.label || "").trim();
     const gameTxt = arb.active_game || arb.active_game_title || arb.foreground_exe || "DS5SenseLink";
-    const sig = `${connected ? 1 : 0}|${connTag}|${lbHex}|${gameTxt}|${src}|${lbl}|${inp.battery_percent}|${inp.battery_status}|${live.running ? 1 : 0}|${live.paused ? 1 : 0}|${live.sink_mode || ""}|${inp.buttons_0 || 0}|${inp.buttons_1 || 0}|${inp.buttons_2 || 0}|${inp.dpad ?? 8}`;
+    const sig = `${wsOpen ? 1 : 0}|${connected ? 1 : 0}|${connTag}|${rawMode}|${lbHex}|${gameTxt}|${src}|${lbl}|${inp.battery_percent}|${inp.battery_status}|${live.running ? 1 : 0}|${live.paused ? 1 : 0}|${live.sink_mode || ""}|${inp.buttons_0 || 0}|${inp.buttons_1 || 0}|${inp.buttons_2 || 0}|${inp.dpad ?? 8}`;
     const stateChanged = sig !== lastDomSig;
     if (stateChanged) {
       lastDomSig = sig;
@@ -636,6 +636,7 @@
 
   function scheduleReconnect() {
     wsOpen = false;
+    lastDomSig = "";
     if (isOverlayPaused()) {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
@@ -678,6 +679,7 @@
       const isReconnect = hasConnectedOnce;
       hasConnectedOnce = true;
       wsOpen = true;
+      lastDomSig = "";
       reconnectAttempt = 0;
       setClass($("ov-ws-dot"), "ws-dot dot-offline");
       if (isReconnect) fetchInitialState();
