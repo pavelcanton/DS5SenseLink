@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.1 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
+/* DS5SenseLink v0.8.2 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);

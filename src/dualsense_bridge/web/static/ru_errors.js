@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.1 — RU/EN i18n Engine, Russian Microcopy, Error Translator & Formatters (Strict CSP) */
+/* DS5SenseLink v0.8.2 — RU/EN i18n Engine, Russian Microcopy, Error Translator & Formatters (Strict CSP) */
 "use strict";
 
 (function () {

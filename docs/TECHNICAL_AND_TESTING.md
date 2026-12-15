@@ -92,14 +92,14 @@ python scripts/build_exe.py --smoke-only
 
 Проект проверяется локально и в [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) на **Windows (Python 3.13 + Node 24)** и **Ubuntu (Semgrep + pip-audit)**:
 
-| Проверка | Показатель (`v0.8.1`) | Команда |
+| Проверка | Показатель (`v0.8.2`) | Команда |
 | --- | --- | --- |
-| **Полный `pytest` + ветвление** | **1 754 теста**, **96.01%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
+| **Полный `pytest` + ветвление** | **2 213 тестов** (`2 167` в CI), **96.23%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
 | **Фаззинг (`Hypothesis`)** | **7 205** проверок (stateful + экстремальные числа, пути, HID, JSON) | `python -m pytest -q --no-cov tests/test_fuzz_properties.py tests/test_v064_hypothesis_stateful.py` |
 | **Многопоточный стресс & AST-мутации** | `0%` flake, **97.2%** mutation score (`35/36`) | `python -m pytest -q --no-cov tests/test_v064_concurrency_chaos.py tests/test_w5_r2_cov_and_mutants.py` |
 | **Сборка и smoke-тест `.exe`** | **11/11** (`0` утечек Win32 / `_MEI*`) | `python -m pytest -v --no-cov tests/test_exe_packaging.py` |
 | **Линтер `ruff`** | **0 ошибок** | `python -m ruff check src tests run.py scripts dualsense_bridge.spec` |
-| **Строгая типизация `mypy --strict`** | **0 ошибок** (**214** файлов) | `python -m mypy --strict --explicit-package-bases src tests run.py scripts` |
+| **Строгая типизация `mypy --strict`** | **0 ошибок** (**276** файлов) | `python -m mypy --strict --explicit-package-bases src tests run.py scripts` |
 | **Синтаксис JS (`Node 24`)** | **16/16** модулей OK | `Get-ChildItem src/dualsense_bridge/web/static/*.js \| ForEach-Object { node --check $_.FullName }` |
 | **SAST (`Semgrep`) + инварианты** | **0 находок** (включая `.semgrep/dualsense_invariants.yml`) | `semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts dualsense_bridge.spec .github` |
 | **Аудит зависимостей (`pip-audit`)** | **0 уязвимостей** (хэш-закреплённый `requirements.lock`) | `pip-audit --strict --require-hashes --disable-pip -r requirements.lock` |

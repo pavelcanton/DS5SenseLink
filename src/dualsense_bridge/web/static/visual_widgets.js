@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.1 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
+/* DS5SenseLink v0.8.2 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
 "use strict";
 
 (function () {

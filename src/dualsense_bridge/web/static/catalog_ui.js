@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.1 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
+/* DS5SenseLink v0.8.2 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
 "use strict";
 
 (function () {

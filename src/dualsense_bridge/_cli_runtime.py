@@ -548,7 +548,7 @@ async def tray_refresh_loop(
             break
         with contextlib.suppress(Exception):
             tray.update_state(build_tray_state(engine))
-def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.8.1") -> dict[str, object]:
+def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.8.2") -> dict[str, object]:
     """Return Zero-PII Doctor Markdown/JSON export bundle (uses doctor.report_export if present)."""
     with contextlib.suppress(ImportError, AttributeError):
         fn = getattr(

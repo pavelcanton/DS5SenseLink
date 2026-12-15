@@ -5,6 +5,20 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
+## [v0.8.2](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.2) — 2026-12-15
+
+### Security, Reliability & Hardening (Full Audit Release)
+- **CPython 3.13.18 + OpenSSL 3.5.9 Standalone Packaging:** Rebuilt standalone `DS5SenseLink.exe` on patched CPython `3.13.18` / `OpenSSL 3.5.9` (`pyexpat`/`xml` excluded), with complete bundled `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES.txt` (including `libmpdec` BSD-2-Clause, `libffi`, `propcache`/`yarl` Apache-2.0 NOTICE, OpenSSL, CPython, and PyInstaller attributions).
+- **Zero-PII Doctor Scrubber Overhaul:** Modularized `doctor/_scrub_core` with comprehensive obfuscation, IPv6, URL-boundary, YAML/JSON container, bare-CR, and path-redaction hardening across `doctor` reports and exports.
+- **Transactional Mod Installer & Storage Safety:** Atomic non-LIFO overlapping mod update/reinstall handoff and rollback, NTFS junction/symlink escape prevention, Win32 temp-dir owner verification supporting both standard `TokenUser` and elevated `TokenOwner` SIDs, and future `schema_version` preservation in Pro settings.
+- **Concurrency, Audio & Runtime Stability:** Offloaded blocking HID I/O from DSX UDP callbacks, hardened cross-loop gates and tray startup cancellation cleanup, bounded Win32 DLL cache, and tightened WASAPI/DSU/telemetry bounds.
+- **Web UI & OBS Overlay Polish:** Preserved gamepad `.gp-focus` across 25 Hz WebSocket updates in Simple mode, fixed OBS `/overlay` DOM cache invalidation on reconnect (`wsOpen`/`rawMode`), and unified Russian microcopy across Simple/Pro/SVG views.
+
+### Verified
+- `2,213` local tests (`2,167` CI tests, `96.23%` branch+statement coverage), `ruff=0`, `mypy --strict=0` (`276` files), `16/16` JS `node --check`, Semgrep SAST + `pip-audit` clean, and full `.exe` live smoke & zero `_MEI*` leak verification.
+
+---
+
 ## [v0.8.1](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.1) — 2026-12-05
 
 ### Added
