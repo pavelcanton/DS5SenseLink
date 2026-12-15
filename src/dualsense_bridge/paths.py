@@ -313,7 +313,7 @@ def _bind_win32_sid_libs() -> tuple[Any, Any] | None:
     return k32, adv
 
 
-def _current_user_sid_win32() -> str | None:
+def _token_sid_win32(info_class: int) -> str | None:
     try:
         libs = _bind_win32_sid_libs()
         if libs is None:
@@ -326,17 +326,27 @@ def _current_user_sid_win32() -> str | None:
             return None
         try:
             needed = wintypes.DWORD(0)
-            adv.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))
+            adv.GetTokenInformation(tok, info_class, None, 0, ctypes.byref(needed))
             if needed.value == 0 or needed.value > 65536:
                 return None
             buf = ctypes.create_string_buffer(needed.value)
-            if not adv.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed)):
+            if not adv.GetTokenInformation(
+                tok, info_class, buf, needed.value, ctypes.byref(needed)
+            ):
                 return None
             return _sid_ptr_to_str(adv, k32, ctypes.c_void_p.from_buffer(buf).value)
         finally:
             k32.CloseHandle(tok)
     except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
         return None
+
+
+def _current_user_sid_win32() -> str | None:
+    return _token_sid_win32(1)
+
+
+def _current_token_owner_sid_win32() -> str | None:
+    return _token_sid_win32(4)
 
 
 def _current_user_identity_token() -> str:
@@ -357,7 +367,12 @@ def _frozen_temp_fallback_dir() -> pathlib.Path:
     return pathlib.Path(tempfile.gettempdir()) / f"{APP_DATA_DIR_NAME}_{digest}"
 
 
-def _verify_win32_dir_owner(target: pathlib.Path, sid: str) -> None:
+def _verify_win32_dir_owner(
+    target: pathlib.Path,
+    sid: str,
+    *,
+    extra_allowed_sids: tuple[str, ...] = (),
+) -> None:
     if sys.platform != "win32":
         return
     try:
@@ -375,7 +390,8 @@ def _verify_win32_dir_owner(target: pathlib.Path, sid: str) -> None:
             owner = _sid_ptr_to_str(adv, k32, owner_sid.value) or ""
             if not owner:
                 raise ValueError("Unable to resolve owner SID of temp user data directory")
-            if owner.upper() != sid.upper():
+            allowed = {s.upper() for s in (sid, *extra_allowed_sids) if s}
+            if owner.upper() not in allowed:
                 raise ValueError("Temp user data directory is not owned by current user")
         finally:
             if sd_ptr.value:
@@ -406,7 +422,9 @@ def _verify_or_secure_temp_dir(target: pathlib.Path, *, create: bool) -> None:
     sid = _current_user_sid_win32()
     if not sid:
         raise ValueError("Unable to determine current Windows user SID for temp data directory")
-    _verify_win32_dir_owner(target, sid)
+    token_owner = _current_token_owner_sid_win32()
+    extra = (token_owner,) if token_owner and token_owner.upper() != sid.upper() else ()
+    _verify_win32_dir_owner(target, sid, extra_allowed_sids=extra)
 
 
 def _frozen_data_dir_candidates() -> list[pathlib.Path]:
