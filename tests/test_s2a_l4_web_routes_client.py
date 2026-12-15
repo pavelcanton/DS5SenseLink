@@ -27,7 +27,7 @@ from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticReport
 from dualsense_bridge.doctor.report_export import build_doctor_export_bundle
-from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry
+from dualsense_bridge.mods.catalog import ModBridgeMode, ModCatalog, ModCatalogEntry
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import ModInstaller
 from dualsense_bridge.transport.mock import MockDualSenseTransport
@@ -76,7 +76,7 @@ def _make_mod_entry(
     mod_id: str,
     *,
     games: tuple[str, ...],
-    bridge_mode: str = "direct_hid_yield",
+    bridge_mode: ModBridgeMode = "direct_hid_yield",
     requires: tuple[str, ...] = (),
 ) -> ModCatalogEntry:
     return ModCatalogEntry(

@@ -176,9 +176,13 @@ class TestInstallerV064HardOracles:
                 self._mode = mode
 
             async def download_mod(
-                self, mod_id: str, *, nexus_api_key: str | None = None
+                self,
+                mod_id: str,
+                *,
+                nexus_api_key: str | None = None,
+                allow_unverified: bool = False,
             ) -> StagedModRecord:
-                _ = nexus_api_key
+                _ = (nexus_api_key, allow_unverified)
                 if self._mode == "fail":
                     raise RuntimeError("network offline")
                 if self._mode == "race_uninstall":
@@ -767,9 +771,13 @@ class TestCourt4ARegressions:
                 )
 
             async def download_mod(
-                self, mod_id: str, *, nexus_api_key: str | None = None
+                self,
+                mod_id: str,
+                *,
+                nexus_api_key: str | None = None,
+                allow_unverified: bool = False,
             ) -> StagedModRecord:
-                _ = nexus_api_key
+                _ = (nexus_api_key, allow_unverified)
                 data = _zip_bytes({"mod.asi": b"v2-new"})
                 inst.stage_local_zip(mod_id, "v2.zip", data)
                 sha_val = hashlib.sha256(data).hexdigest()

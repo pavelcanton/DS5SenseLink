@@ -197,7 +197,7 @@ def test_p41b_r35_sec_005_006_bug_055_md_headers_yaml_scalars_and_fenced_space()
     rep = DiagnosticReport(
         os_build=22631,
         recommended_usbip_port=3241,
-        items=[
+        items=(
             DiagnosticItem(
                 code="D1",
                 title="T1",
@@ -205,8 +205,8 @@ def test_p41b_r35_sec_005_006_bug_055_md_headers_yaml_scalars_and_fenced_space()
                 summary="**Cookie:**\n  sid=leak_in_md_999",
                 recommendation="api_key:\n  YWJjZGVmZ2hpamtsbW5vcA==",
                 details={"note": "secret: ``` \nsynth_fenced_export_1"},
-            )
-        ],
+            ),
+        ),
     )
     bundle = report_export.build_doctor_export_bundle(
         rep, app_version="1.0.0", os_build=22631, device_meta={}

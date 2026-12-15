@@ -80,7 +80,8 @@ def _make_toolhelp_kernel32(entries: list[tuple[int, str]]) -> types.SimpleNames
             return 0
         pid, name = entries[idx[0]]
         idx[0] += 1
-        entry = ctypes.cast(pe_ptr, ctypes.POINTER(game_detector._ProcessEntry32W)).contents
+        gd_any: Any = game_detector
+        entry = ctypes.cast(pe_ptr, ctypes.POINTER(gd_any._ProcessEntry32W)).contents
         entry.th32ProcessID = pid
         entry.th32ParentProcessID = 1
         entry.szExeFile = name
@@ -409,7 +410,9 @@ def test_s2a_bug048_custom_scanner_bfs_cache_wingdk_and_roots(tmp_path: pathlib.
     # (c) _DirScanCache.resolve_layout_dirs must serve already-cached dirs when remaining == 0
     croot = tmp_path / "CacheRoot"
     (croot / "bin" / "x64").mkdir(parents=True)
-    cache = game_scanner._DirScanCache(2)
+    from dualsense_bridge.core._scan_policy import _DirScanCache
+
+    cache = _DirScanCache(2)
     cache.scan(croot)
     cache.scan(croot / "bin")
     assert cache.remaining == 0

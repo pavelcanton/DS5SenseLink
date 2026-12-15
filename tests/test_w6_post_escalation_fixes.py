@@ -21,7 +21,6 @@ from collections.abc import Iterator
 
 import pytest
 from aiohttp import web
-from playwright.sync_api import sync_playwright
 
 from dualsense_bridge import _cli_runtime
 from dualsense_bridge.core._runtime._pro_settings import ProSettingsStore
@@ -86,7 +85,7 @@ def _live_server(tmp_path: pathlib.Path) -> Iterator[tuple[str, DualSenseWorkben
             finally:
                 await runner.cleanup()
                 await engine.stop()
-                engine.close()
+                mock.close()
 
         try:
             asyncio.run(_serve())
@@ -112,7 +111,8 @@ def test_easy_couch_gp_focus_persists_across_live_25hz_ws_frames(
     tmp_path: pathlib.Path,
 ) -> None:
     """CC7-W5R2-W58-P1-01: .gp-focus must survive >= 12 live 25 Hz WS frames and state toggles."""
-    with _live_server(tmp_path) as (base_url, engine), sync_playwright() as pw:
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    with _live_server(tmp_path) as (base_url, engine), pw_sync.sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -221,7 +221,8 @@ def test_overlay_ru_localizes_preconnect_default_and_active_pad_count(
     tmp_path: pathlib.Path,
 ) -> None:
     """W5-3 W5F-001: /overlay?lang=ru localizes pre-connect DEFAULT and ACT N."""
-    with _live_server(tmp_path) as (base_url, engine), sync_playwright() as pw:
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    with _live_server(tmp_path) as (base_url, engine), pw_sync.sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 620, "height": 420})

@@ -272,7 +272,7 @@ def test_p41b_r18_sec_006_mac_key_plural_compound_parity_and_macos_safe() -> Non
     for safe_k in ("macOS", "mac_os", "mac_os_version", "hmac_mode", "hmac_sha256", "tarmac"):
         assert not _is_mac_key(safe_k), f"_is_mac_key({safe_k!r}) should be False"
 
-    raw_details = dict.fromkeys(mac_keys, "aabbccddeeff")
+    raw_details: dict[str, object] = dict.fromkeys(mac_keys, "aabbccddeeff")
     raw_details["macOS"] = "14.5"
     raw_details["hmac_mode"] = "sha256"
 

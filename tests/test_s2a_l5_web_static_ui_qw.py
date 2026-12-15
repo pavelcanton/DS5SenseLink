@@ -15,11 +15,13 @@ import threading
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 from aiohttp import web
-from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser, BrowserContext, Page
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static"
@@ -693,7 +695,8 @@ def live_server() -> Generator[LiveUiServer, None, None]:
 
 @pytest.fixture(scope="module")
 def ui_browser() -> Generator[Browser, None, None]:
-    pw = sync_playwright().start()
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    pw = pw_sync.sync_playwright().start()
     browser: Browser | None = None
     try:
         try:
@@ -714,7 +717,7 @@ def open_page(
     *,
     viewport: tuple[int, int] = (1280, 800),
     dpr: float = 1.0,
-    forced_colors: str = "none",
+    forced_colors: Literal["active", "none", "null"] | None = "none",
     mode: str | None = None,
     theme: str | None = None,
     lang: str | None = None,

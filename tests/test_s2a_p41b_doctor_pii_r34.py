@@ -269,7 +269,7 @@ def test_p41b_r34_sec_005_006_bug_055_unclosed_triple_bt_md_bold_yaml_and_paths(
     rep = DiagnosticReport(
         os_build=22631,
         recommended_usbip_port=3241,
-        items=[
+        items=(
             DiagnosticItem(
                 code="D1",
                 title="T1",
@@ -282,8 +282,8 @@ def test_p41b_r34_sec_005_006_bug_055_unclosed_triple_bt_md_bold_yaml_and_paths(
                         "MIIE_export_triple_999\nline2"
                     )
                 },
-            )
-        ],
+            ),
+        ),
     )
     bundle = report_export.build_doctor_export_bundle(
         rep, app_version="1.0.0", os_build=22631, device_meta={}

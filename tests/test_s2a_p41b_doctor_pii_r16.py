@@ -110,7 +110,10 @@ def test_p41b_r16_sec_005_sq_url_subdelims_query_and_mac_nbsp_kv_parity() -> Non
 
 
 def test_p41b_r16_sec_006_numbered_suffixed_mac_keys() -> None:
-    payload = {"mac1_primary": "aabbccddeeff", "bt_mac1_primary": "112233445566"}
+    payload: dict[str, object] = {
+        "mac1_primary": "aabbccddeeff",
+        "bt_mac1_primary": "112233445566",
+    }
     d_diag = json.dumps(_scrub.scrub_diag_value(payload), allow_nan=False)
     assert "aabbccddeeff" not in d_diag and "112233445566" not in d_diag
 

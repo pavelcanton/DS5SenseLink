@@ -1098,23 +1098,24 @@ def test_sec018_mock_input_endpoint_rejects_cold_standby_non_explicit_mock(
                 assert off_body["data"]["snapshot"]["input"]["l2"] == 0
 
                 # (d) Post-parse TOCTOU: explicit_mock flipped False mid-parse MUST reject 400
-                from dualsense_bridge.web import server as web_server
+                from dualsense_bridge.web import http_utils as _hu
 
                 exp_eng.set_explicit_mock(True)
-                orig_parse = web_server._hu.parse_json_object
+                orig_parse = _hu.parse_json_object
 
                 async def _flip_during_parse(req: Any) -> dict[str, Any]:
                     parsed = await orig_parse(req)
                     exp_eng.set_explicit_mock(False)
-                    return parsed
+                    return dict(parsed)
 
-                web_server._hu.parse_json_object = _flip_during_parse
+                hu_any: Any = _hu
+                hu_any.parse_json_object = _flip_during_parse
                 try:
                     resp_race = await client2.post(
                         "/api/mock/input", json={"lx": 222}, headers=hdrs2
                     )
                 finally:
-                    web_server._hu.parse_json_object = orig_parse
+                    hu_any.parse_json_object = orig_parse
                 assert resp_race.status == 400
                 race_body = await resp_race.json()
                 assert race_body["error_code"] == "MOCK_ONLY"

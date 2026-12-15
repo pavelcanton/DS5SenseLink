@@ -59,7 +59,11 @@ from dualsense_bridge.telemetry.dsu_server import (
     build_dsu_packet,
     parse_dsu_client_packet,
 )
-from dualsense_bridge.telemetry.models import TelemetryFrame, map_telemetry_to_output
+from dualsense_bridge.telemetry.models import (
+    FORBIDDEN_TELEMETRY_PORT,
+    TelemetryFrame,
+    map_telemetry_to_output,
+)
 from dualsense_bridge.telemetry.parsers import (
     F1TelemetryAssembler,
     parse_ac_evo_physics,
@@ -73,7 +77,6 @@ from dualsense_bridge.telemetry.parsers import (
 from dualsense_bridge.telemetry.receivers import (
     AC_GRAPHICS_SHM_NAME,
     AC_SHM_NAME,
-    FORBIDDEN_TELEMETRY_PORT,
     SCS_SHM_NAME,
     TelemetryManager,
     _PersistentWin32ShmView,
@@ -1094,7 +1097,7 @@ def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_st
             on_frame=_record, forza_port=0, f1_port=0, beamng_port=-1, codemasters_port=0,
             shm_reader=lambda n, _s: shm_store.get(n),
         )
-        mgr._safe_poll_once = lambda: None
+        object.__setattr__(mgr, "_safe_poll_once", lambda: None)
         await mgr.start(poll_hz=60.0)
         try:
             assert mgr._task is not None

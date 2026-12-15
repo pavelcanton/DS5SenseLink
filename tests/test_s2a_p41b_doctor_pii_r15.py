@@ -95,7 +95,7 @@ def test_p41b_r15_sec_005_sq_url_digits_suffixed_and_multi_mac_and_space_kv() ->
     assert "'https://example.com:8080'" in csv_ok and "bob@example.com" not in csv_ok
 
     # 2. Suffixed MAC keys & comma/space-delimited multi-MAC values stay valid JSON
-    for raw_j, bads in (
+    j_cases: tuple[tuple[str, tuple[str, ...]], ...] = (
         ('{"bt_mac_primary": "aabbccddeeff", "ok": true}', ("aabbccddeeff",)),
         ('{"bt_mac_primary": ["aabbccddeeff"], "ok": true}', ("aabbccddeeff",)),
         ('{"mac_primary": "aabbccddeeff", "ok": true}', ("aabbccddeeff",)),
@@ -103,11 +103,12 @@ def test_p41b_r15_sec_005_sq_url_digits_suffixed_and_multi_mac_and_space_kv() ->
         ('{"bt_mac": "aabbccddeeff 112233445566", "ok": true}', ("aabbccddeeff", "112233445566")),
         ('{"private key": "synth_sp_pk_999", "api key": "synth_sp_ak_999", "ok": true}',
          ("synth_sp_pk_999", "synth_sp_ak_999")),
-    ):
+    )
+    for raw_j, j_bads in j_cases:
         j_out = _scrub.scrub_pii_text(raw_j)
         parsed = json.loads(j_out)
         assert parsed["ok"] is True
-        for bad in bads:
+        for bad in j_bads:
             assert bad not in j_out, f"{bad!r} leaked in {j_out!r}"
 
 
@@ -138,10 +139,21 @@ def test_p41b_r15_sec_006_bytes_keys_numeric_macs_and_numbered_mac_keys() -> Non
     rep = DiagnosticReport(
         os_build=22631,
         recommended_usbip_port=3241,
-        items=(DiagnosticItem(code="K15", title="T", level="ok", summary="S", details=payload),),
+        items=(
+            DiagnosticItem(
+                code="K15",
+                title="T",
+                level="ok",
+                summary="S",
+                details=payload,  # type: ignore[arg-type]
+            ),
+        ),
     )
     bundle = report_export.build_doctor_export_bundle(
-        rep, app_version="0.8.2", os_build=22631, device_meta=payload
+        rep,
+        app_version="0.8.2",
+        os_build=22631,
+        device_meta=payload,  # type: ignore[arg-type]
     )
     dumped_b = json.dumps(bundle["json"], allow_nan=False)
     for bad in bads:

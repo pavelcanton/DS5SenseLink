@@ -23,6 +23,7 @@ import pytest
 from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.audio import process_loopback as pl
+from dualsense_bridge.audio.dsp import _clamp_unit_sample
 from dualsense_bridge.audio.haptics import (
     AudioToHapticsProcessor,
     HapticsConfig,
@@ -30,7 +31,6 @@ from dualsense_bridge.audio.haptics import (
     RumbleToVcmSynthesizer,
     _clamp_int8,
     _clamp_int16,
-    _clamp_unit_sample,
     _compute_rms_peak,
     encode_bt_haptics_tlv,
     pack_4ch_pcm16,

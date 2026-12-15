@@ -23,7 +23,6 @@ from typing import Any
 
 import pytest
 from aiohttp import WSCloseCode, web
-from playwright.sync_api import sync_playwright
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -191,7 +190,8 @@ def test_cc7_w6_archqa_p1_01_overlay_boot_race_ws_dot_recovers(
     tmp_path: pathlib.Path,
 ) -> None:
     """When GET /api/state renders before /ws opens, live WS telemetry restores .dot-ok."""
-    with _live_overlay_server(tmp_path, hold_first_ws=True) as srv, sync_playwright() as pw:
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    with _live_overlay_server(tmp_path, hold_first_ws=True) as srv, pw_sync.sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 680, "height": 340})
@@ -225,7 +225,11 @@ def test_cc7_w6_archqa_p1_01_overlay_ws_reconnect_clears_offline_wedge(
     tmp_path: pathlib.Path,
 ) -> None:
     """On WS disconnect + auto-reconnect with steady state, hide_offline=1 HUD recovers."""
-    with _live_overlay_server(tmp_path, hold_first_ws=False) as srv, sync_playwright() as pw:
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    with (
+        _live_overlay_server(tmp_path, hold_first_ws=False) as srv,
+        pw_sync.sync_playwright() as pw,
+    ):
         browser = pw.chromium.launch(channel="msedge", headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 680, "height": 340})

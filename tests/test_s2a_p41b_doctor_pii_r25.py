@@ -22,7 +22,7 @@ def test_p41b_r25_perf_002_hwid_guards_deep_json_flat_json_and_cyrillic_linear()
     assert dt_hw < 0.025, f"scrub_hw_net_and_env_pii slow on 50KB backslashes: {dt_hw * 1000:.2f}ms"
 
     t1 = time.perf_counter()
-    _ = sanitize_error_message(noisy)
+    _ = sanitize_error_message(noisy)  # type: ignore[arg-type]
     dt_san = time.perf_counter() - t1
     assert dt_san < 0.12, f"sanitize_error_message exceeded 120ms budget: {dt_san * 1000:.2f}ms"
 

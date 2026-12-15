@@ -13,10 +13,12 @@ import re
 import sys
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
-from playwright.sync_api import Browser, sync_playwright
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser
 
 
 def _load_part1() -> Any:
@@ -55,7 +57,8 @@ def live_server() -> Generator[Any, None, None]:
 
 @pytest.fixture(scope="module")
 def ui_browser() -> Generator[Browser, None, None]:
-    pw = sync_playwright().start()
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    pw = pw_sync.sync_playwright().start()
     browser: Browser | None = None
     try:
         try:

@@ -18,6 +18,7 @@ import pytest
 from tests._waiver_helpers import allow_mock
 
 from dualsense_bridge.core import led_effects, power_guardian, win32_tray
+from dualsense_bridge.core._runtime._tray_icon import NOTIFYICONDATAW
 from dualsense_bridge.core.led_effects import (
     VALID_DYNAMIC_LIGHTBAR_MODES,
     DynamicLightbarConfig,
@@ -54,7 +55,6 @@ from dualsense_bridge.core.win32_tray import (
     NIM_ADD,
     NIM_DELETE,
     NIM_MODIFY,
-    NOTIFYICONDATAW,
     POINT,
     TPM_BOTTOMALIGN,
     TPM_NONOTIFY,

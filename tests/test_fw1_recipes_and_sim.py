@@ -1127,7 +1127,7 @@ class TestReceiverIntegrationF8:
         )
 
         async def _run() -> TelemetryFrame | None:
-            mgr._safe_poll_once = lambda: None
+            object.__setattr__(mgr, "_safe_poll_once", lambda: None)
             status = await mgr.start(poll_hz=60.0)
             try:
                 assert mgr._task is not None

@@ -162,7 +162,8 @@ def _profile_call_counts(
     profiler: cProfile.Profile,
 ) -> tuple[int, int, int]:
     """Return (casefold_calls, getfinalpathname_calls, resolve_calls) from cProfile stats."""
-    stats = pstats.Stats(profiler).stats
+    st_any: Any = pstats.Stats(profiler)
+    stats: dict[Any, Any] = st_any.stats
     casefold_calls = 0
     finalpath_calls = 0
     resolve_calls = 0
@@ -349,7 +350,7 @@ def test_bug_001_non_lifo_overlapping_update_and_reinstall_handoff(
     restarted_e = ModInstaller(staging_root=st_e, backup_root=bk_e)
     assert (game_e / "shared.dll").read_bytes() == b"MOD_B_LIVE_E"
     assert (game_e / "a_only.dll").read_bytes() == b"A1_ONLY_E"
-    assert sorted(m["mod_id"] for m in restarted_e.list_installed()) == ["mod_a", "mod_b"]
+    assert sorted(str(m["mod_id"]) for m in restarted_e.list_installed()) == ["mod_a", "mod_b"]
 
 
 # =============================================================================

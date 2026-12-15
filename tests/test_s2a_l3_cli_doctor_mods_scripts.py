@@ -1011,7 +1011,7 @@ def test_bug_061_downloader_and_http_safe_reject_non_200_2xx_and_empty_body(
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
-        sockets = getattr(getattr(site, "_server", None), "sockets", None) or ()
+        sockets: tuple[Any, ...] = getattr(getattr(site, "_server", None), "sockets", None) or ()
         port = int(sockets[0].getsockname()[1])
         try:
             fetcher = _http_safe.AiohttpSafeFetcher(block_private_ips=False)
@@ -1078,8 +1078,8 @@ def test_concurrency_008_dsx_udp_pre_gate_stop_cancel_and_cross_loop_audio_worke
     processed: list[str] = []
 
     class _BlockingAudioEngine(DualSenseWorkbenchEngine):
-        def process_base64_haptic_audio(self, payload: str, **_kw: Any) -> dict[str, Any]:
-            processed.append(payload)
+        def process_base64_haptic_audio(self, b64_payload: str, **_kw: Any) -> dict[str, Any]:
+            processed.append(b64_payload)
             if len(processed) == 1:
                 entered.set()
                 release.wait(2.0)
@@ -2063,7 +2063,7 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
     assert bridge_item.details["warn_apps"] == ["dualpulse.exe", "opends.exe"]
 
     # (b) RGB utilities detected as targeted non-alarming info advisory (no kitchen-sink lump)
-    rgb_set = getattr(conflicts, "COMPETING_RGB_INFO_EXES", frozenset())
+    rgb_set: frozenset[str] = getattr(conflicts, "COMPETING_RGB_INFO_EXES", frozenset())
     assert {"signalrgb.exe", "openrgb.exe"}.issubset(rgb_set)
     rgb_item = conflicts.audit_competing_hid_apps(frozenset({"SignalRGB.exe"}))
     assert rgb_item.level == "info"
@@ -2073,7 +2073,7 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
 
     # (c) Voicemeeter & SteelSeries Sonar detected passively AND emitted by run_conflict_checks()
     #     even when co-occurring with warn-level HID remappers!
-    mixer_set = getattr(conflicts, "VIRTUAL_AUDIO_MIXER_EXES", frozenset())
+    mixer_set: frozenset[str] = getattr(conflicts, "VIRTUAL_AUDIO_MIXER_EXES", frozenset())
     assert {
         "voicemeeter.exe",
         "voicemeeterpro.exe",
@@ -2144,17 +2144,22 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
         chains = AutoAutomationChains(
             eng, prefs_path=tmp_path / "easy_prefs.json", conflict_probe=usb_locked_probe
         )
+        def _item_codes(payload: dict[str, object]) -> set[str]:
+            raw = payload.get("items")
+            assert isinstance(raw, list)
+            return {str(it["code"]) for it in raw if isinstance(it, dict)}
+
         res = chains.evaluate_debounced_conflicts(now=50.0, force=True)
-        codes = {it["code"] for it in res["items"]}
+        codes = _item_codes(res)
         assert "HID_OPEN_BLOCKED" in codes and "USB_AFTER_BT_AUDIO_LOCKED" in codes
 
         # Demo Mode (_explicit_mock=True) clears HID_OPEN_BLOCKED live AND from cached conflicts
         eng.set_explicit_mock(True)
         assert eng.is_hid_open_blocked() is False
         cached_demo = chains.get_cached_conflicts()
-        assert "HID_OPEN_BLOCKED" not in {it["code"] for it in cached_demo["items"]}
+        assert "HID_OPEN_BLOCKED" not in _item_codes(cached_demo)
         debounced_demo = chains.evaluate_debounced_conflicts(now=51.0, force=False)
-        assert "HID_OPEN_BLOCKED" not in {it["code"] for it in debounced_demo["items"]}
+        assert "HID_OPEN_BLOCKED" not in _item_codes(debounced_demo)
         eng.set_explicit_mock(False)
         assert eng.is_hid_open_blocked() is True
 
@@ -2174,11 +2179,11 @@ def test_qwf_04_doctor_bridges_rgb_mixers_cold_start_usb_after_bt_and_hidhide(
         )
         assert eng.is_hid_open_blocked() is False
         assert getattr(fallback_tx, "_hid_open_blocked", False) is False
-        assert "HID_OPEN_BLOCKED" not in {
-            it["code"] for it in chains.evaluate_debounced_conflicts(now=52.0, force=False)["items"]
-        }
+        assert "HID_OPEN_BLOCKED" not in _item_codes(
+            chains.evaluate_debounced_conflicts(now=52.0, force=False)
+        )
         res_unplugged = chains.evaluate_debounced_conflicts(now=60.0, force=True)
-        assert "HID_OPEN_BLOCKED" not in {it["code"] for it in res_unplugged["items"]}
+        assert "HID_OPEN_BLOCKED" not in _item_codes(res_unplugged)
     finally:
         tx_mod.enumerate_dualsense_hid_devices = orig_enum
         tx_mod.Win32HidTransport = orig_cls

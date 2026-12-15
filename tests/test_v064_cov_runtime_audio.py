@@ -1173,8 +1173,19 @@ def test_wasapi_capture_deny_cache_guard_and_planar_usb() -> None:
             self.name = name
             self._target_pid = pid
 
+        @property
+        def endpoint_name(self) -> str:
+            return self.name
+
         def open(self) -> None:
             opened.append(self.name)
+
+        def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+            _ = timeout_ms
+            return []
+
+        def close(self) -> None:
+            return None
 
     class _FacWithPid:
         target_pid = 500
@@ -1188,7 +1199,7 @@ def test_wasapi_capture_deny_cache_guard_and_planar_usb() -> None:
     cap1, fb1 = _wc._open_capture_with_deny_guard(
         _FacWithPid(), _default_fac, cache, lambda: _FakeCap("cls"), attempted.append
     )
-    assert fb1 is True and cap1.name == "default"
+    assert fb1 is True and isinstance(cap1, _FakeCap) and cap1.name == "default"
 
     cap2, fb2 = _wc._open_capture_with_deny_guard(
         lambda: _FakeCap("inst-denied", 500),
@@ -1197,7 +1208,7 @@ def test_wasapi_capture_deny_cache_guard_and_planar_usb() -> None:
         lambda: _FakeCap("cls"),
         attempted.append,
     )
-    assert fb2 is True and cap2.name == "cls"
+    assert fb2 is True and isinstance(cap2, _FakeCap) and cap2.name == "cls"
 
     cap3, fb3 = _wc._open_capture_with_deny_guard(
         lambda: _FakeCap("ok", 600),
@@ -1206,7 +1217,12 @@ def test_wasapi_capture_deny_cache_guard_and_planar_usb() -> None:
         lambda: _FakeCap("cls"),
         attempted.append,
     )
-    assert fb3 is False and cap3.name == "ok" and attempted[-1] == 600
+    assert (
+        fb3 is False
+        and isinstance(cap3, _FakeCap)
+        and cap3.name == "ok"
+        and attempted[-1] == 600
+    )
 
     class _FakeRender:
         def __init__(self) -> None:
@@ -1256,7 +1272,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
 
         return _act
 
-    assert _wc._activate_dev_volume(0x10, _res_fail_leaked, released.append) is None
+    assert _cp._activate_dev_volume(0x10, _res_fail_leaked, released.append) is None
     assert 0x777 in released
 
     def _res_vol_nan(_p: int, slot: int, *_t: Any) -> Callable[..., int]:
@@ -1268,8 +1284,8 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
             return _gv
         return lambda _vp, _m: -2147467259
 
-    assert _wc._read_vol_pair(0x20, _res_vol_nan) == (None, None)
-    assert _wc._read_vol_pair(0x20, lambda _p, _s, *_t: (lambda *_a: -2147467259)) == (None, None)
+    assert _cp._read_vol_pair(0x20, _res_vol_nan) == (None, None)
+    assert _cp._read_vol_pair(0x20, lambda _p, _s, *_t: (lambda *_a: -2147467259)) == (None, None)
 
     class _FakeOle32:
         def __init__(self, init_hr: int = 0) -> None:
@@ -1466,7 +1482,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
             return _gm
         return lambda *_a: -2147467259
 
-    assert _wc._apply_endpoint_fix(130, 0.8, True, _res_already_ok) == (False, [])
+    assert _cp._apply_endpoint_fix(130, 0.8, True, _res_already_ok) == (False, [])
 
     def _res_set_fail(_p: int, slot: int, *_t: Any) -> Callable[..., int]:
         if slot == 9:
@@ -1483,11 +1499,11 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
             return _gm
         return lambda *_a: -2147467259
 
-    changed_fail, errs_fail = _wc._apply_endpoint_fix(130, 0.8, True, _res_set_fail)
+    changed_fail, errs_fail = _cp._apply_endpoint_fix(130, 0.8, True, _res_set_fail)
     assert changed_fail is False and len(errs_fail) == 2
 
     # _apply_flow_volume_fix with unchanged endpoint (updated stays 0)
-    found_nc, upd_nc, errs_nc = _wc._apply_flow_volume_fix(
+    found_nc, upd_nc, errs_nc = _cp._apply_flow_volume_fix(
         ole_ok,
         _cp.E_RENDER,
         0.1,
@@ -1531,7 +1547,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
 
     assert (
         list(
-            _wc._iter_dualsense_flow_devices(
+            _cp._iter_dualsense_flow_devices(
                 ole_ok,
                 _cp.E_RENDER,
                 lambda _p, _s, *_t: (lambda *_a: -2147467259),
@@ -1555,7 +1571,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
 
     assert (
         list(
-            _wc._iter_dualsense_flow_devices(
+            _cp._iter_dualsense_flow_devices(
                 ole_ok,
                 _cp.E_RENDER,
                 _res_bad_count,

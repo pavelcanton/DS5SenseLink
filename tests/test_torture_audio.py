@@ -37,9 +37,6 @@ from dualsense_bridge.audio.haptics import (
     pack_4ch_pcm16,
     resample_16_to_15,
 )
-from dualsense_bridge.audio.haptics import (
-    _clamp_unit_sample as haptics_clamp_unit_sample,
-)
 from dualsense_bridge.audio.live_stream import StereoLinearResampler, _compute_rms_peak
 from dualsense_bridge.audio.playback import decode_base64_audio
 from dualsense_bridge.audio.wasapi_com import (
@@ -350,7 +347,7 @@ class TestAdversarialDspTorture:
             (_clamp_int8, -127, 127),
             (_clamp_i16, -32_767, 32_767),
             (_clamp_f32, -1.0, 1.0),
-            (haptics_clamp_unit_sample, -1.0, 1.0),
+            (_clamp_unit_sample, -1.0, 1.0),
         ):
             assert fn(float("nan")) == 0
             assert fn(float("inf")) == 0

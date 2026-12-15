@@ -16,6 +16,7 @@ from typing import Any, cast
 import pytest
 
 from dualsense_bridge.audio import _session_probe as _sp
+from dualsense_bridge.audio._wasapi_capture import CaptureSource
 from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, LiveHapticsStatus
 from dualsense_bridge.audio.wasapi_com import AudioRoutingSnapshot
@@ -133,6 +134,10 @@ class _FakePhysicalTransport:
         inp = self.next_input
         self.next_input = None
         return inp
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        _ = max_drain
+        return self.read_input(timeout_ms)
 
     def send_output(self, command: OutputCommand) -> bytes:
         if not self._connected:
@@ -478,10 +483,10 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
         id="fps_shooter",
         name="Updated FPS",
         lightbar_rgb=(77, 88, 99),
-        haptics_dsp={"haptics_gain": 2.15},
+        haptics_dsp=_po.HapticsDspOverrideModel(haptics_gain=2.15),
         led_mode="battery",
-        trigger_detents={"enabled": True},
-        reactive_triggers={"enabled": True},
+        trigger_detents=_po.TriggerDetentsOverrideModel(enabled=True),
+        reactive_triggers=_po.ReactiveTriggersOverrideModel(enabled=True),
     ).model_dump(mode="json")
     svc_gp.import_bundle(
         {"schema_version": 1, "kind": _cb.BACKUP_KIND, "profiles": [updated_fps]},
@@ -607,9 +612,9 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
         ProfileConfigModel(
             id="fps_shooter",
             name="RT FPS",
-            haptics_dsp={"haptics_gain": 2.15},
+            haptics_dsp=_po.HapticsDspOverrideModel(haptics_gain=2.15),
             led_mode="battery",
-            trigger_detents={"enabled": True},
+            trigger_detents=_po.TriggerDetentsOverrideModel(enabled=True),
         )
     )
     gm_rt = GameMetadata(
@@ -736,7 +741,7 @@ def test_bug_034_config_backup_caps_diff_dangling_default_arbiter_corrupt_and_fs
         id="default",
         name="Default Merge",
         lightbar_rgb=(44, 55, 66),
-        haptics_dsp={"haptics_gain": 2.5},
+        haptics_dsp=_po.HapticsDspOverrideModel(haptics_gain=2.5),
     ).model_dump(mode="json")
     svc_ml.import_bundle(
         {"schema_version": 1, "kind": _cb.BACKUP_KIND, "profiles": [upd_def_m]},
@@ -1440,7 +1445,8 @@ def test_concurrency_015_start_stop_start_watchers_no_lost_restart(
         def stop(self) -> None:
             self.stopped = True
 
-    orig_dw, orig_hw = _ac.DeviceArrivalWatcher, _sp.DefaultAudioHijackWatcher
+    orig_dw = cast(Any, _ac).DeviceArrivalWatcher
+    orig_hw = _sp.DefaultAudioHijackWatcher
     cast(Any, _ac).DeviceArrivalWatcher = _BarrierDW
     cast(Any, _sp).DefaultAudioHijackWatcher = _FakeHW
     try:
@@ -1476,12 +1482,14 @@ def test_concurrency_020_fw3_pl_config_lock_sync_access_denied_no_deadlock() -> 
     done = threading.Event()
     errors: list[BaseException] = []
 
+    def _apply_fac(fac: Callable[[], CaptureSource] | None) -> None:
+        if fac is not None:
+            fac()
+
     def _worker() -> None:
         try:
             with pytest.raises(PermissionError):
-                coord.configure_process_loopback(
-                    1234, apply_factory_cb=lambda fac: fac() if fac is not None else None
-                )
+                coord.configure_process_loopback(1234, apply_factory_cb=_apply_fac)
         except BaseException as exc:
             errors.append(exc)
         finally:

@@ -21,7 +21,7 @@ def test_p41b_r24_sec_005_hw_net_env_pii_preserves_usb_hid_vid_pid() -> None:
         (hsh, "VID_054C&PID_0CE6", "synth_serial_abc123"),
     ):
         out_hw = _scrub.scrub_hw_net_and_env_pii(raw)
-        out_http = sanitize_error_message(raw)
+        out_http = sanitize_error_message(raw)  # type: ignore[arg-type]
         for out in (out_hw, out_http):
             assert expect_vid in out, f"VID/PID destroyed in {out!r}"
             assert forbidden not in out, f"serial leaked in {out!r}"

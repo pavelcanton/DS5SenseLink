@@ -1483,6 +1483,12 @@ def test_pre_rc_mutation_boundary_oracles() -> None:
     # Exact _STICK_DELTA boundary on lx/ly/rx/ry (kills GtE->Gt on L197..L198)
     base = InputState(lx=128, ly=128, rx=128, ry=128)
     anchor = _snapshot_anchor(base)
-    for axis in ("lx", "ly", "rx", "ry"):
-        assert _detect_activity(anchor, InputState(**{axis: 128 + _STICK_DELTA - 1})) is False
-        assert _detect_activity(anchor, InputState(**{axis: 128 + _STICK_DELTA})) is True
+    lo, hi = 128 + _STICK_DELTA - 1, 128 + _STICK_DELTA
+    for s_lo, s_hi in (
+        (InputState(lx=lo), InputState(lx=hi)),
+        (InputState(ly=lo), InputState(ly=hi)),
+        (InputState(rx=lo), InputState(rx=hi)),
+        (InputState(ry=lo), InputState(ry=hi)),
+    ):
+        assert _detect_activity(anchor, s_lo) is False
+        assert _detect_activity(anchor, s_hi) is True

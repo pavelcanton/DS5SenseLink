@@ -816,7 +816,7 @@ class TestInstallerW2Oracles:
         # Post-extraction install_manifest.json write fails with KeyboardInterrupt -> full rollback!
         orig_write_json = installer_mod.atomic_write_json
 
-        def _abort_on_install_manifest(path: pathlib.Path, data: object) -> None:
+        def _abort_on_install_manifest(path: pathlib.Path, data: dict[str, object]) -> None:
             if path.name == "install_manifest.json":
                 raise KeyboardInterrupt("disk abort")
             orig_write_json(path, data)
@@ -1094,7 +1094,7 @@ class TestInstallerW2Oracles:
 
         orig_write_json = installer_mod.atomic_write_json
 
-        def _fail_install_manifest_disk_full(path: pathlib.Path, data: object) -> None:
+        def _fail_install_manifest_disk_full(path: pathlib.Path, data: dict[str, object]) -> None:
             if path.name == "install_manifest.json":
                 raise OSError("manifest disk full")
             orig_write_json(path, data)
@@ -1116,7 +1116,7 @@ class TestInstallerW2Oracles:
         (game2 / "orig.ini").write_bytes(b"ORIG2")
         inst.stage_local_zip("r3_mod2", "r3.zip", _build_zip({"orig.ini": b"MOD2"}))
 
-        def _fail_install_manifest_primary(path: pathlib.Path, data: object) -> None:
+        def _fail_install_manifest_primary(path: pathlib.Path, data: dict[str, object]) -> None:
             if path.name == "install_manifest.json":
                 raise OSError("primary manifest fail")
             orig_write_json(path, data)

@@ -68,12 +68,12 @@ def test_p41b_r26_sec_003_005_wrapped_csv_urls_ipv6_semicolon_and_rfc3986_subdel
             "corp.test",
         ),
     ]
-    for raw, must_have, forbidden in ipv6_csv_cases:
+    for raw, must_have, forbidden_dom in ipv6_csv_cases:
         out_p = _scrub.scrub_pii_text(raw)
         out_u = _fs_primitives.scrub_url_secrets(raw, max_len=500)
         for out in (out_p, out_u):
             assert must_have in out, f"expected {must_have!r} in {out!r}"
-            assert forbidden not in out, f"leaked {forbidden!r} in {out!r}"
+            assert forbidden_dom not in out, f"leaked {forbidden_dom!r} in {out!r}"
 
     # Bracketed URL with path/query followed by ',status=ok' preserves trailing ',status=ok'
     out_stat = _fs_primitives.scrub_url_secrets(
@@ -199,7 +199,7 @@ def test_p41b_r26_sec_005_container_quotes_unindented_deep_unwind_headers_and_ni
     ru_path = r"Путь C:\Users\Иван\Папка не найден в системе"
     assert _scrub.scrub_pii_text(ru_path) == "Путь <path> не найден в системе"
     t0 = time.perf_counter()
-    _ = sanitize_error_message(("C:\\a " * 10_000) + " hid")
+    _ = sanitize_error_message(("C:\\a " * 10_000) + " hid")  # type: ignore[arg-type]
     assert (time.perf_counter() - t0) < 0.12
 
 

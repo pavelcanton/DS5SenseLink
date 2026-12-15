@@ -868,11 +868,15 @@ def test_concurrency_005_wasapi_open_close_race_no_uaf_or_leaks() -> None:
         on_uninit=lambda: co_uninits.append(threading.get_ident()),
     )
 
+    def _close_k32_handle(h: int) -> int:
+        closed_handles.append(int(h))
+        return 1
+
     k32_obj = SimpleNamespace(
         CreateEventW=lambda *_a: 0x7777,
         SetEvent=lambda _h: 1,
         WaitForSingleObject=lambda _h, _t: 0,
-        CloseHandle=lambda h: (closed_handles.append(int(h)), 1)[1],
+        CloseHandle=_close_k32_handle,
     )
 
     def _activate_async(_dev: Any, _iid: Any, _pv: Any, handler_ptr: int, out_op: Any) -> int:
@@ -965,9 +969,13 @@ def test_concurrency_005_wasapi_open_close_race_no_uaf_or_leaks() -> None:
         cbSize=0,
     )
 
+    def _rel_render(_p: Any) -> int:
+        ren_events.append("rel_render")
+        return 0
+
     render_box = _ComObjectBox(
         {
-            2: _WFN(_ULONG, _VP)(lambda _p: (ren_events.append("rel_render"), 0)[1]),
+            2: _WFN(_ULONG, _VP)(_rel_render),
             3: _WFN(_LONG, _VP, _UINT, _P(_VP))(lambda *_a: 0),
             4: _WFN(_LONG, _VP, _UINT, _DWORD)(lambda *_a: 0),
         }
@@ -995,10 +1003,18 @@ def test_concurrency_005_wasapi_open_close_race_no_uaf_or_leaks() -> None:
         release_start.wait(timeout=3.0)
         return 0
 
+    def _rel_client(_p: Any) -> int:
+        ren_events.append("rel_client")
+        return 0
+
+    def _stop_client(_p: Any) -> int:
+        ren_events.append("stop_client")
+        return 0
+
     client_box = _ComObjectBox(
         {
             0: _WFN(_LONG, _VP, _P(cp.ComGuid), _P(_VP))(_cli_qi),
-            2: _WFN(_ULONG, _VP)(lambda _p: (ren_events.append("rel_client"), 0)[1]),
+            2: _WFN(_ULONG, _VP)(_rel_client),
             3: _WFN(_LONG, _VP, _INT, _DWORD, ctypes.c_int64, ctypes.c_int64, _VP, _VP)(
                 lambda *_a: 0
             ),
@@ -1006,7 +1022,7 @@ def test_concurrency_005_wasapi_open_close_race_no_uaf_or_leaks() -> None:
             6: _WFN(_LONG, _VP, _P(_UINT))(lambda *_a: 0),
             8: _WFN(_LONG, _VP, _P(_VP))(_cli_get_mix),
             10: _WFN(_LONG, _VP)(_cli_start),
-            11: _WFN(_LONG, _VP)(lambda _p: (ren_events.append("stop_client"), 0)[1]),
+            11: _WFN(_LONG, _VP)(_stop_client),
             13: _WFN(_LONG, _VP, _VP)(lambda *_a: 0),
             14: _WFN(_LONG, _VP, _P(cp.ComGuid), _P(_VP))(_cli_get_svc),
         }
@@ -1037,10 +1053,14 @@ def test_concurrency_005_wasapi_open_close_race_no_uaf_or_leaks() -> None:
     ren_closed_evts: list[int] = []
     ren = wct.Win32WasapiDualSenseRender()
     ren._ole32 = _make_stub_ole32()
+    def _ren_close_handle(h: int) -> int:
+        ren_closed_evts.append(int(h))
+        return 1
+
     ren._k32 = SimpleNamespace(
         CreateEventW=lambda *_a: 0x8888,
         SetEvent=lambda _h: 1,
-        CloseHandle=lambda h: (ren_closed_evts.append(int(h)), 1)[1],
+        CloseHandle=_ren_close_handle,
     )
     ep = wc.WasapiEndpointDescriptor(
         "{ep-ds}", "Speakers (DualSense)", r"USB\VID_054C&PID_0CE6\1", True, 4
@@ -1151,7 +1171,11 @@ def test_concurrency_006_wasapi_close_setevent_order_multireader_and_coinit() ->
     cap_multi._capture = cap_box.ptr
     cap_multi._event = real_evt
     cap_multi._k32 = real_k32
-    cap_multi._fn_get_next = lambda _p, out_n: (setattr(out_n._obj, "value", 0), 0)[1]
+    def _fn_get_next(_p: Any, out_n: Any) -> int:
+        out_n._obj.value = 0
+        return 0
+
+    cap_multi._fn_get_next = _fn_get_next
     cap_multi._fn_get_buf = lambda *_a: 0
     cap_multi._fn_rel_buf = lambda *_a: 0
 
@@ -1242,9 +1266,17 @@ def test_concurrency_007_sync_high_res_timer_1ms_atomic_and_2arg_isolated() -> N
     wt._cleanup_high_res_timer_at_exit()
     calls: list[tuple[str, int]] = []
 
+    def _time_begin(ms: int) -> int:
+        calls.append(("begin", int(ms)))
+        return 0
+
+    def _time_end(ms: int) -> int:
+        calls.append(("end", int(ms)))
+        return 0
+
     fake_winmm = SimpleNamespace(
-        timeBeginPeriod=lambda ms: (calls.append(("begin", int(ms))), 0)[1],
-        timeEndPeriod=lambda ms: (calls.append(("end", int(ms))), 0)[1],
+        timeBeginPeriod=_time_begin,
+        timeEndPeriod=_time_end,
     )
     fake_k32 = SimpleNamespace(
         GetCurrentProcess=lambda: 1,
@@ -1311,7 +1343,7 @@ def test_concurrency_007_sync_high_res_timer_1ms_atomic_and_2arg_isolated() -> N
 
 
 def test_concurrency_024_hijack_watcher_serialized_start_stop_and_exitstack() -> None:
-    def _make_com_env() -> tuple[Any, Callable[..., Any], list[int], list[int]]:
+    def _make_com_env() -> tuple[Any, Callable[..., Callable[..., int]], list[int], list[int]]:
         reg_calls: list[int] = []
         unreg_calls: list[int] = []
 
@@ -1880,18 +1912,29 @@ def test_math_004_vcm_mixers_reject_nan_inf_and_keep_finite() -> None:
     base_st = [(0.25, 0.5), (-0.25, -0.5)]
 
     for bad in (float("nan"), float("inf"), float("-inf")):
-        out_l, out_r = hap._apply_vcm_planar_mixer(
-            lambda _l, _r, v=bad: ([v, 0.0], [0.0, 0.0]), base_vl, base_vr
-        )
+        def _bad_planar(
+            _l: list[float], _r: list[float], *, v: float = bad
+        ) -> tuple[list[float], list[float]]:
+            return ([v, 0.0], [0.0, 0.0])
+
+        def _bad_post(
+            _v: list[tuple[float, float]], *, v: float = bad
+        ) -> list[tuple[float, float]]:
+            return [(v, 0.0), (0.0, 0.0)]
+
+        def _bad_worker_post(
+            _v: list[tuple[float, float]], *, v: float = bad
+        ) -> list[tuple[float, float]]:
+            return [(v, v)] * ls.BT_HAPTICS_CHUNK_FRAMES
+
+        out_l, out_r = hap._apply_vcm_planar_mixer(_bad_planar, base_vl, base_vr)
         assert out_l == base_vl and out_r == base_vr
 
-        out_st = hap._apply_vcm_post_mixer(
-            lambda _v, v=bad: [(v, 0.0), (0.0, 0.0)], base_st, trusted=False
-        )
+        out_st = hap._apply_vcm_post_mixer(_bad_post, base_st, trusted=False)
         assert out_st == base_st
 
         worker = ls.LiveAudioHapticsWorker(
-            vcm_post_mixer=lambda _v, v=bad: [(v, v)] * ls.BT_HAPTICS_CHUNK_FRAMES,
+            vcm_post_mixer=_bad_worker_post,
             trusted_vcm_post_mixer=False,
         )
         assert worker._render_silent_post_mix(None) is None
@@ -1956,14 +1999,15 @@ def test_perf_009_single_pass_vcm_and_4ch_pcm16_and_mic_dsp() -> None:
 
     # (b) Deterministic structural single-pass proof (gain=0.0, 0.5, 1.0, standard + duck)
     # Proves fused unit path executes with 0 pack_4ch_pcm16, 0 general fallback, 0 Python scaling
-    for mode, gain, rl, rr in (
+    fused_cases: tuple[tuple[hap.HapticsMode, float, int, int], ...] = (
         ("standard", 0.0, 0, 0),
         ("standard", 0.5, 0, 0),
         ("standard", 0.5, 180, 90),
         ("standard", 1.0, 0, 0),
         ("transient_center_duck", 0.5, 120, 80),
         ("transient_center_duck", 1.0, 120, 80),
-    ):
+    )
+    for mode, gain, rl, rr in fused_cases:
         proc = hap.AudioToHapticsProcessor(
             hap.HapticsConfig(haptics_mode=mode, speaker_passthrough_gain=gain)
         )
@@ -1971,7 +2015,7 @@ def test_perf_009_single_pass_vcm_and_4ch_pcm16_and_mic_dsp() -> None:
         orig_unit = proc._run_fused_4ch_unit
         orig_gen = proc._run_fused_4ch_general
         orig_pack = hap.pack_4ch_pcm16
-        orig_scale = hap._scale_speaker_pair
+        orig_scale = dsp._scale_speaker_pair
 
         def _wrap_unit(*a: Any, _f: Any = orig_unit, _c: dict[str, int] = counts, **kw: Any) -> Any:
             _c["unit"] += 1
@@ -1989,19 +2033,14 @@ def test_perf_009_single_pass_vcm_and_4ch_pcm16_and_mic_dsp() -> None:
             _c["scale"] += 1
             return _f(*a, **kw)
 
-        proc._run_fused_4ch_unit = _wrap_unit
-        proc._run_fused_4ch_general = _wrap_gen
-        hap.pack_4ch_pcm16 = _wrap_pack
-        hap._scale_speaker_pair = _wrap_sc
-        try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc, "_run_fused_4ch_unit", _wrap_unit)
+            mp.setattr(proc, "_run_fused_4ch_general", _wrap_gen)
+            mp.setattr(hap, "pack_4ch_pcm16", _wrap_pack)
+            mp.setattr(hap, "_scale_speaker_pair", _wrap_sc)
             vcm_out, pcm_out = proc.process_to_vcm_and_4ch_pcm16(
                 sine_480, rumble_left=rl, rumble_right=rr
             )
-        finally:
-            proc._run_fused_4ch_unit = orig_unit
-            proc._run_fused_4ch_general = orig_gen
-            hap.pack_4ch_pcm16 = orig_pack
-            hap._scale_speaker_pair = orig_scale
         assert len(vcm_out) == 480 and len(pcm_out) == 480 * 8
         assert counts == {"unit": 1, "general": 0, "pack": 0, "scale": 0}
 

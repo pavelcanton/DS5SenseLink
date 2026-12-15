@@ -189,7 +189,8 @@ def _build_consolidated_license_files(
         "- CPython runtime (python313.dll): Python Software Foundation License v2 (PSF-2.0).",
         "- OpenSSL (libcrypto-3-x64.dll, libssl-3-x64.dll): Apache License, Version 2.0.",
         "- libmpdec (_decimal.pyd): BSD-2-Clause License, Copyright (c) 2008-2020 Stefan Krah.",
-        "- Expat XML parser (pyexpat.pyd, excluded from bundle; MIT License if present via CPython).",
+        "- Expat XML parser (pyexpat.pyd, excluded from bundle; MIT License "
+        "if present via CPython).",
         "- libffi (libffi-8.dll): Licensed under the MIT License.",
         "- PyInstaller bootloader & runtime hooks (pyi_rth_*): GPL-2.0-or-later WITH PyInstaller "
         "Bootloader Distribution Exception; runtime hooks licensed under Apache License 2.0.",

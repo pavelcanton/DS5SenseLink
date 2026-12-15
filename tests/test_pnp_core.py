@@ -1290,6 +1290,7 @@ def test_task3_win32_tray_quiet_balloon_flags_and_p4_hijack_dedup(
 
     from dualsense_bridge.audio.wasapi_com import AudioEndpointRoutingInfo, AudioRoutingSnapshot
     from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
+    from dualsense_bridge.core._runtime._tray_icon import NOTIFYICONDATAW
     from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
     from dualsense_bridge.core.win32_tray import (
         NIF_INFO,
@@ -1298,7 +1299,6 @@ def test_task3_win32_tray_quiet_balloon_flags_and_p4_hijack_dedup(
         NIIF_WARNING,
         NIM_MODIFY,
         NIN_BALLOONUSERCLICK,
-        NOTIFYICONDATAW,
         WM_TRAY_CALLBACK,
         WM_TRAY_NOTIFY,
         NullTrayBackend,

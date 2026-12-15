@@ -781,9 +781,15 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
         "zw-suf-secret-444",
     ):
         assert leaked not in dumped, f"{leaked!r} leaked in doctor export bundle"
-    assert bundle["json"]["device_meta"]["ssh_private_key"] == "<redacted>"
-    assert bundle["json"]["device_meta"]["nested"]["privatekey"] == "<redacted>"
-    assert bundle["json"]["device_meta"]["controller_model"] == "DualSense"
+    bundle_json = bundle["json"]
+    assert isinstance(bundle_json, dict)
+    dev_meta = bundle_json["device_meta"]
+    assert isinstance(dev_meta, dict)
+    assert dev_meta["ssh_private_key"] == "<redacted>"
+    nested_meta = dev_meta["nested"]
+    assert isinstance(nested_meta, dict)
+    assert nested_meta["privatekey"] == "<redacted>"
+    assert dev_meta["controller_model"] == "DualSense"
     assert "ssh_private_key" in str(bundle["markdown"])
     auth_rep = DiagnosticReport(
         os_build=22631,
@@ -905,7 +911,9 @@ def test_p41b_r6_url_controls_and_markdown_export_integrity() -> None:
         device_meta={"detected": False, "cookie": "sid=synth_sup_ck"},
     )
     assert "synth_sup_ck" not in json.dumps(sup, allow_nan=False)
-    assert "- **cookie:** `<redacted>`" in str(sup["doctor"]["markdown"])
+    sup_doc = sup["doctor"]
+    assert isinstance(sup_doc, dict)
+    assert "- **cookie:** `<redacted>`" in str(sup_doc["markdown"])
 
 
 # ---------------------------------------------------------------------------
@@ -985,7 +993,11 @@ def test_p41b_r7_scanner_incremental_obf_multi_url_and_meta() -> None:
         rep,
         app_version="0.8.2",
         os_build=22631,
-        device_meta={"pass": {"raw": "np_999"}, "pwd": [{"x": "npwd_888"}], _SecKey(): "v_sec"},
+        device_meta={
+            "pass": {"raw": "np_999"},
+            "pwd": [{"x": "npwd_888"}],
+            _SecKey(): "v_sec",  # type: ignore[dict-item]
+        },
     )
     dumped = json.dumps(bundle, allow_nan=False)
     for bad in ("np_999", "npwd_888", "raw_seckey_999", "v_sec", "AliceCode"):
@@ -1292,7 +1304,7 @@ def test_p41b_r9_sec_005_json_headers_quoted_next_key_and_win_paths() -> None:
 
 
 def test_p41b_r9_sec_006_camelcase_collapsed_seps_leaf_and_nested_mac() -> None:
-    payload = {
+    payload: dict[str, object] = {
         "btMac": "aabbccddeeff",
         "deviceMac": "112233445566",
         "installDir": "relative_game_folder_99",
@@ -1329,9 +1341,19 @@ def test_p41b_r9_sec_006_camelcase_collapsed_seps_leaf_and_nested_mac() -> None:
     dumped_s = json.dumps(sup, allow_nan=False)
     for bad in (*bad_vals, "relative_game_folder_99", "hid_rel_path_99"):
         assert bad not in dumped_s, f"{bad!r} leaked in support bundle"
-    assert sup["doctor"]["json"]["report"]["items"][0]["details"]["mac_address"] == (
-        "AA:BB:CC:**:**:**"
-    )
+    sup_doc = sup["doctor"]
+    assert isinstance(sup_doc, dict)
+    sup_json = sup_doc["json"]
+    assert isinstance(sup_json, dict)
+    sup_report = sup_json["report"]
+    assert isinstance(sup_report, dict)
+    sup_items = sup_report["items"]
+    assert isinstance(sup_items, list)
+    first_item = sup_items[0]
+    assert isinstance(first_item, dict)
+    first_details = first_item["details"]
+    assert isinstance(first_details, dict)
+    assert first_details["mac_address"] == "AA:BB:CC:**:**:**"
 
 
 def test_p41b_r9_perf_002_linear_obf_and_closers() -> None:
@@ -1453,7 +1475,7 @@ def test_p41b_r10_sec_005_rfc3986_apostrophe_and_json_multiline_empty_headers() 
 
 
 def test_p41b_r10_sec_006_acronyms_allcaps_leaf_sn_and_mac_key_parity() -> None:
-    payload = {
+    payload: dict[str, object] = {
         "BTMac": "deadbeefcafe",
         "BTMAC": "aabbccddeeff",
         "HIDPath": "synth_hid_path_999",
@@ -1470,7 +1492,7 @@ def test_p41b_r10_sec_006_acronyms_allcaps_leaf_sn_and_mac_key_parity() -> None:
         "peer_mac_address": "5566778899aa",
         "primaryMacAddress": "66778899aabb",
     }
-    bads = tuple(payload.values())
+    bads = tuple(str(v) for v in payload.values())
     diag = _scrub.scrub_diag_value(payload)
     dumped_d = json.dumps(diag, allow_nan=False)
     for bad in bads:
@@ -1641,7 +1663,7 @@ def test_p41b_r11_sec_005_json_kv_containers_double_json_pydict_and_url_quotes()
 
 
 def test_p41b_r11_sec_006_raw_path_mac_key_parity_and_set_redaction() -> None:
-    payload = {
+    payload: dict[str, object] = {
         r"C:\Users\Alice\mac_address": "112233445566",
         r"C:\Users\Alice\bt_mac": {"addr": "aabbccddeeff"},
         "CLIENTMAC": "deadbeefcafe",
@@ -1917,7 +1939,7 @@ def test_p41b_r13_sec_005_json_safe_macs_container_macs_and_ipv6_zone_colon() ->
 
 
 def test_p41b_r13_sec_006_control_whitespace_policy_keys() -> None:
-    payload = {
+    payload: dict[str, object] = {
         "api\tkey": "tab_k_999",
         "private\nkey": "nl_pk_999",
         "ssh_private\rkey": "cr_pk_999",
@@ -1932,7 +1954,7 @@ def test_p41b_r13_sec_006_control_whitespace_policy_keys() -> None:
         "mac\taddress": "aabbccddeeff",
         "mac\raddr": "112233445566",
     }
-    bads = tuple(payload.values())
+    bads = tuple(str(v) for v in payload.values())
     d_diag = json.dumps(_scrub.scrub_diag_value(payload), allow_nan=False)
     for bad in bads:
         assert bad not in d_diag, f"{bad!r} leaked in scrub_diag_value"

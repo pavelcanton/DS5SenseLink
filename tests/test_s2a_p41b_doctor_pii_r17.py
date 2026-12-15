@@ -128,7 +128,7 @@ def test_p41b_r17_sec_005_esc_url_creds_3label_domain_bluetoothmac_and_sony_oui(
 
 
 def test_p41b_r17_sec_006_bluetoothmac_dict_and_hmac_mode_non_overredaction() -> None:
-    payload = {
+    payload: dict[str, object] = {
         "bluetoothmac": "aabbccddeeff",
         "bluetoothmac1": "112233445566",
         "meshmac": "deadbeefcafe",
@@ -149,7 +149,11 @@ def test_p41b_r17_sec_006_bluetoothmac_dict_and_hmac_mode_non_overredaction() ->
     bundle = report_export.build_doctor_export_bundle(
         rep, app_version="0.8.2", os_build=22631, device_meta=payload
     )
-    d_b = json.dumps(bundle["json"], allow_nan=False)
+    bundle_json = bundle["json"]
+    assert isinstance(bundle_json, dict)
+    d_b = json.dumps(bundle_json, allow_nan=False)
     for bad in ("aabbccddeeff", "112233445566", "deadbeefcafe", "001122334455"):
         assert bad not in d_b
-    assert bundle["json"]["device_meta"]["hmac_mode"] == "sha256"
+    dev_meta = bundle_json["device_meta"]
+    assert isinstance(dev_meta, dict)
+    assert dev_meta["hmac_mode"] == "sha256"

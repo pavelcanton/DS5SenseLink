@@ -633,14 +633,14 @@ def test_bug055_dsx_udp_races_audio_loop_stop_self_port_and_error_counts() -> No
     srv2 = dsx_udp.DsxUdpServer(eng, host="127.0.0.1", port=0)
     bind_entered = threading.Event()
     release_bind = threading.Event()
-    orig_bind = dsx_udp.bind_loopback_datagram
+    dsx_udp_mod: Any = dsx_udp
+    orig_bind: Any = dsx_udp_mod.bind_loopback_datagram
 
     async def _slow_bind(*a: Any, **kw: Any) -> Any:
         bind_entered.set()
         await asyncio.to_thread(release_bind.wait, 2.0)
         return await orig_bind(*a, **kw)
 
-    dsx_udp_mod: Any = dsx_udp
     dsx_udp_mod.bind_loopback_datagram = _slow_bind
     try:
         t_start = threading.Thread(target=lambda: loop_a.run_until_complete(srv2.start()))

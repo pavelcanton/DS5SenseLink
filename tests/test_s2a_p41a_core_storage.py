@@ -15,6 +15,7 @@ import pathlib
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -90,7 +91,7 @@ def _close_win32_handle(handle: int) -> None:
 
 
 @contextlib.contextmanager
-def _transient_exclusive_lock(path: pathlib.Path, hold_s: float = 0.08):
+def _transient_exclusive_lock(path: pathlib.Path, hold_s: float = 0.08) -> Iterator[None]:
     """Hold a real Win32 exclusive lock on path for hold_s in a background thread."""
     locked_ev = threading.Event()
     release_ev = threading.Event()
@@ -121,7 +122,7 @@ def _transient_exclusive_lock(path: pathlib.Path, hold_s: float = 0.08):
 
 
 @contextlib.contextmanager
-def _ntfs_junction(link_path: pathlib.Path, target_dir: pathlib.Path):
+def _ntfs_junction(link_path: pathlib.Path, target_dir: pathlib.Path) -> Iterator[pathlib.Path]:
     """Create a real NTFS directory junction on Windows via _winapi and remove it cleanly."""
     import _winapi
 
@@ -500,16 +501,16 @@ def test_p41a_bug_044_and_sec_024_scan_policy_backup_cap_size_and_xbox_layout(
     assert len(list(data_dir.glob("user_scan_dirs.json.corrupt*.bak"))) == 1
 
     # _backup_corrupt_scan_dirs_if_needed must check symlink/reparse BEFORE exists()
-    class _OrderSpyPath(type(target)):
+    class _OrderSpyPath(pathlib.Path):
         calls: list[str] = []
 
         def exists(self, *a: Any, **kw: Any) -> bool:
             self.calls.append("exists")
-            return super().exists(*a, **kw)
+            return bool(super().exists(*a, **kw))
 
         def is_symlink(self) -> bool:
             self.calls.append("is_symlink")
-            return super().is_symlink()
+            return bool(super().is_symlink())
 
     spy = _OrderSpyPath(target)
     spy.calls = []

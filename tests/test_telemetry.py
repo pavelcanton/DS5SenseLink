@@ -1659,7 +1659,7 @@ class TestTelemetryReceiverConcurrencyOracle:
                 codemasters_port=-1,
                 shm_reader=lambda _n, _s: None,
             )
-            mgr._safe_poll_once = lambda: None
+            object.__setattr__(mgr, "_safe_poll_once", lambda: None)
             await mgr.start(poll_hz=60.0)
             try:
                 assert mgr._task is not None

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from tests._waiver_helpers import allow_mock
 
-from dualsense_bridge.audio import haptics
+from dualsense_bridge.audio import dsp, haptics
 from dualsense_bridge.core import game_scanner
 from dualsense_bridge.doctor import conflicts
 
@@ -122,7 +122,7 @@ def _legacy_process_4ch(
     g = proc.config.speaker_passthrough_gain
     g = g if math.isfinite(g) and g > 0.0 else 0.0
     buf = [0] * (n * 4)
-    haptics._fill_4ch_pcm16_samples(frames, vcm, buf, g)
+    dsp._fill_4ch_pcm16_samples(frames, vcm, buf, g)
     out_h = array.array("h", buf)
     if sys.byteorder != "little":
         out_h.byteswap()
