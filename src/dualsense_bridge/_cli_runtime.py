@@ -800,11 +800,18 @@ async def cleanup_aborted_tray_start(
             _spawn_tray_stop_thread(tray, None)
     if not start_fut.done():
         start_fut.add_done_callback(_on_late_start)
-    with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+    with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(asyncio.to_thread(done_evt.wait, 2.0), timeout=2.2)
     if not start_fut.done():
-        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        cur = asyncio.current_task()
+        base_canc = cur.cancelling() if cur is not None else 0
+        try:
             await asyncio.wait_for(asyncio.shield(start_fut), timeout=0.5)
+        except TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            if cur is not None and cur.cancelling() > base_canc:
+                raise
 async def start_tray_controller(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, *, open_url: Callable[[str], Any],

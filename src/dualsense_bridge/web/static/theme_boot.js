@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Synchronous Zero-FOUC Theme & Mode Boot (Strict CSP) */
+/* DS5SenseLink v0.8.1 — Synchronous Zero-FOUC Theme & Mode Boot (Strict CSP) */
 "use strict";
 
 (function () {

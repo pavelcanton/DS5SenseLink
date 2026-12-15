@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Shared PS5 DualSense SVG Builder & Live Updater (Strict CSP) */
+/* DS5SenseLink v0.8.1 — Shared PS5 DualSense SVG Builder & Live Updater (Strict CSP) */
 "use strict";
 
 (function () {
@@ -9,7 +9,7 @@
     bow: "Лук", galloping: "Галоп", machine: "Пулемёт",
   };
   const STOP_RU = {
-    idle: "Свободен", resisting: "Упор", weapon_wall: "Стена", weapon_fired: "Выстрел", vibrating: "Вибр.",
+    idle: "Свободен", resisting: "Упор", weapon_ready: "Взвод", weapon_wall: "Стена", weapon_fired: "Выстрел", vibrating: "Вибр.",
   };
 
   function finiteNum(val, fb = 0) {

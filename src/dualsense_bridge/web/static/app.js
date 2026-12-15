@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
+/* DS5SenseLink v0.8.1 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
 "use strict";
 const $ = (id) => document.getElementById(id);
 const LOOPBACK_MODE_LABELS = {

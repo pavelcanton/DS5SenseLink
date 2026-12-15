@@ -187,7 +187,7 @@ def _build_consolidated_license_files(
         "",
         "Runtime & Native Component Notices:",
         "- CPython runtime (python313.dll): Python Software Foundation License v2 (PSF-2.0).",
-        "- OpenSSL (libcrypto-3.dll, libssl-3.dll): Apache License, Version 2.0.",
+        "- OpenSSL (libcrypto-3-x64.dll, libssl-3-x64.dll): Apache License, Version 2.0.",
         "- libmpdec (_decimal.pyd): BSD-2-Clause License, Copyright (c) 2008-2020 Stefan Krah.",
         "- Expat XML parser (pyexpat.pyd, excluded from bundle; MIT License if present via CPython).",
         "- libffi (libffi-8.dll): Licensed under the MIT License.",
@@ -219,16 +219,45 @@ def _build_consolidated_license_files(
     tpl_sections.extend(
         [
             "--- Bundled Native CPython Libraries (OpenSSL / libmpdec / Expat / libffi) ---",
-            "OpenSSL (libcrypto-3.dll / libssl-3.dll): Apache License, Version 2.0 "
+            "OpenSSL (libcrypto-3-x64.dll / libssl-3-x64.dll): Apache License, Version 2.0 "
             "(full Apache-2.0 text included above under aiohttp/propcache/yarl).",
-            "libmpdec (_decimal.pyd): BSD-2-Clause License — Copyright (c) 2008-2020 Stefan Krah. "
-            "All rights reserved. Redistribution and use in source and binary forms, with or "
-            "without modification, are permitted provided that the above copyright notice, this "
-            "list of conditions, and the standard BSD-2-Clause disclaimer are retained.",
+            "",
+            "libmpdec (_decimal.pyd) — BSD-2-Clause License:",
+            "Copyright (c) 2008-2020 Stefan Krah. All rights reserved.",
+            "Redistribution and use in source and binary forms, with or without modification, "
+            "are permitted provided that the following conditions are met:",
+            "1. Redistributions of source code must retain the above copyright notice, this "
+            "list of conditions and the following disclaimer.",
+            "2. Redistributions in binary form must reproduce the above copyright notice, this "
+            "list of conditions and the following disclaimer in the documentation and/or other "
+            "materials provided with the distribution.",
+            'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND '
+            "ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED "
+            "WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. "
+            "IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, "
+            "INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT "
+            "NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR "
+            "PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, "
+            "WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) "
+            "ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE "
+            "POSSIBILITY OF SUCH DAMAGE.",
+            "",
             "Expat (pyexpat.pyd, excluded from this standalone bundle): MIT License — "
             "Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper; "
             "Copyright (c) 2001-2026 Expat maintainers.",
-            "libffi (libffi-8.dll): MIT License (see CPython LICENSE.txt above).",
+            "",
+            "libffi (libffi-8.dll) — MIT License:",
+            "Copyright (c) 1996-2026 Anthony Green, Red Hat, Inc. and others.",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy of "
+            'this software and associated documentation files (the "Software"), to deal in the '
+            "Software without restriction, including without limitation the rights to use, copy, "
+            "modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, "
+            "and to permit persons to whom the Software is furnished to do so, subject to the "
+            "following conditions: The above copyright notice and this permission notice shall be "
+            "included in all copies or substantial portions of the Software. THE SOFTWARE IS "
+            'PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT '
+            "NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE "
+            "AND NONINFRINGEMENT.",
             "",
         ]
     )

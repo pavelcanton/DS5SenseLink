@@ -54,7 +54,7 @@
   Сам подключается к телеметрии популярных симуляторов (*Forza Horizon/Motorsport, F1, Assetto Corsa, BeamNG.drive, DiRT Rally 2.0, EA SPORTS WRC, Euro/American Truck Simulator*) и автоматически поднимает гироскоп для эмуляторов (*Cemu, Dolphin, Ryujinx, yuzu, RPCS3* и др.).
 
 - **Mod Hub — проверенные DualSense-моды с откатом в 1 клик**  
-  Каталог из **27 проверенных модов** (курки, вибрация, иконки PlayStation) с автоматической проверкой контрольных сумм SHA-256, контролем после обновлений игры и мгновенным откатом — удобно отключать перед входом в онлайн.
+  Каталог из **25 проверенных модов** (курки, вибрация, иконки PlayStation) с автоматической проверкой контрольных сумм SHA-256, контролем после обновлений игры и мгновенным откатом — удобно отключать перед входом в онлайн.
 
 - **Диагностика ПК и тест геймпада (только чтение)**  
   Встроенный **System Doctor** находит типичные проблемы (конфликт Steam Input, перехват звука Windows, сбитая громкость хаптики, статус `DS5Dongle`), а **Controller Health Lab** измеряет частоту опроса, дрейф и точность стиков **без единой записи в память геймпада**.
@@ -103,7 +103,7 @@
 | :---: | :---: |
 | [![DSX UDP 6969 & Wiretap](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) | [![Игры и Профили](docs/screenshots/games.png)](docs/screenshots/games.png) |
 
-| Mod Hub (27 модов) | Гайд по железу и выбору адаптера |
+| Mod Hub (25 модов) | Гайд по железу и выбору адаптера |
 | :---: | :---: |
 | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) | [![Гайд покупки DualSense](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png) |
 

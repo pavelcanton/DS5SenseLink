@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
+/* DS5SenseLink v0.8.1 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -104,7 +104,7 @@
     on("btn-apply-trigger", "click", safeAction("btn-apply-trigger", async () => {
       enforceTriggerBounds();
       const parsedZones = parseStrictZones($("trig-zones").value);
-      if (parsedZones === false) throw new Error("10-Zone Curve требует ровно 10 целых чисел 0..8.");
+      if (parsedZones === false) throw new Error("Кривая из 10 зон требует ровно 10 целых чисел 0..8.");
       const payload = { side: $("trig-side").value, trigger: {
         mode: $("trig-mode").value, position: Number($("trig-pos").value), end_position: Number($("trig-end").value),
         strength: Number($("trig-str").value), frequency: Number($("trig-freq").value), snap_force: Number($("trig-snap").value),

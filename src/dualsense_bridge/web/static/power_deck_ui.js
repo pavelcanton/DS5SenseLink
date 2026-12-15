@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — FW2 F3 Hardware Mute/Edge Deck & F4 Eco-Battery Guardian / Dynamic Lightbar (Strict CSP) */
+/* DS5SenseLink v0.8.1 — FW2 F3 Hardware Mute/Edge Deck & F4 Eco-Battery Guardian / Dynamic Lightbar (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);

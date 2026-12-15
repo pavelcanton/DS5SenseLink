@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
+/* DS5SenseLink v0.8.1 — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);

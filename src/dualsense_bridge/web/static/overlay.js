@@ -11,12 +11,12 @@
   const LABELS = {
     en: {
       offline: "OFFLINE", reconnecting: "RECONNECTING", bat: "BAT", batErr: "BAT ERR",
-      paused: "PAUSED", idle: "IDLE", yield: "YIELD",
+      paused: "PAUSED", idle: "IDLE", yield: "YIELD", act: "ACT", defaultProfile: "DEFAULT",
       triggers: "TRIGGERS L2 / R2", haptics: "VCM HAPTICS", gyro: "GYRO / TILT", pad: "INPUT PAD",
     },
     ru: {
       offline: "ОЖИДАНИЕ", reconnecting: "ПОДКЛЮЧЕНИЕ", bat: "ЗАРЯД", batErr: "ЗАРЯД ОШ.",
-      paused: "ПАУЗА", idle: "ПОКОЙ", yield: "УСТУПКА",
+      paused: "ПАУЗА", idle: "ПОКОЙ", yield: "УСТУПКА", act: "АКТ", defaultProfile: "По умолчанию",
       triggers: "КУРКИ L2 / R2", haptics: "VCM ХАПТИКА", gyro: "ГИРОСКОП", pad: "ГЕЙМПАД",
     },
   };
@@ -275,7 +275,7 @@
     }
     setText($("ov-lbl-triggers"), txt("triggers")); setText($("ov-lbl-haptics"), txt("haptics"));
     setText($("ov-lbl-gyro"), txt("gyro")); setText($("ov-lbl-pad"), txt("pad"));
-    setText($("ov-conn"), txt("offline")); setText($("ov-battery"), `${txt("bat")} —`);
+    setText($("ov-conn"), txt("offline")); setText($("ov-battery"), `${txt("bat")} —`); setText($("ov-profile"), txt("defaultProfile"));
     setText($("ov-hap-mode"), txt("idle")); setText($("ov-pad-act"), txt("idle"));
     if (activeLang === "ru") Object.entries(ARIA_RU).forEach(([id, lbl]) => setAttr($(id), "aria-label", lbl));
 
@@ -609,7 +609,7 @@
     setAttr($("ov-pad-ls"), "cx", (82 + st(inp.lx)).toFixed(1)); setAttr($("ov-pad-ls"), "cy", (74 + st(inp.ly)).toFixed(1));
     setAttr($("ov-pad-rs"), "cx", (138 + st(inp.rx)).toFixed(1)); setAttr($("ov-pad-rs"), "cy", (74 + st(inp.ry)).toFixed(1));
     setAttr($("ov-pad-lbl"), "stroke", lbHex); setAttr($("ov-pad-lbr"), "stroke", lbHex);
-    setText($("ov-pad-act"), !connected ? txt("offline") : (act > 0 ? `ACT ${act}` : txt("idle")));
+    setText($("ov-pad-act"), !connected ? txt("offline") : (act > 0 ? `${txt("act")} ${act}` : txt("idle")));
   }
 
   function fetchInitialState() {

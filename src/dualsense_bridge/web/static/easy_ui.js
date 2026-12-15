@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
+/* DS5SenseLink v0.8.1 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -9,7 +9,7 @@
   const osLightMq = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: light)") : null;
   const PRESET_LBL = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
   const UF2_DEFAULT_URL = "https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0";
-  const STOP_STATUS_RU = { idle: "Свободен", resisting: "Упор курка", weapon_wall: "Спуск оружия", weapon_fired: "Выстрел", vibrating: "Вибрация" };
+  const STOP_STATUS_RU = { idle: "Свободен", resisting: "Упор курка", weapon_ready: "Взвод", weapon_wall: "Спуск оружия", weapon_fired: "Выстрел", vibrating: "Вибрация" };
   const FEEL_TILES = [["auto", "🎯 Авто", "Сам подбирает под игру"], ["fps", "🔫 Шутер", "Чёткий спуск R2 + прицел L2"],
     ["race", "🏎️ Гонки", "Педаль тормоза L2 + газ R2"], ["story", "🎬 Сюжет", "Мягкий отклик + вибрация"], ["eco", "🍃 Эко", "Тише и бережёт заряд"],
   ];
@@ -267,9 +267,14 @@
     const linkEl = $("easy-dongle-link"); if (linkEl) window.DSB.setAttr(linkEl, "href", isSafeHttps(d.uf2_url) ? d.uf2_url.trim() : UF2_DEFAULT_URL);
     const shaEl = $("easy-dongle-sha"); if (shaEl) { shaEl.classList.toggle("hidden", !showUf2); if (showUf2) shaEl.textContent = d.uf2_sha256 ? `${uf2Name} · SHA-256: ${d.uf2_sha256}` : `Проверьте контрольную сумму файла ${uf2Name} перед копированием на RPI-RP2 / RP2350.`; }
   }
+  function togglePrimaryBtn(node, isPrimary) {
+    if (!node || !node.classList) return;
+    node.classList.toggle("btn-primary", Boolean(isPrimary));
+    node.classList.toggle("btn-secondary", !isPrimary);
+  }
   function updateCouchUi() {
     const btn = $("easy-btn-couch"), cCh = $("easy-chk-couch-chords"), cNv = $("easy-chk-couch-nav"), active = state.chordsEnabled || state.couchNavEnabled;
-    if (btn) { window.DSB.setText(btn, active ? "🛋️ Управление с дивана (вкл)" : "🛋️ Управление с дивана (выкл)"); window.DSB.setClass(btn, active ? "btn btn-primary" : "btn btn-secondary"); }
+    if (btn) { window.DSB.setText(btn, active ? "🛋️ Управление с дивана (вкл)" : "🛋️ Управление с дивана (выкл)"); togglePrimaryBtn(btn, active); }
     if (cCh && cCh.checked !== state.chordsEnabled) cCh.checked = state.chordsEnabled;
     if (cNv && cNv.checked !== state.couchNavEnabled) cNv.checked = state.couchNavEnabled; if (!state.couchNavEnabled) clearGpFocus();
   }
@@ -395,7 +400,7 @@
     if (pauseBtn) {
       window.DSB.setAttr(pauseBtn, "aria-pressed", String(state.manualPause));
       window.DSB.setText(pauseBtn, state.manualPause ? "▶ Продолжить" : "⏸ Пауза моста");
-      window.DSB.setClass(pauseBtn, state.manualPause ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs");
+      togglePrimaryBtn(pauseBtn, state.manualPause);
     }
     const lhRun = Boolean(snap.audio && snap.audio.live_haptics && snap.audio.live_haptics.running);
     state.liveHapRunning = lhRun;
@@ -403,7 +408,7 @@
     if (lhBtn) {
       window.DSB.setAttr(lhBtn, "aria-pressed", String(lhRun));
       window.DSB.setText(lhBtn, lhRun ? "🎵 Живая хаптика: Вкл" : "🎵 Живая хаптика: Выкл");
-      window.DSB.setClass(lhBtn, lhRun ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs");
+      togglePrimaryBtn(lhBtn, lhRun);
     }
     const revEl = $("easy-board-rev");
     if (revEl && snap.board_revision && snap.board_revision.bdm_revision) {
@@ -578,7 +583,7 @@
     liveHapBtn.addEventListener("click", safeBtn(liveHapBtn, async () => {
       if (state.liveHapRunning) { await api().apiJson("/api/audio/live/stop", "POST", {}); state.liveHapRunning = false; notify("Живая аудио-хаптика остановлена."); }
       else { await api().apiJson("/api/audio/live/start", "POST", { sink_mode: "auto" }); state.liveHapRunning = true; notify("Живая аудио-хаптика запущена."); }
-      window.DSB.setAttr(liveHapBtn, "aria-pressed", String(state.liveHapRunning)); window.DSB.setText(liveHapBtn, state.liveHapRunning ? "🎵 Живая хаптика: Вкл" : "🎵 Живая хаптика: Выкл"); window.DSB.setClass(liveHapBtn, state.liveHapRunning ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs");
+      window.DSB.setAttr(liveHapBtn, "aria-pressed", String(state.liveHapRunning)); window.DSB.setText(liveHapBtn, state.liveHapRunning ? "🎵 Живая хаптика: Вкл" : "🎵 Живая хаптика: Выкл"); togglePrimaryBtn(liveHapBtn, state.liveHapRunning);
     }));
     const pgBtns = PLAYGROUND_BTNS.map(([sens, lbl]) => {
       const b = el("button", { id: `easy-pg-${sens}`, type: "button", className: sens === "stop" ? "btn btn-ghost btn-xs" : "btn btn-secondary btn-xs", "data-sensation": sens, "aria-pressed": sens === "stop" ? undefined : "false", textContent: lbl });

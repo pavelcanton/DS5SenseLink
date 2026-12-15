@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
+/* DS5SenseLink v0.8.1 — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);

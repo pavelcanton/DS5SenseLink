@@ -54,7 +54,7 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
   Automatically hooks telemetry for popular sims (*Forza Horizon/Motorsport, F1, Assetto Corsa, BeamNG.drive, DiRT Rally 2.0, EA SPORTS WRC, Euro/American Truck Simulator*) and auto-starts local DSU gyro motion for emulators (*Cemu, Dolphin, Ryujinx, yuzu, RPCS3*, etc.).
 
 - **Mod Hub with 1-Click Rollback**  
-  Curated catalog of **27 verified DualSense mods** (adaptive triggers, haptics, PlayStation button prompts) with SHA-256 checksum verification, post-patch health checks, and 1-click rollback before jumping into online multiplayer.
+  Curated catalog of **25 verified DualSense mods** (adaptive triggers, haptics, PlayStation button prompts) with SHA-256 checksum verification, post-patch health checks, and 1-click rollback before jumping into online multiplayer.
 
 - **Read-Only PC Diagnostics & Controller Health Lab**  
   **System Doctor** catches common setup pitfalls (Steam Input conflicts, Windows audio hijacks, muted haptics endpoint, `DS5Dongle` status), while **Controller Health Lab** measures polling rate, stick drift, circularity, and snapback with **zero NVS/EEPROM writes**.
@@ -103,7 +103,7 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
 | :---: | :---: |
 | [![DSX UDP 6969 & Wiretap](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) | [![Games & Profiles](docs/screenshots/games.png)](docs/screenshots/games.png) |
 
-| Mod Hub (27 Mods) | Buyer's Guide & Hardware Setup |
+| Mod Hub (25 Mods) | Buyer's Guide & Hardware Setup |
 | :---: | :---: |
 | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) | [![DualSense Buyer's Guide](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png) |
 

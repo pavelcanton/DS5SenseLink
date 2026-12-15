@@ -333,6 +333,13 @@ def _sanitize_tolerant_doc_with_extras(
         return {}, {}, True
     known_root, raw_root_extra = _fg.split_known_and_extra_fields(parsed, _ALLOWED_ROOT_KEYS)
     extras: dict[str, Any] = _strip_forbidden_extra(raw_root_extra)
+    raw_sv = known_root.get("schema_version")
+    if (
+        isinstance(raw_sv, int)
+        and not isinstance(raw_sv, bool)
+        and raw_sv > SETTINGS_SCHEMA_VERSION
+    ):
+        extras["schema_version"] = raw_sv
     out: dict[str, Any] = {}
     if "default_profile_id" in known_root and isinstance(known_root["default_profile_id"], str):
         with contextlib.suppress(ValueError):
@@ -403,8 +410,16 @@ class ProSettingsStore:
         bak_doc, bak_extras, bak_corrupt = self._read_single_json_locked(self._bak_path)
         if bak_doc is not None and not bak_corrupt:
             with contextlib.suppress(OSError, ValueError):
+                bak_sv = bak_extras.get("schema_version")
+                ver = (
+                    bak_sv
+                    if isinstance(bak_sv, int)
+                    and not isinstance(bak_sv, bool)
+                    and bak_sv > SETTINGS_SCHEMA_VERSION
+                    else SETTINGS_SCHEMA_VERSION
+                )
                 merged = _fg.merge_preserved_extra(
-                    {"schema_version": SETTINGS_SCHEMA_VERSION, **bak_doc}, bak_extras
+                    {"schema_version": ver, **bak_doc}, bak_extras
                 )
                 _fg.atomic_write_text(target, _serialize_bounded_settings(merged))
             return bak_doc, bak_extras, False
@@ -418,9 +433,15 @@ class ProSettingsStore:
         _fg.refuse_symlink_or_reparse(target, label="settings.json")
         _fg.refuse_symlink_or_reparse(self._bak_path, label="settings.json.bak")
         safe_extras = _strip_forbidden_extra(extras) if extras else None
-        payload = _fg.merge_preserved_extra(
-            {"schema_version": SETTINGS_SCHEMA_VERSION, **doc}, safe_extras
+        extra_sv = safe_extras.get("schema_version") if safe_extras else None
+        ver = (
+            extra_sv
+            if isinstance(extra_sv, int)
+            and not isinstance(extra_sv, bool)
+            and extra_sv > SETTINGS_SCHEMA_VERSION
+            else SETTINGS_SCHEMA_VERSION
         )
+        payload = _fg.merge_preserved_extra({"schema_version": ver, **doc}, safe_extras)
         serialized = _serialize_bounded_settings(payload)
         if target.exists():
             with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
