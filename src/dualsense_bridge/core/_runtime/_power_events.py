@@ -847,10 +847,11 @@ def run_guarded_bt_disconnect(
         return res
     res_dict: dict[str, Any] | None = None
     try:
-        res_dict = pg_mod.disconnect_bluetooth_device(
+        raw_res: dict[str, Any] = pg_mod.disconnect_bluetooth_device(
             safe_mac, ops=coord._bt_disconnect_ops
         ).to_dict()
-        return res_dict
+        res_dict = raw_res
+        return raw_res
     finally:
         with coord._lock:
             coord._bt_disconnect_in_flight = False
