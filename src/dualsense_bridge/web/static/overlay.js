@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
+/* DS5SenseLink v0.8.3 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
 "use strict";
 
 (function () {
@@ -71,6 +71,7 @@
   let wsTelemetryEpoch = 0;
   let batteryHidden = false;
   let padVisible = false;
+  let showRawExe = false;
   let activeLang = "en";
   let activeTheme = "dark";
   let activeLayout = "full";
@@ -172,6 +173,7 @@
       if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", redraw);
     });
     if (typeof ResizeObserver === "function") {
+      let roRaf = false;
       const ro = new ResizeObserver((entries) => {
         if (Array.isArray(entries)) {
           entries.forEach((e) => {
@@ -181,7 +183,11 @@
             }
           });
         }
-        redraw();
+        if (roRaf) return;
+        roRaf = true;
+        const run = () => { roRaf = false; redraw(); };
+        if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run);
+        else run();
       });
       const tc = $("ov-trig-canvas"), gc = $("ov-gyro-canvas");
       if (tc) ro.observe(tc);
@@ -265,6 +271,8 @@
     if (hideOffline === "1" || hideOffline === "true") {
       if (root) setAttr(root, "data-ov-hide-offline", "1");
     }
+    const rawShowExe = (params.get("show_exe") || "").trim().toLowerCase();
+    showRawExe = rawShowExe === "1" || rawShowExe === "true";
 
     const rawLang = (params.get("lang") || "").trim().toLowerCase();
     activeLang = rawLang === "ru" ? "ru" : "en";
@@ -545,7 +553,7 @@
     const connTag = !connected ? "offline" : arb.yield_active ? "yield" : rawMode === "usb" ? "usb" : rawMode === "bluetooth" ? "bluetooth" : "mock";
     const lbHex = connected ? rgbToHex(out.lightbar_rgb) : "#334155";
     const src = String(arb.active_source || "DEFAULT").trim() || "DEFAULT", lbl = String(arb.label || "").trim();
-    const gameTxt = arb.active_game || arb.active_game_title || arb.foreground_exe || "DS5SenseLink";
+    const gameTxt = arb.active_game || arb.active_game_title || (showRawExe ? arb.foreground_exe : "") || "DS5SenseLink";
     const sig = `${wsOpen ? 1 : 0}|${connected ? 1 : 0}|${connTag}|${rawMode}|${lbHex}|${gameTxt}|${src}|${lbl}|${inp.battery_percent}|${inp.battery_status}|${live.running ? 1 : 0}|${live.paused ? 1 : 0}|${live.sink_mode || ""}|${inp.buttons_0 || 0}|${inp.buttons_1 || 0}|${inp.buttons_2 || 0}|${inp.dpad ?? 8}`;
     const stateChanged = sig !== lastDomSig;
     if (stateChanged) {

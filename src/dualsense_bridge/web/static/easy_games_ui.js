@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Simple Mode Smart Game & Mod Hub, Visible Dependencies & Tailored Profiles (Strict CSP) */
+/* DS5SenseLink v0.8.3 — Simple Mode Smart Game & Mod Hub, Visible Dependencies & Tailored Profiles (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -146,44 +146,41 @@
       el("option", { value: "default", textContent: "Родной DualSense (авто-уступка)" }),
     ]);
     const pickBtn = el("button", { id: "easy-cg-pick-running", type: "button", className: "btn btn-secondary btn-xs", "aria-expanded": "false", "aria-controls": "easy-cg-running-list", textContent: "🎯 Выбрать из запущенных" });
-    const candBox = el("div", { id: "easy-cg-running-list", className: "btn-row wrap mt-xs hidden" });
+    const candBox = el("div", { id: "easy-cg-running-list", className: "running-cand-box mt-xs hidden" });
     const saveBtn = el("button", { id: "easy-cg-submit", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить игру" });
     pickBtn.addEventListener("click", safeBtn(pickBtn, async () => {
-      const res = await api().apiJson("/api/games/running-candidates");
-      const list = (res && res.candidates) || [];
+      const list = ((await api().apiJson("/api/games/running-candidates")) || {}).candidates || [];
       candBox.replaceChildren(); candBox.classList.remove("hidden"); pickBtn.setAttribute("aria-expanded", "true");
       if (!list.length) { candBox.append(el("span", { className: "hint", textContent: "Запущенных игр не найдено." })); return; }
-      list.slice(0, 10).forEach((c) => {
-        const exe = String(c.exe_name || "").trim(); if (!exe) return;
-        const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: c.title_hint ? `${c.title_hint} (${exe})` : exe });
-        b.addEventListener("click", () => { eInp.value = exe; if (!tInp.value.trim()) tInp.value = c.title_hint || exe.replace(/\.exe$/i, ""); candBox.classList.add("hidden"); pickBtn.setAttribute("aria-expanded", "false"); eInp.focus(); });
-        candBox.append(b);
-      });
+      const fInp = el("input", { type: "search", className: "running-cand-filter", placeholder: "Поиск по .exe или названию…", "aria-label": "Поиск запущенного процесса" });
+      const chips = el("div", { className: "btn-row wrap running-cand-list" });
+      const draw = (q) => {
+        chips.replaceChildren(); const needle = String(q || "").trim().toLowerCase();
+        const hits = needle ? list.filter((c) => String(c.exe_name || "").toLowerCase().includes(needle) || String(c.title_hint || "").toLowerCase().includes(needle)) : list;
+        if (!hits.length) { chips.append(el("span", { className: "hint", textContent: "Совпадений не найдено." })); return; }
+        hits.forEach((c) => {
+          const exe = String(c.exe_name || "").trim(); if (!exe) return;
+          const b = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: c.title_hint ? `${c.title_hint} (${exe})` : exe });
+          b.addEventListener("click", () => { eInp.value = exe; if (!tInp.value.trim()) tInp.value = c.title_hint || exe.replace(/\.exe$/i, ""); candBox.classList.add("hidden"); pickBtn.setAttribute("aria-expanded", "false"); eInp.focus(); });
+          chips.append(b);
+        });
+      };
+      fInp.addEventListener("input", () => draw(fInp.value)); draw(""); candBox.append(fInp, chips);
     }));
     saveBtn.addEventListener("click", safeBtn(saveBtn, async () => {
       const title = tInp.value.trim(), exe = eInp.value.trim();
       if (!title || !exe) { notify("Укажите название игры и имя .exe файла.", "warn"); return false; }
-      await api().apiJson("/api/catalog/games", "POST", {
-        title, exe_names: [exe], profile_id: pSel.value,
-        native_dualsense_usb: pSel.value === "default",
-        passthrough_mode: pSel.value === "default" ? "native_usb_yield" : "profile",
-      });
+      await api().apiJson("/api/catalog/games", "POST", { title, exe_names: [exe], profile_id: pSel.value, native_dualsense_usb: pSel.value === "default", passthrough_mode: pSel.value === "default" ? "native_usb_yield" : "profile" });
       tInp.value = ""; eInp.value = ""; candBox.classList.add("hidden"); pickBtn.setAttribute("aria-expanded", "false");
       const box = $("easy-add-game-drawer"), ab = $("easy-btn-add-game"); if (box) box.classList.add("hidden"); if (ab) ab.setAttribute("aria-expanded", "false");
       notify(`Игра «${title}» добавлена в библиотеку.`);
-      const dsb = window.DSB || api();
-      if (dsb && typeof dsb.reloadProfilesAndGames === "function") dsb.reloadProfilesAndGames(true).catch(() => {});
+      const dsb = window.DSB || api(); if (dsb && typeof dsb.reloadProfilesAndGames === "function") dsb.reloadProfilesAndGames(true).catch(() => {});
       await refresh();
     }));
     return el("div", { id: "easy-add-game-drawer", className: "easy-couch-panel hidden" }, [
       el("strong", { textContent: "+ Добавить свою игру (автономная или портативная установка)" }),
-      el("div", { className: "form-grid" }, [
-        el("label", { for: "easy-cg-title" }, [el("span", { textContent: "Название" }), tInp]),
-        el("label", { for: "easy-cg-exe" }, [el("span", { textContent: "Имя .exe" }), eInp]),
-        el("label", { for: "easy-cg-preset" }, [el("span", { textContent: "Режим" }), pSel]),
-      ]),
-      el("div", { className: "btn-row wrap" }, [saveBtn, pickBtn]),
-      candBox,
+      el("div", { className: "form-grid" }, [el("label", { for: "easy-cg-title" }, [el("span", { textContent: "Название" }), tInp]), el("label", { for: "easy-cg-exe" }, [el("span", { textContent: "Имя .exe" }), eInp]), el("label", { for: "easy-cg-preset" }, [el("span", { textContent: "Режим" }), pSel])]),
+      el("div", { className: "btn-row wrap" }, [saveBtn, pickBtn]), candBox,
     ]);
   }
   function buildScanDirsDrawer() {
@@ -209,13 +206,15 @@
     const modSel = el("select", { id: "easy-nexus-mod-select", "aria-label": "Целевой мод для ZIP-архива NexusMods" }, [
       el("option", { value: "auto", textContent: "Авто-определение по имени архива .zip с NexusMods" }),
     ]);
-    const fileInp = el("input", { id: "easy-nexus-file", type: "file", accept: ".zip", "aria-label": "Выбрать ZIP-архив NexusMods" });
+    const fileInp = el("input", { id: "easy-nexus-file", type: "file", accept: ".zip", className: "dsb-file-native", "aria-label": "Выбрать ZIP-архив NexusMods" });
+    const fileNameEl = el("span", { id: "easy-nexus-file-name", className: "dsb-file-name", textContent: "Файл не выбран" });
+    const fileWrap = el("div", { className: "dsb-file-wrap" }, [fileInp, el("span", { className: "btn btn-secondary btn-xs dsb-file-btn", "aria-hidden": "true", textContent: "Выбрать .zip" }), fileNameEl]);
     const statusEl = el("p", { id: "easy-nexus-status", className: "hint", role: "status", "aria-live": "polite", textContent: "Перетащите скачанный .zip с NexusMods сюда или выберите файл — нужный мод определится сам." });
     const zone = el("div", { id: "easy-nexus-dropzone", className: "easy-dropzone", role: "region", "aria-label": "Зона загрузки ZIP-архивов NexusMods" }, [
       el("strong", { textContent: "📦 Установка архива с NexusMods (.zip)" }), statusEl,
       el("div", { className: "form-grid" }, [
         el("label", { for: "easy-nexus-mod-select" }, [el("span", { textContent: "Мод" }), modSel]),
-        el("label", { for: "easy-nexus-file" }, [el("span", { textContent: "ZIP-архив" }), fileInp]),
+        el("label", { for: "easy-nexus-file" }, [el("span", { textContent: "ZIP-архив" }), fileWrap]),
       ]),
     ]);
     const handleFile = async (file) => {
@@ -240,7 +239,7 @@
       finally { st.uploadInFlight = false; if (typeof zone.removeAttribute === "function") zone.removeAttribute("aria-busy"); fileInp.disabled = false; modSel.disabled = false; }
       if (uploaded) refresh().catch(() => {});
     };
-    fileInp.addEventListener("change", () => { const f = fileInp.files && fileInp.files[0]; fileInp.value = ""; if (f) handleFile(f); });
+    fileInp.addEventListener("change", () => { const f = fileInp.files && fileInp.files[0]; if (f && api() && typeof api().setText === "function") api().setText(fileNameEl, f.name); fileInp.value = ""; if (f) handleFile(f).finally(() => { if (api() && typeof api().setText === "function") api().setText(fileNameEl, "Файл не выбран"); }); });
     let dragDepth = 0;
     zone.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth += 1; zone.classList.add("drop-active"); });
     zone.addEventListener("dragover", (e) => { e.preventDefault(); });

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — PS5 Minimal Dark/Light Themes, Zero-Reload Simple/Pro Switch & Beginner UX (Strict CSP) */
+/* DS5SenseLink v0.8.3 — PS5 Minimal Dark/Light Themes, Zero-Reload Simple/Pro Switch & Beginner UX (Strict CSP) */
 
 @layer theme {
 /* 1. Zero-Reload Simple <-> Pro Mode Visibility Switching */
@@ -417,16 +417,16 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
 
 /* 3. Topbar Mode Switcher, Theme Toggle & Quiet Conflict Pill */
 .easy-topbar-controls {
-  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0.42rem; flex-shrink: 1; max-width: 100%;
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0.34rem; flex-shrink: 1; max-width: 100%;
 }
 .easy-seg-group {
   display: inline-flex; align-items: center; padding: 2px; border-radius: 999px;
   background: var(--easy-seg-bg, #0b1324); border: 1px solid var(--border-control); gap: 2px;
 }
 .easy-seg-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 0.25rem;
-  min-height: 28px; padding: 0.2rem 0.65rem; border: 1px solid transparent; border-radius: 999px;
-  background: transparent; color: var(--text); font-size: 0.76rem; font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.22rem;
+  min-height: 28px; padding: 0.18rem 0.56rem; border: 1px solid transparent; border-radius: 999px;
+  background: transparent; color: var(--text); font-size: 0.74rem; font-weight: 600;
   cursor: pointer; white-space: nowrap;
   transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
@@ -435,10 +435,10 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
   border-color: rgba(125, 211, 252, 0.45);
 }
 .easy-icon-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 0.25rem;
-  min-height: 32px; min-width: 36px; padding: 0.22rem 0.56rem; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.22rem;
+  min-height: 30px; min-width: 34px; padding: 0.18rem 0.48rem; border-radius: 999px;
   border: 1px solid var(--border-control); background: var(--easy-surface-2, #162138);
-  color: var(--text); font-size: 0.77rem; font-weight: 600; cursor: pointer; white-space: nowrap;
+  color: var(--text); font-size: 0.74rem; font-weight: 600; cursor: pointer; white-space: nowrap;
 }
 .easy-conflict-btn { cursor: pointer; min-height: 32px; }
 

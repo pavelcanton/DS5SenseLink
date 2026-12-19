@@ -9,12 +9,12 @@
 *Adaptive triggers, live audio-to-haptics, automatic game profiles, racing telemetry, emulator gyro & Mod Hub for **Sony DualSense** and **DualSense Edge** on **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Release v0.8.2](https://img.shields.io/badge/Release-v0.8.2-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.2)
+[![Release v0.8.3](https://img.shields.io/badge/Release-v0.8.3-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3)
 [![Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.8.2%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.8.3%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
 </div>
 
@@ -30,7 +30,7 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
 
 ## Quick Start (30 Seconds)
 
-1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.2) *(no Python or drivers required)*.
+1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) *(no Python or drivers required)*.
 2. **Double-click to launch** — it sits quietly in the Windows System Tray (no black console window) and opens as a **standalone desktop app window** (via Edge/Chrome `--app=`, with 1-click toggle to your default browser in tray or settings).
 3. **Connect your DualSense** and pick a feel mode (**Auto**, **FPS**, **Race**, **Story**, or **Eco**) — everything else adapts automatically.
 
@@ -160,7 +160,7 @@ Detailed engineering docs, testing suites, coverage metrics, and the full CLI re
 - **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — byte-level USB/BT HID protocol reference
 - **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — layered architecture & roadmap
 - **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — DualSense PC ecosystem survey
-- **[CHANGELOG.md](CHANGELOG.md)** — full release history (`v0.2.0-beta` → `v0.8.2`)
+- **[CHANGELOG.md](CHANGELOG.md)** — full release history (`v0.2.0-beta` → `v0.8.3`)
 - **[SECURITY.md](SECURITY.md)** — security policy, Zero-Flash / anti-cheat guarantees & private vulnerability reporting
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — contributor workflow & MIT license hygiene
 

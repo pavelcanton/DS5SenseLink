@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
+/* DS5SenseLink v0.8.3 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
 "use strict";
 
 (function () {
@@ -155,7 +155,7 @@
       id: "btn-pick-running-exe", type: "button", className: "btn btn-secondary btn-xs",
       "aria-expanded": "false", "aria-controls": "cg-running-candidates", textContent: "🎯 Выбрать из запущенных",
     });
-    const candBox = el("div", { id: "cg-running-candidates", className: "btn-row wrap mt-sm hidden" });
+    const candBox = el("div", { id: "cg-running-candidates", className: "running-cand-box mt-sm hidden" });
     const saveBtn = el("button", { id: "btn-add-user-game", type: "button", className: "btn btn-primary", textContent: "Сохранить свою игру" });
     const details = el("details", { className: "add-drawer mb-1" }, [
       el("summary", { textContent: "+ Добавить свою игру (.exe)" }),
@@ -176,21 +176,35 @@
         candBox.append(el("span", { className: "hint", textContent: "Подходящих запущенных игровых процессов не обнаружено." }));
         return;
       }
-      list.slice(0, 12).forEach((c) => {
-        const exe = String(c.exe_name || "").trim();
-        if (!exe) return;
-        const label = c.title_hint && c.title_hint !== exe ? `${c.title_hint} (${exe})` : exe;
-        const chip = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: label });
-        chip.addEventListener("click", () => {
-          const exeInp = $("cg-exe");
-          exeInp.value = exe;
-          if (!$("cg-title").value.trim()) $("cg-title").value = c.title_hint || exe.replace(/\.exe$/i, "");
-          candBox.classList.add("hidden");
-          pickBtn.setAttribute("aria-expanded", "false");
-          if (typeof exeInp.focus === "function") exeInp.focus();
+      const filterInp = el("input", { type: "search", className: "running-cand-filter", placeholder: "Поиск по .exe или названию…", "aria-label": "Поиск запущенного процесса" });
+      const chipList = el("div", { className: "btn-row wrap running-cand-list" });
+      const renderChips = (q) => {
+        chipList.replaceChildren();
+        const needle = String(q || "").trim().toLowerCase();
+        const hits = needle ? list.filter((c) => String(c.exe_name || "").toLowerCase().includes(needle) || String(c.title_hint || "").toLowerCase().includes(needle)) : list;
+        if (!hits.length) {
+          chipList.append(el("span", { className: "hint", textContent: "Совпадений не найдено." }));
+          return;
+        }
+        hits.forEach((c) => {
+          const exe = String(c.exe_name || "").trim();
+          if (!exe) return;
+          const label = c.title_hint && c.title_hint !== exe ? `${c.title_hint} (${exe})` : exe;
+          const chip = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: label });
+          chip.addEventListener("click", () => {
+            const exeInp = $("cg-exe");
+            exeInp.value = exe;
+            if (!$("cg-title").value.trim()) $("cg-title").value = c.title_hint || exe.replace(/\.exe$/i, "");
+            candBox.classList.add("hidden");
+            pickBtn.setAttribute("aria-expanded", "false");
+            if (typeof exeInp.focus === "function") exeInp.focus();
+          });
+          chipList.append(chip);
         });
-        candBox.append(chip);
-      });
+      };
+      filterInp.addEventListener("input", () => renderChips(filterInp.value));
+      renderChips("");
+      candBox.append(filterInp, chipList);
     }));
 
     saveBtn.addEventListener("click", window.DSB.safeButtonAction(saveBtn, async () => {

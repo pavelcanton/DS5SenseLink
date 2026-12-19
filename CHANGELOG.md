@@ -5,6 +5,19 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
+## [v0.8.3](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) — 2026-12-20
+
+### Final Python Patch — Exploratory QA Fixes, Privacy & UI Polish
+- **OBS Overlay Privacy Fix (P1):** Stopped leaking non-game desktop `foreground_exe` (e.g. browsers/messengers) into `/overlay` by default; displays catalog game title or `DS5SenseLink`, with explicit opt-in via `?show_exe=1`. Also scaled and vertically centered the opt-in mini-DualSense silhouette (`?show=...,pad`) beside `GYRO / TILT`.
+- **Smart Running-Game Process Picker (P1):** Expanded system/Defender/helper exclusion filters and ranked visible titled top-level windows first using pure `user32.dll` (`EnumWindows` + `IsWindowVisible` + `GetWindowTextLengthW > 0`, strictly zero `OpenProcess` and zero window-title PII reading). Replaced hard 10/12 item caps with live search filtering and scrollable lists in both Simple and Pro pickers.
+- **Toast Stack, Topbar & Narrow Viewport Layout (P2/P3):** Fixed toast stack overlap over `#banner-alert` (`#banner-alert:not(.hidden) ~ .dsb-toast-stack`), unified close buttons (`×`), fitted Pro RU header cleanly into 1 row (`54px`) at `1440×900` with formatted `Слой: Шутер` / `Source: FPS` pill, converted `<= 480px` `.tablist` to a single horizontal scrollable row, and aligned Health Lab's reset button into the actuator toolbar.
+- **Complete RU/EN Localization & Controls Polish (P2/P3):** Eliminated remaining Cyrillic tokens in EN mode (`Idle: 6m 55s`, Force Curve legend, VCM scope, serial decoder verdicts, DSB1/DSB2 status, theme `aria-label`, live A2T language), wrapped `.zip` `<input type="file">` controls in localized `.dsb-file-wrap` pickers, prevented `<select>` multi-line wrapping & duplicate picker icons, added an explicit disabled-UDP hint on the DSX tab, unified the Profiles Clone button style, and wrapped `ResizeObserver` callbacks in coalesced `requestAnimationFrame` (`0` console errors).
+
+### Verified
+- `2,217` local tests (`96.23%` branch+statement coverage), `ruff=0`, `mypy --strict=0` (`277` files), `16/16` JS `node --check`, live Edge visual + E2E verification, and CPython `3.13.18` standalone `.exe` live smoke (`0` `_MEI*` leaks).
+
+---
+
 ## [v0.8.2](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.2) — 2026-12-15
 
 ### Security, Reliability & Hardening (Full Audit Release)

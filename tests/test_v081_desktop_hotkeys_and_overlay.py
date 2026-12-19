@@ -472,7 +472,7 @@ def test_tray_callbacks_and_build_tray_state_desktop_prefs(
 def test_manifest_and_desktop_prefs_api_with_live_tray_sync(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert __version__ == "0.8.2"
+    assert __version__ == "0.8.3"
     engine, app = _make_app(tmp_path, monkeypatch)
 
     class _RecordingTrayBackend(NullTrayBackend):

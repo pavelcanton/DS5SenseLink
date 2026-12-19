@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Interactive 10-Zone Trigger Canvas, A/B Split Comparator & DSB1/DSB2 Recipe Bar (CSP-safe) */
+/* DS5SenseLink v0.8.3 — Interactive 10-Zone Trigger Canvas, A/B Split Comparator & DSB1/DSB2 Recipe Bar (CSP-safe) */
 "use strict";
 
 (function () {
@@ -447,7 +447,8 @@
         trigger: { mode: activeMode, zones: zones.slice(), frequency: freq },
       });
       if (typeof window.DSB.setLocalTriggerPreview === "function") window.DSB.setLocalTriggerPreview(null);
-      window.DSB.showAlert(`10-зонная кривая (${activeMode}) применена на ${activeSide.toUpperCase()}.`);
+      const mRu = activeMode === "vibration" ? "вибрация" : "упор", sLbl = activeSide === "left" ? "L2" : "R2";
+      window.DSB.showAlert(`10-зонная кривая (${mRu}) применена на ${sLbl}.`);
     }));
 
     const labZones = $("trig-zones");
@@ -562,7 +563,8 @@
         .map((r) => (r.reason && r.reason.message) || String(r.reason));
       if (errs.length) throw new Error(errs.join("; "));
       if (typeof window.DSB.setLocalTriggerPreview === "function") window.DSB.setLocalTriggerPreview(null);
-      window.DSB.showAlert(`A/B тест: L2=${selA.value} (${pA.mode}) · R2=${selB.value} (${pB.mode}).`);
+      const fmtP = (id, p) => (window.DSB_RU && typeof window.DSB_RU.formatPresetLabel === "function" ? window.DSB_RU.formatPresetLabel(id, p.mode) : `${id} (${p.mode})`);
+      window.DSB.showAlert(`A/B тест: L2 — ${fmtP(selA.value, pA)} · R2 — ${fmtP(selB.value, pB)}.`);
     };
     btnAbApply.addEventListener("click", window.DSB.safeButtonAction(btnAbApply, applyPair));
     btnAbSwap.addEventListener("click", window.DSB.safeButtonAction(btnAbSwap, async () => {

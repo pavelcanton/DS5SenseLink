@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Design Tokens, 4-Tier CTAs, Dialog, AAA Contrast, i18n & Layout Polish (Strict CSP) */
+/* DS5SenseLink v0.8.3 — Design Tokens, 4-Tier CTAs, Dialog, AAA Contrast, i18n & Layout Polish (Strict CSP) */
 
 @layer tokens {
   :root {
@@ -179,27 +179,42 @@
   }
   .dsb-toast-stack {
     position: fixed;
-    bottom: 4.75rem;
+    bottom: 1rem;
     right: 1rem;
     z-index: 44;
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
-    max-width: min(520px, calc(100vw - 2rem));
+    max-width: min(440px, calc(100vw - 2rem));
+    pointer-events: none;
   }
+  #banner-alert:not(.hidden) ~ .dsb-toast-stack { bottom: 6.5rem; }
   .dsb-toast-stack:empty { display: none; }
   .dsb-toast-item {
     display: flex; align-items: center; gap: 0.55rem; margin-bottom: 0; padding: 0.6rem 0.85rem; border-radius: 10px;
     border: 1px solid var(--primary-hi); border-left: 3px solid var(--primary-hi); background: var(--panel); color: var(--text);
-    box-shadow: 0 10px 26px rgba(2, 6, 23, 0.65);
+    box-shadow: 0 10px 26px rgba(2, 6, 23, 0.65); pointer-events: auto;
   }
   .dsb-toast-item.alert-warn { border-color: rgba(245, 158, 11, 0.72); border-left-color: var(--warn); background: rgba(48, 30, 8, 0.96); color: #fde68a; }
   .dsb-toast-item.alert-error { border-color: rgba(239, 68, 68, 0.74); border-left-color: var(--danger); background: rgba(54, 14, 18, 0.96); color: #fecaca; }
   html[data-theme="light"] .dsb-toast-item { background: #eff6ff; color: #0f172a; border-color: #3b82f6; box-shadow: 0 8px 22px rgba(15, 23, 42, 0.16); }
   html[data-theme="light"] .dsb-toast-item.alert-warn { background: #fffbeb; color: #78350f; border-color: #d97706; }
   html[data-theme="light"] .dsb-toast-item.alert-error { background: #fef2f2; color: #991b1b; border-color: #dc2626; }
-  .dsb-toast-close { margin-left: auto; flex-shrink: 0; min-width: 28px; }
+  .dsb-toast-close { margin-left: auto; flex-shrink: 0; min-width: 28px; min-height: 28px; }
   .dsb-toast-undo { flex-shrink: 0; }
+  .running-cand-box { display: flex; flex-direction: column; gap: 0.45rem; }
+  .running-cand-list { max-height: 152px; overflow-y: auto; align-content: flex-start; padding-right: 0.25rem; }
+  .dsb-file-wrap {
+    position: relative; display: flex; align-items: center; gap: 0.55rem; width: 100%; min-height: 36px;
+    padding: 0.26rem 0.55rem; border-radius: 9px; border: 1px solid var(--border-control); background: var(--panel-deep);
+  }
+  .dsb-file-wrap:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; box-shadow: 0 0 0 4px var(--focus-halo); }
+  .dsb-file-native { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; z-index: 2; }
+  .dsb-file-native:disabled { cursor: not-allowed; }
+  .dsb-file-btn { pointer-events: none; flex-shrink: 0; }
+  .dsb-file-name { font-size: 0.8rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  html[data-theme="light"] .dsb-file-wrap { background: #ffffff; border-color: var(--border-control); }
+  html[data-theme="light"] .dsb-file-name { color: #334155; }
   .pill-btn {
     cursor: pointer;
     font-family: inherit;
@@ -207,13 +222,8 @@
     transition: border-color 0.14s ease, filter 0.14s ease;
   }
   .pill-btn:hover { border-color: var(--accent); filter: brightness(1.08); }
-  .health-reset-bar {
-    margin-top: 0.75rem;
-    padding-top: 0.6rem;
-    border-top: 1px dashed var(--border-control);
-    display: flex;
-    justify-content: flex-end;
-  }
+  .health-bench-row { align-items: center; }
+  .health-bench-row #btn-health-reset { margin-left: auto; }
   .hl-advice-list {
     margin: 0.55rem 0 0;
     padding-left: 1.15rem;

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
+/* DS5SenseLink v0.8.3 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
 "use strict";
 const $ = (id) => document.getElementById(id);
 const LOOPBACK_MODE_LABELS = {
@@ -54,7 +54,7 @@ function renderToastStack() {
   const host = $("dsb-toast-stack");
   if (!host || typeof document.createElement !== "function") return;
   host.replaceChildren();
-  toastItems.slice(-3).forEach((item) => {
+  toastItems.slice(-2).forEach((item) => {
     const row = document.createElement("div");
     row.className = `alert dsb-toast-item ${item.kind === "error" ? "alert-error" : item.kind === "warn" ? "alert-warn" : ""}`.trim();
     const sp = document.createElement("span"); sp.textContent = i18nTxt(item.text); row.append(sp);
@@ -65,7 +65,7 @@ function renderToastStack() {
       row.append(ub);
     }
     const cb = document.createElement("button");
-    Object.assign(cb, { type: "button", className: "btn btn-ghost btn-xs dsb-toast-close", textContent: "×" });
+    Object.assign(cb, { type: "button", className: "alert-close dsb-toast-close", textContent: "×" });
     cb.setAttribute("aria-label", i18nTxt("Закрыть уведомление"));
     cb.addEventListener("click", () => { const idx = toastItems.indexOf(item); if (idx >= 0) { toastItems.splice(idx, 1); renderToastStack(); } });
     row.append(cb);
@@ -97,9 +97,9 @@ function showAlert(message, kind = "info", opts = null) {
   if (!el) return;
   if (!el.classList.contains("hidden") && alertCurrentText && alertCurrentText !== txt) {
     const prev = { text: alertCurrentText, kind: alertCurrentKind, onUndo: alertCurrentUndo, undoLabel: alertCurrentUndoLabel };
-    toastItems.push(prev); while (toastItems.length > 3) toastItems.shift();
+    toastItems.push(prev); while (toastItems.length > 2) toastItems.shift();
     renderToastStack();
-    if (prev.kind === "info") setTimeout(() => { const i = toastItems.indexOf(prev); if (i >= 0) { toastItems.splice(i, 1); renderToastStack(); } }, ALERT_INFO_TTL_MS);
+    if (prev.kind === "info") setTimeout(() => { const i = toastItems.indexOf(prev); if (i >= 0) { toastItems.splice(i, 1); renderToastStack(); } }, 2600);
   }
   alertCurrentKind = kind; alertCurrentText = txt;
   const hasUndo = opts && typeof opts.onUndo === "function";
@@ -452,8 +452,11 @@ function renderSnapshot(snap, opts = null) {
   renderConnectionAndYieldStatus(effConnected, connMode, arb, effMock, standbyNoHw, Boolean(snap.manual_pause));
   const srcRaw = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
   const srcName = window.DSB_RU && typeof window.DSB_RU.formatSource === "function" ? window.DSB_RU.formatSource(srcRaw) : srcRaw;
-  const srcLbl = String(arb.label || "").trim();
-  const srcTxt = !srcLbl || srcLbl.toLowerCase() === srcRaw.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`;
+  const srcLbl = String(arb.label || "").trim(), lowLbl = srcLbl.toLowerCase();
+  const easyLblMap = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
+  const dispSrcLbl = lowLbl.startsWith("easy:") ? (easyLblMap[lowLbl.slice(5)] || lowLbl.slice(5)) : srcLbl;
+  const srcTxt = !dispSrcLbl || dispSrcLbl.toLowerCase() === srcRaw.toLowerCase()
+    ? `Слой: ${srcName}` : (lowLbl.startsWith("easy:") ? `Слой: ${dispSrcLbl}` : `Слой: ${srcName} (${dispSrcLbl})`);
   setText($("pill-source"), srcTxt);
   setAttr($("pill-source"), "title", srcTxt);
   renderBatteryPill(inp, effConnected);
@@ -771,7 +774,7 @@ function wireCoreControls() {
     if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
   window.addEventListener("dsb:theme-change", () => { lastCurveKey = ""; drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview); });
-  window.addEventListener("dsb:lang-change", () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot, { skipDispatch: true }); });
+  window.addEventListener("dsb:lang-change", () => { lastCurveKey = ""; if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot, { skipDispatch: true }); });
   window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro" && window.DSB.lastSnapshot) { lastCurveKey = ""; renderSnapshot(window.DSB.lastSnapshot); } });
   window.addEventListener("dsb:profiles-loaded", () => { if (window.DSB_WIDGETS && window.DSB.lastSnapshot && window.DSB.lastSnapshot.arbitration) window.DSB_WIDGETS.renderYieldGamesList(window.DSB.lastSnapshot.arbitration, true); });
 }

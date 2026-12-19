@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
+/* DS5SenseLink v0.8.3 — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
 "use strict";
 
 (function () {
@@ -286,11 +286,12 @@
         const res = await window.DSB.apiJson("/api/audio/channel-test", "POST", { target, duration_ms: 350, gain: 0.6 });
         const standby = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot);
         const reasonRu = window.DSB_RU && typeof window.DSB_RU.translateReason === "function" ? window.DSB_RU.translateReason(res.reason || "") : (res.reason || "unavailable");
+        const dispCh = label.replace(/\s*\[.*\]$/, ""), dispBk = String(res.backend || "").toLowerCase() === "mock" ? "Демо" : (res.backend || "");
         const summary = res.played
-          ? `OK [${res.target}] · ${res.backend} · frames=${res.frames_played}${res.bt_packets_sent ? ` · bt_pkt=${res.bt_packets_sent}` : ""} · ${res.endpoint || ""}`
+          ? `OK [${dispCh}] · ${dispBk} · кадров=${res.frames_played}${res.bt_packets_sent ? ` · BT=${res.bt_packets_sent}` : ""}${res.endpoint ? ` · ${res.endpoint}` : ""}`
           : standby && String(res.backend || "").toLowerCase() === "mock"
             ? "DualSense не подключён — тест канала недоступен в режиме ожидания."
-            : `${res.target} → ${res.backend}: ${reasonRu}`;
+            : `${dispCh} (${dispBk}): ${reasonRu}`;
         window.DSB.setText(testResult, summary);
         window.DSB.showAlert(summary, res.played ? "info" : "warn");
       }));
@@ -570,10 +571,13 @@
     testBtn.addEventListener("click", window.DSB.safeButtonAction(testBtn, async () => {
       const st = await window.DSB.apiJson("/api/audio-trigger/test", "POST", { rms: 0.55, peak: 0.85 });
       renderA2tStatus(st);
-      const copy = A2T_COPY[a2tLang];
+      const activeLang = (window.DSB_I18N && typeof window.DSB_I18N.getLang === "function" && window.DSB_I18N.getLang()) || a2tLang;
+      const copy = A2T_COPY[activeLang] || A2T_COPY.ru;
+      const styleLbl = (copy.styles && copy.styles[st.config.effect_style]) || st.config.effect_style;
+      const tgtLbl = (copy.targets && copy.targets[String(st.config.target || "").toLowerCase()]) || String(st.config.target || "").toUpperCase();
       window.DSB.showAlert(
         st.triggered
-          ? copy.kickFired(st.config.effect_style, String(st.config.target || "").toUpperCase(), Math.max(0, Math.round(safeNum(st.pulse_count, 0))))
+          ? copy.kickFired(styleLbl, tgtLbl, Math.max(0, Math.round(safeNum(st.pulse_count, 0))))
           : st.config.enabled ? copy.kickSuppressed : copy.kickDisabled,
         st.triggered ? "info" : "warn",
       );

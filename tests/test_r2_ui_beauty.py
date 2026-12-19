@@ -465,7 +465,7 @@ def test_r2_css_overflow_and_responsive_layout_invariants() -> None:
     assert "max-width: 640px" in _extract_rule_body(
         styles_css, r"#fw2-health-card \.fw2-health-canvas"
     )
-    assert "4.5rem" in _extract_rule_body(styles_css, r"\.container")
+    assert "5.5rem" in _extract_rule_body(styles_css, r"\.container")
     assert "margin-left: auto" in _extract_rule_body(styles_css, r"#btn-led-save")
     assert "progress:indeterminate" in styles_css
     assert "repeating-linear-gradient" in _extract_rule_body(
@@ -697,7 +697,7 @@ assert.strictEqual(main.byId.get("pill-battery").textContent, "Батарея: �
 assert.strictEqual(main.byId.get("m-mic-in").textContent, "—");
 assert.strictEqual(main.byId.get("m-triggers").textContent, "0 / 0");
 assert.strictEqual(main.byId.get("m-gyro").textContent, "0, 0, 0");
-assert.strictEqual(main.byId.get("m-tel-src").textContent, "forza");
+assert.strictEqual(main.byId.get("m-tel-src").textContent, "Forza");
 assert.strictEqual(main.byId.get("m-tel-rpm").textContent, "0 / N");
 assert.strictEqual(main.byId.get("a2t-val-peak").textContent, "0.000");
 assert.strictEqual(main.byId.get("a2t-val-ema").textContent, "0.000");
@@ -710,7 +710,7 @@ main.windowObj.DSB.renderTelemetrySnapshot({
   },
 });
 assert.strictEqual(main.byId.get("m-tel-rpm").textContent, "3200 / R");
-assert.strictEqual(main.byId.get("m-tel-src").textContent, "f1 · f1_25");
+assert.strictEqual(main.byId.get("m-tel-src").textContent, "F1 · f1_25");
 main.windowObj.DSB.renderTelemetrySnapshot({
   running: true,
   last_frame: {

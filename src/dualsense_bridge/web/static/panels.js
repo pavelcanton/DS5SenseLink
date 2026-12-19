@@ -1,9 +1,11 @@
-/* DS5SenseLink v0.8.2 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
+/* DS5SenseLink v0.8.3 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
   const ALLOWED_DOCTOR_LEVELS = new Set(["ok", "warn", "error", "info"]);
   const DSX_BTN_IDS = new Set(["btn-dsx-weapon", "btn-dsx-rgb", "btn-dsx-rumble", "btn-dsx-status", "btn-dsx-reset", "btn-dsx-firewall"]);
+  const TEL_SRC_NAMES = { forza: "Forza", f1: "F1", ac_acc: "AC / ACC", ac_evo: "AC EVO", beamng: "BeamNG", codemasters: "Codemasters", scs: "ETS2 / ATS" };
+  const TRIG_MODE_RU = { off: "выкл", feedback: "упор", weapon: "спуск", vibration: "вибрация", bow: "лук", galloping: "галоп", machine: "пулемёт" };
   const RDR2_PRESET_IDS = ["oldkrab_rdr2_dualsense", "ultimate_asi_loader", "awalol_ds5dongle"];
   const selectedMods = new Set(), modHealthMap = new Map();
   let cachedModHubData = null, lastDsxEventsKey = "", dsxRunning = false, dsxPort = 6969, lastConfirmedDsxTtl = "5";
@@ -112,7 +114,7 @@
         amplitude_b: Number($("trig-ampb").value), period: Number($("trig-period").value), zones: parsedZones,
       } };
       await window.DSB.apiJson("/api/triggers", "POST", payload);
-      window.DSB.setLocalTriggerPreview(null); window.DSB.showAlert(`Триггер ${payload.side.toUpperCase()} обновлён (${payload.trigger.mode}).`);
+      window.DSB.setLocalTriggerPreview(null); window.DSB.showAlert(`Триггер ${payload.side === "left" ? "L2" : "R2"} обновлён (${TRIG_MODE_RU[payload.trigger.mode] || payload.trigger.mode}).`);
     }));
     on("btn-off-triggers", "click", safeAction("btn-off-triggers", async () => {
       const results = await Promise.allSettled([
@@ -177,10 +179,13 @@
     window.DSB.setText($("m-dsx-rx"), stats.packets_received ?? 0);
     window.DSB.setText($("m-dsx-rej"), stats.packets_rejected ?? 0);
     window.DSB.setText($("m-dsx-blk"), stats.blocked_opcodes ?? 0);
-    DSX_BTN_IDS.forEach((id) => {
-      const btn = $(id);
-      if (btn && btn.getAttribute("aria-busy") !== "true") btn.disabled = !dsxRunning;
-    });
+    DSX_BTN_IDS.forEach((id) => { const btn = $(id); if (btn && btn.getAttribute("aria-busy") !== "true") btn.disabled = !dsxRunning; });
+    const dsxOut = $("dsx-reply-out");
+    if (dsxOut) {
+      const curRaw = dsxOut._dsbRawText || dsxOut.textContent || "", defHint = "Нажмите любую кнопку теста или отправьте UDP JSON на активный локальный порт DSX.", offHint = "DSX UDP-сервер выключен (--udp-port 0 или порт занят). Перезапустите DS5SenseLink с активным UDP-портом, чтобы включить тесты.";
+      if (!dsxRunning && (curRaw === defHint || curRaw.startsWith("Нажмите любую кнопку теста"))) window.DSB.setText(dsxOut, offHint);
+      else if (dsxRunning && curRaw === offHint) window.DSB.setText(dsxOut, defHint);
+    }
     const events = stats.recent_events || [];
     const nextKey = events.map((e) => `${e.peer}:${e.bytes}:${e.applied}:${e.blocked_opcodes}`).join("|");
     if (nextKey === lastDsxEventsKey) return;
@@ -252,9 +257,10 @@
       window.DSB.setText($("m-tel-rpm"), "0 / N"); window.DSB.setText($("m-tel-flags"), "—");
       return;
     }
-    const fmtTag = String(f.format_tag || "").trim(), srcName = String(f.source || "—").trim() || "—";
+    const fmtTag = String(f.format_tag || "").trim(), rawSrc = String(f.source || "—").trim() || "—", srcName = TEL_SRC_NAMES[rawSrc.toLowerCase()] || rawSrc, dispFmt = fmtTag.endsWith("_simulated") ? "симулятор" : fmtTag;
     const gearNum = Math.round(safeNum(f.gear, 0));
-    window.DSB.setText($("m-tel-src"), fmtTag ? `${srcName} · ${fmtTag}` : srcName);
+    const showFmt = dispFmt && dispFmt.toLowerCase() !== rawSrc.toLowerCase() && dispFmt.toLowerCase() !== srcName.toLowerCase();
+    window.DSB.setText($("m-tel-src"), showFmt ? `${srcName} · ${dispFmt}` : srcName);
     window.DSB.setText($("m-tel-spd"), `${Math.max(0, safeNum(f.speed_kmh, 0)).toFixed(1)} км/ч`);
     window.DSB.setText($("m-tel-rpm"), `${Math.round(Math.max(0, safeNum(f.rpm, 0)))} / ${gearNum < 0 ? "R" : gearNum === 0 ? "N" : `G${gearNum}`}`);
     const flags = [];
@@ -283,7 +289,7 @@
       const modeMap = {
         native_usb_yield: ["Родной DualSense (USB)", "badge-ok"],
         direct_hid_mod_yield: ["Прямой HID-мод", "badge-warn"],
-        telemetry: [`Телеметрия: ${g.telemetry_source || "sim"}`, "badge-accent"],
+        telemetry: [`Телеметрия: ${TEL_SRC_NAMES[String(g.telemetry_source || "").toLowerCase()] || g.telemetry_source || "Sim"}`, "badge-accent"],
         dsu: ["Гироскоп DSU (:26760)", "badge-accent"],
         dsx_udp: [`DSX UDP ${dsxPort}`, "badge-info"],
         profile: [`Профиль: ${window.DSB_RU && window.DSB_RU.formatProfileName ? window.DSB_RU.formatProfileName({ id: g.profile_id, name: g.profile_id }) : g.profile_id}`, "badge-info"],
@@ -663,15 +669,8 @@
     on("mods-search", "input", () => { if (cachedModHubData) renderModCatalogList(true); });
     on("install-game-id", "change", () => { if ($("install-target-dir")) $("install-target-dir").value = ""; });
     on("btn-mods-refresh", "click", safeAction("btn-mods-refresh", () => loadModHub(true)));
-    on("btn-mods-select-rdr2", "click", () => {
-      const validIds = new Set((window.DSB.mods || []).map((m) => m.id));
-      RDR2_PRESET_IDS.forEach((id) => { if (!validIds.size || validIds.has(id)) selectedMods.add(id); });
-      if (cachedModHubData) renderModCatalogList(); else updateSelectedBadge();
-    });
-    on("btn-mods-clear-sel", "click", () => {
-      selectedMods.clear();
-      if (cachedModHubData) renderModCatalogList(); else updateSelectedBadge();
-    });
+    on("btn-mods-select-rdr2", "click", () => { const v = new Set((window.DSB.mods || []).map((m) => m.id)); RDR2_PRESET_IDS.forEach((id) => { if (!v.size || v.has(id)) selectedMods.add(id); }); if (cachedModHubData) renderModCatalogList(); else updateSelectedBadge(); });
+    on("btn-mods-clear-sel", "click", () => { selectedMods.clear(); if (cachedModHubData) renderModCatalogList(); else updateSelectedBadge(); });
     on("btn-mods-download", "click", safeAction("btn-mods-download", async () => {
       if (!selectedMods.size) throw new Error("Отметьте галочками хотя бы один мод.");
       const res = await window.DSB.apiJson("/api/mods/download", "POST", {
@@ -684,7 +683,8 @@
       window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
     }));
     on("zip-file-input", "change", () => {
-      const fileInp = $("zip-file-input"), zipSel = $("zip-mod-id");
+      const fileInp = $("zip-file-input"), zipSel = $("zip-mod-id"), fnEl = $("zip-file-name");
+      if (fnEl) window.DSB.setText(fnEl, fileInp && fileInp.files && fileInp.files.length ? fileInp.files[0].name : "Файл не выбран");
       if (!fileInp || !zipSel || !fileInp.files || !fileInp.files.length) return;
       const fname = String(fileInp.files[0].name || "").toLowerCase();
       const opts = new Set(Array.from(zipSel.options).map((o) => o.value));
@@ -707,6 +707,7 @@
         return { method: "POST", headers: token ? { "X-CSRF-Token": token } : {}, body: form };
       });
       fileInp.value = "";
+      if ($("zip-file-name")) window.DSB.setText($("zip-file-name"), "Файл не выбран");
       window.DSB.showAlert(`Архив ${payload.data.filename} проверен и сохранён (SHA-256: ${payload.data.sha256.slice(0, 12)}…).`);
       await loadModHub(true);
       window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
@@ -775,6 +776,7 @@
   window.addEventListener("dsb:lang-change", () => {
     const pList = $("profiles-list"); if (pList && Array.isArray(window.DSB.profiles) && window.DSB.profiles.length && window.DSB_WIDGETS && typeof window.DSB_WIDGETS.renderProfileList === "function") window.DSB_WIDGETS.renderProfileList(pList, window.DSB.profiles, activeProfileId, (pid) => syncActiveProfileHighlight(pid, true), loadProfilesAndGames);
     const pSel = $("trig-preset"); if (pSel && window.DSB.presets && Object.keys(window.DSB.presets).length) { const prev = pSel.value; pSel.replaceChildren(mk("option", "", window.DSB_I18N ? window.DSB_I18N.t("— выбрать пресет —") : "— выбрать пресет —")); pSel.firstChild.value = ""; Object.keys(window.DSB.presets).forEach((name) => { const o = mk("option", "", window.DSB_RU && window.DSB_RU.formatPresetLabel ? window.DSB_RU.formatPresetLabel(name, window.DSB.presets[name].mode) : `${name} (${window.DSB.presets[name].mode})`); o.value = name; pSel.append(o); }); pSel.value = prev; }
+    if ($("guide-serial-input") && $("guide-serial-result")) window.DSB.setText($("guide-serial-result"), decodeDualSenseSerial($("guide-serial-input").value));
   });
   window.addEventListener("DOMContentLoaded", async () => {
     const prevKeepDisabled = window.DSB.shouldKeepDisabled;

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Broadcast-Grade Native OBS / Streamer Transparent HUD Overlay Styles */
+/* DS5SenseLink v0.8.3 — Broadcast-Grade Native OBS / Streamer Transparent HUD Overlay Styles */
 :root {
   color-scheme: dark;
   --ov-bg: rgba(6, 10, 20, 0.86);
@@ -155,7 +155,7 @@ html, body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  min-width: 152px;
+  min-width: 178px;
 }
 
 .sec-head {
@@ -485,7 +485,7 @@ html[data-ov-pad="1"][data-ov-layout="compact"] .ov-pad-svg { width: 132px; heig
 html[data-ov-pad="1"][data-ov-layout="bar"] .ov-pad-svg,
 html[data-ov-pad="1"][data-ov-layout="strip"] .ov-pad-svg { width: 88px; height: 50px; }
 .hud-pad-sec .sec-head { width: 100%; }
-.ov-pad-svg { width: 152px; max-width: 100%; height: auto; display: block; margin-top: 2px; }
+.ov-pad-svg { width: 172px; max-width: 100%; height: auto; display: block; margin: auto 0; }
 .pad-shell { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.55); stroke-width: 1.6; }
 .pad-tp { fill: rgba(30, 41, 59, 0.86); stroke: rgba(148, 163, 184, 0.48); stroke-width: 1.1; }
 .pad-lb { stroke-width: 2.6; stroke-linecap: round; }

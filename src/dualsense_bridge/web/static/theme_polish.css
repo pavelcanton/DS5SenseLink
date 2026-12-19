@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Flagship PS5 Hardware Craft, Tactile Controls & Micro-Interactions (Strict CSP) */
+/* DS5SenseLink v0.8.3 — Flagship PS5 Hardware Craft, Tactile Controls & Micro-Interactions (Strict CSP) */
 
 @layer polish {
 /* Navigation vs Primary CTA Hierarchy: Frosted Obsidian Capsule + Luminous PS5 Lightbar Seam */
@@ -205,6 +205,7 @@ input[type="range"]:active::-webkit-slider-thumb {
 /* Pure-CSS Select Chevron (Zero external/data URIs) */
 select {
   -webkit-appearance: none;
+  -moz-appearance: none;
   appearance: none;
   padding-right: 2.1rem;
   background-color: var(--panel-deep);
@@ -217,6 +218,8 @@ select {
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
 }
+select::-ms-expand { display: none; }
+select::picker-icon { display: none; }
 
 /* Segmented Hardware VU Meters, A2T Distinct Ramps & Threshold Marker */
 progress::-webkit-progress-value {

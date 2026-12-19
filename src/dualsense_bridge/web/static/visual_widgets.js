@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
+/* DS5SenseLink v0.8.3 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
 "use strict";
 
 (function () {
@@ -293,7 +293,8 @@
     }
     ctx.font = "10px ui-monospace, Consolas, monospace";
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
-    ctx.fillText("VCM L ↑ · VCM R ↓ (4с) · BT 0x32", padL + 2, 12);
+    const vcmLbl = window.DSB_I18N && typeof window.DSB_I18N.t === "function" ? window.DSB_I18N.t("VCM L ↑ · VCM R ↓ (4с) · BT 0x32") : "VCM L ↑ · VCM R ↓ (4с) · BT 0x32";
+    ctx.fillText(vcmLbl, padL + 2, 12);
   }
   function drawA2tScope() {
     const canvas = $("a2t-scope-canvas");
@@ -640,7 +641,7 @@
         if (typeof onSelect === "function") onSelect(prof.id);
         window.DSB.showAlert(`Профиль «${pName}» активирован.`);
       }));
-      const btnClone = el("button", { type: "button", className: "btn btn-ghost btn-xs", "aria-label": `Клонировать — ${pName}`, textContent: "Клонировать" });
+      const btnClone = el("button", { type: "button", className: "btn btn-secondary btn-xs", "aria-label": `Клонировать — ${pName}`, textContent: "Клонировать" });
       btnClone.addEventListener("click", window.DSB.safeButtonAction(btnClone, async () => {
         const { newId, newName } = buildCloneIdentity(prof.id, prof.name);
         const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: newName });

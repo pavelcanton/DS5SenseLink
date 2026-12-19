@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — PS5 Reactive FX, HiDPI Curve Renderer, SVG Halo, Slider Fills & Hydration (Strict CSP) */
+/* DS5SenseLink v0.8.3 — PS5 Reactive FX, HiDPI Curve Renderer, SVG Halo, Slider Fills & Hydration (Strict CSP) */
 "use strict";
 
 (function () {
@@ -28,6 +28,7 @@
   const isLightTheme = () => Boolean(document.documentElement && document.documentElement.getAttribute("data-theme") === "light");
   const watchedCanvases = new WeakSet();
   const canvasSet = new Set();
+  let roRafPending = false;
   const canvasResizeObs = typeof ResizeObserver === "function"
     ? new ResizeObserver((entries) => {
       if (Array.isArray(entries)) {
@@ -38,9 +39,16 @@
           }
         });
       }
-      if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
-        window.dispatchEvent(new CustomEvent("dsb:theme-change"));
-      }
+      if (roRafPending) return;
+      roRafPending = true;
+      const emit = () => {
+        roRafPending = false;
+        if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("dsb:theme-change"));
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(emit);
+      else emit();
     })
     : null;
   let dprMedia = null;
@@ -311,9 +319,10 @@
     ctx.font = "10.5px system-ui";
     ctx.fillText("L2", b.l + 10, legY);
     ctx.fillText("R2", b.l + 36, legY);
-    const lbl = preview
-      ? `· Пунктир: превью ${String(preview.side || "").toUpperCase()}`
+    const rawLbl = preview
+      ? `· Пунктир: превью ${String(preview.side || "").toLowerCase() === "left" ? "L2" : "R2"}`
       : "— Сила F0..F8 по зонам Z0..Z9";
+    const lbl = window.DSB_I18N && typeof window.DSB_I18N.t === "function" ? window.DSB_I18N.t(rawLbl) : rawLbl;
     ctx.fillText(lbl, b.l + 54, legY);
   }
 

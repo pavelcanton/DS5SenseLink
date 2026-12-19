@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
+/* DS5SenseLink v0.8.3 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -116,7 +116,8 @@
     const btn = $("easy-theme-toggle");
     if (btn) { btn.textContent = nextPref === "auto" ? "🌓" : (state.theme === "dark" ? "🌙" : "☀️");
       btn.setAttribute("aria-pressed", String(state.theme === "light"));
-      btn.setAttribute("aria-label", nextPref === "auto" ? "Тема: Авто (ОС) — нажмите для переключения" : (state.theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему"));
+      const rawAria = nextPref === "auto" ? "Тема: Авто (ОС) — нажмите для переключения" : (state.theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему");
+      if (window.DSB && typeof window.DSB.setAttr === "function") window.DSB.setAttr(btn, "aria-label", rawAria); else btn.setAttribute("aria-label", rawAria);
     }
     window.dispatchEvent(new CustomEvent("dsb:theme-change", { detail: { theme: state.theme, pref: state.themePref } }));
   }
@@ -781,7 +782,7 @@
       proDemoActive: state.proDemoActive, dongleCheckedAt: state.dongleCheckedAt, dongleState: state.dongle.connection_kind || "none", gpFocusId: state.gpFocusEl ? state.gpFocusEl.id || state.gpFocusEl.tagName : null,
     }),
   };
-  window.addEventListener("blur", clearGpFocus); window.addEventListener("hashchange", checkRecipeHash); window.addEventListener("dsb:lang-change", () => { if ($("easy-root")) renderConflicts(); });
+  window.addEventListener("blur", clearGpFocus); window.addEventListener("hashchange", checkRecipeHash); window.addEventListener("dsb:lang-change", () => { if ($("easy-root")) renderConflicts(); const tb = $("easy-theme-toggle"); if (tb && window.DSB && typeof window.DSB.setAttr === "function") window.DSB.setAttr(tb, "aria-label", state.themePref === "auto" ? "Тема: Авто (ОС) — нажмите для переключения" : (state.theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему")); });
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearGpFocus(); else if (state.mode === "simple") refreshEasyStatus(); });
   const bootEasyUi = () => {
     mountTopbarControls(); mountEasyRoot(); mountProStandbyControl(); attachProTabTooltips();

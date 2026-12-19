@@ -267,19 +267,32 @@ class ProcessProbe(Protocol):
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _DEFAULT_FG_CACHE_TTL_S = 1.5
 _SYSTEM_EXES_FILTER: frozenset[str] = frozenset({
-    "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe",
+    "system", "registry", "memory compression", "vmmem", "wslservice.exe",
+    "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe",
     "svchost.exe", "dwm.exe", "explorer.exe", "conhost.exe", "fontdrvhost.exe", "sihost.exe",
-    "taskhostw.exe", "ctfmon.exe", "runtimebroker.exe", "searchhost.exe", "shellexperiencehost.exe",
-    "startmenuexperiencehost.exe", "applicationframehost.exe", "lockapp.exe", "taskmgr.exe",
-    "audiodg.exe", "spoolsv.exe", "wmiprvse.exe", "dllhost.exe", "msedgewebview2.exe",
-    "textinputhost.exe", "widgetservice.exe", "widgets.exe", "securityhealthservice.exe",
-    "msmpeng.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
+    "taskhostw.exe", "ctfmon.exe", "runtimebroker.exe", "searchhost.exe", "searchindexer.exe",
+    "searchapp.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "applicationframehost.exe", "lockapp.exe", "taskmgr.exe", "backgroundtaskhost.exe",
+    "audiodg.exe", "spoolsv.exe", "wmiprvse.exe", "dllhost.exe", "dashost.exe",
+    "wudfhost.exe", "msedgewebview2.exe", "textinputhost.exe", "widgetservice.exe",
+    "widgets.exe", "crossdeviceresume.exe", "phoneexperiencehost.exe", "dataexchangehost.exe",
+    "securityhealthservice.exe", "securityhealthsystray.exe", "msmpeng.exe", "nissrv.exe",
+    "mpdefendercoreservice.exe", "defenderaiplatformhost.exe", "defendersessionhelper.exe",
+    "smartscreen.exe", "mousocoreworker.exe", "sppsvc.exe", "tiworker.exe",
+    "trustedinstaller.exe", "aggregatorhost.exe", "systemsettings.exe",
+    "systemsettingsbroker.exe", "gamingservices.exe", "gamingservicesnet.exe",
+    "gamebar.exe", "gamebarpresencewriter.exe", "xboxpcappft.exe", "nvcontainer.exe",
+    "nvdisplay.container.exe", "nvidia overlay.exe", "nvidia share.exe", "amdrsserv.exe",
+    "radeonsoftware.exe", "igfxem.exe", "rtkauduservice64.exe", "crashpad_handler.exe",
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
     "python.exe", "pythonw.exe", "ds5senselink.exe", "ds5-senselink.exe",
     "dualsense-bridge.exe", "dualsensebridge.exe",
     "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "galaxyclient.exe",
     "eadesktop.exe", "upc.exe", "ubisoftconnect.exe", "battle.net.exe", "discord.exe",
     "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "code.exe",
+    "onedrive.exe",
 })
+_MAX_ENUM_WINDOWS = 4096
 
 
 @functools.lru_cache(maxsize=1)
@@ -295,6 +308,13 @@ def _get_win32_fg_libs() -> tuple[Any, Any]:
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    with contextlib.suppress(AttributeError):
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     with contextlib.suppress(AttributeError):
@@ -330,23 +350,83 @@ def _title_hint_from_exe(exe_name: str) -> str:
     return cleaned[:80] or exe_name
 
 
+def _collect_windowed_pids(u32: Any) -> tuple[int | None, set[int], bool]:
+    """Return (foreground_pid, visible_titled_window_pids, enum_ok) without OpenProcess/PII."""
+    if u32 is None:
+        return None, set(), False
+    fg_pid: int | None = None
+    with contextlib.suppress(AttributeError, OSError, ctypes.ArgumentError, TypeError):
+        hwnd = u32.GetForegroundWindow()
+        if hwnd:
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value:
+                fg_pid = int(pid.value)
+    enum_fn = getattr(u32, "EnumWindows", None)
+    vis_fn = getattr(u32, "IsWindowVisible", None)
+    len_fn = getattr(u32, "GetWindowTextLengthW", None)
+    pid_fn = getattr(u32, "GetWindowThreadProcessId", None)
+    if not (callable(enum_fn) and callable(vis_fn) and callable(len_fn) and callable(pid_fn)):
+        return fg_pid, set(), False
+    windowed: set[int] = set()
+    seen_hwnds = 0
+    wnd_proc_t = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
+
+    def _cb(hwnd: int, _lparam: int) -> int:
+        nonlocal seen_hwnds
+        seen_hwnds += 1
+        if seen_hwnds > _MAX_ENUM_WINDOWS:
+            return 0
+        try:
+            if vis_fn(hwnd) and int(len_fn(hwnd)) > 0:
+                pid = wintypes.DWORD(0)
+                pid_fn(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    windowed.add(int(pid.value))
+        except (OSError, ctypes.ArgumentError, TypeError, ValueError):
+            return 1
+        return 1
+
+    try:
+        cb = wnd_proc_t(_cb)
+        enum_fn(ctypes.cast(cb, ctypes.c_void_p), 0)
+    except (OSError, ctypes.ArgumentError, TypeError):
+        return fg_pid, set(), False
+    return fg_pid, windowed, seen_hwnds > 0
+
+
 def list_running_process_candidates(
     *, limit: int = 128, libs: tuple[Any, Any] | None = None, _platform: str | None = None,
 ) -> list[dict[str, str]]:
-    """Return Zero-PII sorted running .exe candidates via pure Toolhelp32 snapshot."""
+    """Return Zero-PII running .exe candidates ranked foreground -> windowed -> other."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError(f"limit must be int >= 1, got {limit!r}")
     if libs is None and (sys.platform if _platform is None else _platform) != "win32":
         return []
-    _u32, kernel32 = libs if libs is not None else _get_win32_fg_libs()
+    u32, kernel32 = libs if libs is not None else _get_win32_fg_libs()
+    fg_pid, windowed_pids, enum_ok = _collect_windowed_pids(u32)
     seen: dict[str, str] = {}
-    for _pid, raw_name in _iter_toolhelp_processes(kernel32):
+    ranks: dict[str, int] = {}
+    for pid, raw_name in _iter_toolhelp_processes(kernel32):
         low = raw_name.lower()
-        if not low.endswith(".exe") or low in _SYSTEM_EXES_FILTER or low in seen:
+        if not low.endswith(".exe") or low in _SYSTEM_EXES_FILTER:
             continue
-        if is_safe_exe_basename(raw_name) and is_safe_exe_basename(low):
+        if not (is_safe_exe_basename(raw_name) and is_safe_exe_basename(low)):
+            continue
+        rank = 0 if (fg_pid is not None and pid == fg_pid) else (1 if pid in windowed_pids else 2)
+        if low not in seen:
             seen[low] = _title_hint_from_exe(raw_name)
-    return [{"exe_name": k, "title_hint": seen[k]} for k in sorted(seen)[:limit]]
+            ranks[low] = rank
+        elif rank < ranks[low]:
+            ranks[low] = rank
+    if enum_ok and windowed_pids:
+        ordered = [k for k in seen if ranks[k] < 2]
+        ordered.sort(key=lambda k: (ranks[k], k))
+    else:
+        ordered = sorted(seen, key=lambda k: (ranks[k], k))
+    return [{"exe_name": k, "title_hint": seen[k]} for k in ordered[:limit]]
 
 
 class WindowsProcessProbe:

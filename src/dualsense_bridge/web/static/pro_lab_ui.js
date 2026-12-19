@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
+/* DS5SenseLink v0.8.3 — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -151,8 +151,9 @@
     btnApplyProf.addEventListener("click", window.DSB.safeButtonAction(btnApplyProf, async () => {
       const profId = String(selProfile.value || "").trim();
       if (!profId) throw new Error("Выберите профиль для активного слота.");
+      const profLbl = (window.DSB_RU && typeof window.DSB_RU.formatProfileName === "function" ? window.DSB_RU.formatProfileName({ id: profId, name: profId }) : profId);
       await guardedPost(mpGuard, "/api/controllers/slot-profile", { slot_id: mpActiveSlot, profile_id: profId }, renderMultiPad,
-        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.multi_pad, `Профиль «${profId}» применён к слоту P${mpActiveSlot + 1}.`);
+        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.multi_pad, `Профиль «${profLbl}» применён к слоту P${mpActiveSlot + 1}.`);
     }));
     return el("article", { id: "fw3-multipad-card", className: "card fw3-card mt-1" }, [
       cardHead("Мульти-контроллеры (P1–P4)", [
@@ -273,10 +274,11 @@
       const duck = isValidNum($("fw3-t2-duck").value) ? Number($("fw3-t2-duck").value) : NaN, boost = isValidNum($("fw3-t2-boost").value) ? Number($("fw3-t2-boost").value) : NaN;
       if (!Number.isFinite(duck) || duck < 0 || duck > 1 || !Number.isFinite(boost) || boost < 0 || boost > 2) throw new Error("Некорректные параметры DSP T2 (Center-Duck 0..1, Transient Boost 0..2).");
       const payload = { ...readPreservedHapticsBase(), haptics_mode: selT2.value, center_duck_strength: duck, transient_boost: boost };
+      const t2Lbl = (T2_MODES.find(([v]) => v === payload.haptics_mode) || [payload.haptics_mode, payload.haptics_mode])[1];
       await guardedPost(t2Guard, "/api/audio/haptics", payload, (res, force) => {
         const hc = unwrap(res, "haptics_config");
         renderT2Config(hc && typeof hc === "object" && ("haptics_mode" in hc || "center_duck_strength" in hc) ? hc : payload, force);
-      }, () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.audio && window.DSB.lastSnapshot.audio.haptics_config, `Режим DSP T2 сохранён (${payload.haptics_mode}).`);
+      }, () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.audio && window.DSB.lastSnapshot.audio.haptics_config, `Режим DSP T2 сохранён (${t2Lbl}).`);
     }));
     return el("article", { id: "fw3-proc-t2-card", className: "card fw3-card" }, [
       cardHead("Захват процесса (Win11) и режим DSP T2", el("span", { id: "fw3-pl-cap-badge", className: "badge badge-info", textContent: "Проверка ОС…" })),
@@ -327,7 +329,7 @@
       if (!Number.isFinite(strength) || strength < 0.05 || strength > 1 || !Number.isFinite(pulseHz) || pulseHz < 60 || pulseHz > 320) throw new Error("Некорректные параметры импульса VCM (Strength 0.05..1.0, Pulse 60..320 Гц).");
       const payload = { enabled: Boolean(chkEnabled.checked), detent_positions: positions, strength, pulse_hz: pulseHz, fire_on_release: Boolean(chkRelease.checked) };
       await guardedPost(detGuard, "/api/trigger-detents/config", payload, renderDetents,
-        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.trigger_detents, `Trigger-Sync Detents сохранены (${payload.enabled ? "ВКЛ" : "ВЫКЛ"}).`);
+        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.trigger_detents, `Микро-щелчки курков сохранены (${payload.enabled ? "ВКЛ" : "ВЫКЛ"}).`);
     }));
     return el("article", { id: "fw3-detents-card", className: "card fw3-card" }, [
       cardHead("Микро-щелчки курков VCM", [

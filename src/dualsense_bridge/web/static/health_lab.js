@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.2 — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
+/* DS5SenseLink v0.8.3 — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -245,7 +245,7 @@
       btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
         if (isBenchLocked()) { window.DSB.setText($("health-bench-status"), BENCH_STANDBY_MSG); window.DSB.showAlert(BENCH_STANDBY_MSG, "warn"); return false; }
         await window.DSB.apiJson("/api/health-lab/actuator-bench", "POST", { step });
-        const msg = `Actuator Bench: отправлен безопасный шаг ${label} (${step}).`;
+        const msg = `Тест актуаторов: отправлен безопасный шаг ${label}.`;
         window.DSB.setText($("health-bench-status"), msg);
         window.DSB.showAlert(msg);
       }));
@@ -308,8 +308,7 @@
       el("canvas", { id: "health-stick-canvas", className: "fw2-health-canvas", width: "640", height: "250", role: "img", "aria-label": "Круговой график калибровки и смещения центра левого и правого стиков" }),
       el("hr", { className: "divider" }),
       el("h3", { textContent: "Безопасный тест курков и моторов (только 0x05 / 0x21)" }),
-      el("div", { className: "btn-row wrap" }, benchBtns),
-      el("div", { className: "health-reset-bar" }, [btnReset]),
+      el("div", { className: "btn-row wrap health-bench-row" }, [...benchBtns, btnReset]),
       el("p", { id: "health-bench-status", className: "fw2-inline-status mt-sm", role: "status", "aria-live": "polite", textContent: BENCH_DEFAULT_MSG }),
       el("hr", { className: "divider" }),
       el("h3", { textContent: "Zero-PII паспорт здоровья (безопасно для отчётов и багрепортов)" }),
