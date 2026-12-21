@@ -32,7 +32,10 @@ pub struct Palette {
     pub text_on_accent: Color32,
     pub ok: Color32,
     pub warn: Color32,
+    /// Danger foreground color for text/badges on `bg_card` and tinted danger pills (WCAG AA >=4.5:1).
     pub danger: Color32,
+    /// Solid destructive button fill paired with `text_on_accent` white text (WCAG AA >=4.5:1).
+    pub danger_fill: Color32,
     /// High-contrast DualSense vector fills (QW-UI-03 WCAG 2.2 >= 3:1 in Light & Dark).
     pub ds_shell_light: Color32,
     pub ds_shell_dark: Color32,
@@ -72,9 +75,10 @@ impl StudioTheme {
                 text_primary: Color32::from_rgb(241, 245, 249),
                 text_muted: Color32::from_rgb(148, 163, 184),
                 text_on_accent: Color32::WHITE,
-                ok: Color32::from_rgb(16, 185, 129),    // #10B981
-                warn: Color32::from_rgb(245, 158, 11),  // #F59E0B
-                danger: Color32::from_rgb(220, 38, 38), // #DC2626 (WCAG AA 4.83:1 with white text)
+                ok: Color32::from_rgb(16, 185, 129), // #10B981
+                warn: Color32::from_rgb(245, 158, 11), // #F59E0B
+                danger: Color32::from_rgb(252, 129, 129), // #FC8181 (WCAG AA >=5.4:1 on tinted pill & >=6.8:1 on bg_card)
+                danger_fill: Color32::from_rgb(220, 38, 38), // #DC2626 (WCAG AA 4.83:1 with white text)
                 ds_shell_light: Color32::from_rgb(30, 41, 64),
                 ds_shell_dark: Color32::from_rgb(13, 20, 35),
                 ds_l2_fill: Color32::from_rgb(56, 189, 248),
@@ -95,9 +99,10 @@ impl StudioTheme {
                 text_primary: Color32::from_rgb(15, 23, 42), // #0F172A
                 text_muted: Color32::from_rgb(71, 85, 105),  // #475569
                 text_on_accent: Color32::WHITE,
-                ok: Color32::from_rgb(4, 120, 87),      // #047857
+                ok: Color32::from_rgb(6, 95, 70), // #065F46 (WCAG AA >=5.7:1 on tinted pill over white)
                 warn: Color32::from_rgb(133, 56, 6), // #853806 (WCAG >= 5.5:1 on tinted warn banner)
-                danger: Color32::from_rgb(185, 28, 28), // #B91C1C
+                danger: Color32::from_rgb(185, 28, 28), // #B91C1C (WCAG AA >=4.68:1 on tinted pill)
+                danger_fill: Color32::from_rgb(185, 28, 28), // #B91C1C (WCAG AA 6.47:1 with white text)
                 ds_shell_light: Color32::from_rgb(255, 255, 255), // #FFFFFF shell with #475569 stroke (7.55:1)
                 ds_shell_dark: Color32::from_rgb(22, 32, 50),
                 ds_l2_fill: Color32::from_rgb(0, 86, 200), // #0056C8 (QW-UI-03, 6.63:1)

@@ -18,8 +18,8 @@ use ds5_audio::Win32AudioEndpointController;
 use ds5_core::automation::{GameCatalogEntry, PassthroughMode};
 use ds5_core::{EngineConfig, EngineRuntime};
 use ds5_doctor::{
-    Win32ProcessWindowProbe, export_json as export_doctor_json,
-    export_markdown as export_doctor_md, run_diagnostics,
+    RotatingDiagLog, Win32ProcessWindowProbe, export_json as export_doctor_json,
+    export_markdown as export_doctor_md, export_support_bundle_with_passport, run_diagnostics,
 };
 use ds5_gui::{
     BUNDLED_LICENSE_TEXT, BUNDLED_NOTICE_TEXT, BUNDLED_THIRD_PARTY_LICENSES, RendererChoice,
@@ -418,6 +418,10 @@ fn run_ctl(
                 op: "easy_cycle".into(),
                 args: Value::Null,
             },
+            EasyCtl::Mode { mode } => IpcRequest {
+                op: "easy_mode".into(),
+                args: json!({"mode": mode}),
+            },
         },
         CtlAction::Pause => IpcRequest {
             op: "pause".into(),
@@ -574,9 +578,42 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Some(Commands::Oracle { input }) => oracle::run_oracle(input.as_deref()),
         Some(Commands::ProbeHid) => run_probe_hid(),
-        Some(Commands::Doctor { json, markdown }) => {
+        Some(Commands::Doctor {
+            json,
+            markdown,
+            bundle,
+        }) => {
             let report = run_diagnostics(None);
-            if json {
+            if bundle {
+                let data_dir =
+                    resolve_user_data_dir(true).map_err(|e| scrub_pii(&e.to_string()))?;
+                let dest = data_dir.join("support_bundle.zip");
+                let diag_tail = RotatingDiagLog::open(data_dir.join("diag_tail.log"))
+                    .map(|log| log.read_tail(64 * 1024))
+                    .unwrap_or_default();
+                export_support_bundle_with_passport(&report, &diag_tail, None, &dest)
+                    .map_err(|e| scrub_pii(&e))?;
+                if json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "bundle": "support_bundle.zip",
+                            "ok_count": report.ok_count,
+                            "warn_count": report.warn_count,
+                            "fail_count": report.fail_count,
+                        })
+                    );
+                } else {
+                    println!(
+                        "Zero-PII support bundle exported: {} ({} OK, {} Warn, {} Fail)",
+                        scrub_pii(&dest.display().to_string()),
+                        report.ok_count,
+                        report.warn_count,
+                        report.fail_count
+                    );
+                }
+            } else if json {
                 let out = export_doctor_json(&report).map_err(|e| scrub_pii(&e))?;
                 println!("{out}");
             } else if markdown {

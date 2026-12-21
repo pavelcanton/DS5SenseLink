@@ -2,10 +2,14 @@
 //! QW-UI-02 Steam global/per-game guidance (zero `steam://`), QW-UI-05 RuDesktop signal cleanup
 //! & Unified Support Bundle ZIP with embedded Health Passport.
 
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
 use ds5_core::{EngineCommand, EngineHandle, EngineSnapshot};
 use ds5_doctor::{
-    CheckStatus, DiagnosticOptions, DiagnosticReport, Win32ProcessWindowProbe, export_markdown,
-    export_support_bundle_with_passport, run_diagnostics_with_options, run_doctor_action,
+    CheckStatus, DiagnosticOptions, DiagnosticReport, RotatingDiagLog, Win32ProcessWindowProbe,
+    export_json, export_markdown, export_support_bundle_with_passport,
+    run_diagnostics_with_options, run_doctor_action,
 };
 use ds5_safety::paths::resolve_user_data_dir;
 use egui::{RichText, Ui};
@@ -18,9 +22,36 @@ pub(crate) struct DoctorViewState {
     report: Option<DiagnosticReport>,
     last_hid_blocked: bool,
     last_action_msg: String,
+    diag_rx: Option<Receiver<DiagnosticReport>>,
+    bundle_rx: Option<Receiver<String>>,
+    diag_requested: bool,
 }
 
 impl DoctorViewState {
+    fn spawn_diagnostics(&mut self, ctx: &egui::Context, hid_open_blocked: bool) {
+        self.last_hid_blocked = hid_open_blocked;
+        self.diag_requested = true;
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        if thread::Builder::new()
+            .name("ds5-doctor-diag".to_string())
+            .spawn(move || {
+                let rep = run_diagnostics_with_options(
+                    &Win32ProcessWindowProbe,
+                    DiagnosticOptions {
+                        data_dir_override: None,
+                        hid_open_blocked,
+                    },
+                );
+                let _ = tx.send(rep);
+                ctx_bg.request_repaint();
+            })
+            .is_ok()
+        {
+            self.diag_rx = Some(rx);
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         ui: &mut Ui,
@@ -28,30 +59,38 @@ impl DoctorViewState {
         lang: Lang,
         snap: &EngineSnapshot,
         engine: &EngineHandle,
+        licenses_modal_open: &mut bool,
     ) {
-        if self.report.is_none() || self.last_hid_blocked != snap.hid_open_blocked {
-            self.last_hid_blocked = snap.hid_open_blocked;
-            self.report = Some(run_diagnostics_with_options(
-                &Win32ProcessWindowProbe,
-                DiagnosticOptions {
-                    data_dir_override: None,
-                    hid_open_blocked: snap.hid_open_blocked,
-                },
-            ));
+        if let Some(ref rx) = self.diag_rx
+            && let Ok(rep) = rx.try_recv()
+        {
+            self.report = Some(rep);
+            self.diag_rx = None;
+        }
+        if let Some(ref rx) = self.bundle_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.last_action_msg = msg;
+            self.bundle_rx = None;
+        }
+        if (!self.diag_requested || self.last_hid_blocked != snap.hid_open_blocked)
+            && self.diag_rx.is_none()
+        {
+            self.spawn_diagnostics(ui.ctx(), snap.hid_open_blocked);
         }
 
         card_frame(palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(Tr::DoctorTitle.get(lang)).size(14.5).strong());
-                if ui.small_button(Tr::RefreshDoctor.get(lang)).clicked() {
-                    self.report = Some(run_diagnostics_with_options(
-                        &Win32ProcessWindowProbe,
-                        DiagnosticOptions {
-                            data_dir_override: None,
-                            hid_open_blocked: snap.hid_open_blocked,
-                        },
-                    ));
-                    self.last_action_msg = "Refreshed read-only System Doctor checks".into();
+                if ui
+                    .add_enabled(
+                        self.diag_rx.is_none(),
+                        egui::Button::new(Tr::RefreshDoctor.get(lang)).small(),
+                    )
+                    .clicked()
+                {
+                    self.spawn_diagnostics(ui.ctx(), snap.hid_open_blocked);
+                    self.last_action_msg = "Running read-only System Doctor checks...".into();
                 }
                 if ui.small_button(Tr::CopyDoctorMd.get(lang)).clicked()
                     && let Some(ref rep) = self.report
@@ -59,21 +98,69 @@ impl DoctorViewState {
                     ui.ctx().copy_text(export_markdown(rep));
                     self.last_action_msg = "Zero-PII Markdown report copied to clipboard".into();
                 }
-                if ui.small_button(Tr::ExportSupportZip.get(lang)).clicked()
+                if ui.small_button("Copy JSON (Zero-PII)").clicked()
                     && let Some(ref rep) = self.report
-                    && let Ok(data_dir) = resolve_user_data_dir(true)
                 {
-                    let dest = data_dir.join("support_bundle.zip");
-                    let passport = engine
-                        .query(|reply| EngineCommand::ExportHealthPassport { reply })
-                        .ok();
-                    match export_support_bundle_with_passport(rep, "", passport.as_ref(), &dest) {
-                        Ok(()) => {
-                            self.last_action_msg =
-                                "Zero-PII Support Bundle (with Health Passport) exported".into();
+                    match export_json(rep) {
+                        Ok(js) => {
+                            ui.ctx().copy_text(js);
+                            self.last_action_msg = "Zero-PII JSON report copied to clipboard".into();
                         }
-                        Err(e) => self.last_action_msg = format!("Bundle export error: {e}"),
+                        Err(e) => self.last_action_msg = format!("JSON export error: {e}"),
                     }
+                }
+                if ui
+                    .add_enabled(
+                        self.bundle_rx.is_none() && self.report.is_some(),
+                        egui::Button::new(Tr::ExportSupportZip.get(lang)).small(),
+                    )
+                    .clicked()
+                    && let Some(rep) = self.report.clone()
+                {
+                    let eng = engine.clone();
+                    let ctx_bg = ui.ctx().clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.last_action_msg = "Exporting Zero-PII Support Bundle...".into();
+                    if thread::Builder::new()
+                        .name("ds5-doctor-bundle".to_string())
+                        .spawn(move || {
+                            let msg = match resolve_user_data_dir(true) {
+                                Ok(data_dir) => {
+                                    let dest = data_dir.join("support_bundle.zip");
+                                    let diag_tail =
+                                        RotatingDiagLog::open(data_dir.join("diag_tail.log"))
+                                            .map(|log| log.read_tail(64 * 1024))
+                                            .unwrap_or_default();
+                                    let passport = eng
+                                        .query(|reply| EngineCommand::ExportHealthPassport {
+                                            reply,
+                                        })
+                                        .ok();
+                                    match export_support_bundle_with_passport(
+                                        &rep,
+                                        &diag_tail,
+                                        passport.as_ref(),
+                                        &dest,
+                                    ) {
+                                        Ok(()) => {
+                                            "Zero-PII Support Bundle (with Health Passport) exported"
+                                                .to_string()
+                                        }
+                                        Err(e) => format!("Bundle export error: {e}"),
+                                    }
+                                }
+                                Err(e) => format!("Data directory error: {e}"),
+                            };
+                            let _ = tx.send(msg);
+                            ctx_bg.request_repaint();
+                        })
+                        .is_ok()
+                    {
+                        self.bundle_rx = Some(rx);
+                    }
+                }
+                if ui.small_button(Tr::LicensesBtn.get(lang)).clicked() {
+                    *licenses_modal_open = true;
                 }
             });
 
@@ -82,6 +169,14 @@ impl DoctorViewState {
             }
 
             let Some(ref report) = self.report else {
+                ui.label(
+                    RichText::new(if lang == Lang::Ru {
+                        "Выполняется read-only диагностика системы..."
+                    } else {
+                        "Running read-only system diagnostics..."
+                    })
+                    .color(palette.text_muted),
+                );
                 return;
             };
 

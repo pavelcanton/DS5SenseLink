@@ -79,6 +79,10 @@ pub fn scan_installed_games(
         );
     }
     for custom in custom_dirs {
+        let raw_custom = custom.to_string_lossy();
+        if ds5_safety::paths::has_invalid_windows_path_syntax(&raw_custom) {
+            continue;
+        }
         let long_custom = ds5_safety::paths::resolve_longest_long_path(custom);
         if custom.is_dir()
             && !ds5_safety::paths::is_protected_user_dot_dir(custom)
@@ -146,6 +150,9 @@ pub fn parse_steam_library_folders(steam_root: &Path) -> Vec<PathBuf> {
             let parts: Vec<&str> = rest.split('"').collect();
             if parts.len() >= 2 {
                 let raw = parts[1].replace("\\\\", "\\");
+                if ds5_safety::paths::has_invalid_windows_path_syntax(&raw) {
+                    continue;
+                }
                 let p = PathBuf::from(raw);
                 if p.is_dir() && refuse_symlink_or_reparse(&p).is_ok() && !libs.contains(&p) {
                     libs.push(p);
@@ -177,6 +184,9 @@ fn parse_epic_installed_dirs() -> Vec<PathBuf> {
     if let Some(list) = val.get("InstallationList").and_then(Value::as_array) {
         for item in list {
             if let Some(loc) = item.get("InstallLocation").and_then(Value::as_str) {
+                if ds5_safety::paths::has_invalid_windows_path_syntax(loc) {
+                    continue;
+                }
                 let p = PathBuf::from(loc);
                 if p.is_dir() && refuse_symlink_or_reparse(&p).is_ok() {
                     dirs.push(p);

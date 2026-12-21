@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use ds5_safety::paths::{read_file_with_retry, rename_with_retry};
 use ds5_safety::pii::scrub_pii;
 use ds5_safety::reparse::{ensure_safe_dir_all, refuse_symlink_or_reparse};
 
@@ -45,7 +46,10 @@ impl RotatingDiagLog {
         if !self.path.is_file() || refuse_symlink_or_reparse(&self.path).is_err() {
             return String::new();
         }
-        let raw = fs::read_to_string(&self.path).unwrap_or_default();
+        let raw = read_file_with_retry(&self.path, 6)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
         let tail = if raw.len() > max_bytes {
             let start = raw.len() - max_bytes;
             let safe_start = raw.ceil_char_boundary(start);
@@ -61,11 +65,11 @@ impl RotatingDiagLog {
             let src = self.rotated_path(idx);
             let dst = self.rotated_path(idx + 1);
             if src.exists() {
-                let _ = fs::rename(src, dst);
+                let _ = rename_with_retry(&src, &dst, 8);
             }
         }
         let dst1 = self.rotated_path(1);
-        let _ = fs::rename(&self.path, dst1);
+        let _ = rename_with_retry(&self.path, &dst1, 8);
         Ok(())
     }
 

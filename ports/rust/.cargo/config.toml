@@ -1,0 +1,15 @@
+[build]
+# Strip local developer profile paths, Cargo registry paths, and build-script OUT_DIR paths
+# from .rdata / panic / #[track_caller] literals in shipping binaries (Zero-PII W5-4-F01).
+rustflags = [
+    "--remap-path-prefix=C:\\Users\\Will\\.cargo\\registry\\src=/cargo-registry",
+    "--remap-path-prefix=C:\\Users\\Will\\.cargo=/cargo",
+    "--remap-path-prefix=C:\\Users\\Will=/user",
+    "--remap-path-prefix=D:\\AntigravityProjects\\DualSense\\ports\\rust=/workspace",
+    "--remap-path-prefix=D:\\AntigravityProjects\\DualSense=/repo",
+    "--remap-path-prefix=d:\\AntigravityProjects\\DualSense\\ports\\rust=/workspace",
+    "--remap-path-prefix=d:\\AntigravityProjects\\DualSense=/repo",
+]
+
+[profile.release]
+strip = "symbols"

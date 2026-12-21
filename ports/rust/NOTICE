@@ -8,7 +8,8 @@ DS5SenseLink v1.0.0 — Legal Notices & Privacy Disclosure (NOTICE)
 
 2. Apache-2.0 & Permissive Crate Notices
    This product includes open-source Rust libraries licensed under Apache-2.0, MIT, BSD-2/3,
-   ISC, Zlib, Unicode-3.0, OFL-1.1, and Ubuntu Font Licence 1.0 (via epaint_default_fonts),
+   ISC, Zlib, Unicode-3.0, OFL-1.1, and Ubuntu Font Licence 1.0 (via epaint_default_fonts,
+   including egui-icons.ttf Copyright (c) John Slegers under MIT; monochrome_emoji_fonts disabled),
    including tokio, egui/eframe/egui_plot, accesskit, wgpu, windows-rs, rustls, reqwest,
    axum, serde, zip, sha2, crc32fast, and rustfft. Zero OpenSSL or GPL/AGPL code is included.
 
@@ -17,7 +18,8 @@ DS5SenseLink v1.0.0 — Legal Notices & Privacy Disclosure (NOTICE)
    Network access occurs ONLY on explicit user-initiated opt-in actions:
    - Catalog Sync (`sync-catalogs` / UI button): HTTPS GET to pinned `raw.githubusercontent.com`.
    - Mod Hub Downloads: HTTPS GET to allowlisted GitHub Releases hosts (`github.com`,
-     `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`)
+     `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`,
+     `release-assets.githubusercontent.com`, `codeload.github.com`)
      with pre-connect DNS-to-IP SSRF pinning, `Policy::none()`, `.no_proxy()`, and SHA-256 verification.
    - Optional OBS `/overlay` server: OFF by default (0 open TCP sockets at idle). Bound strictly
      to loopback `127.0.0.1` when enabled. Streamer privacy note: passing `?show_exe=1` to

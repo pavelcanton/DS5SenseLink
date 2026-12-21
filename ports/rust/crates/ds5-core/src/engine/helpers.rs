@@ -1,5 +1,6 @@
 //! Pure stateless Engine helpers (recipe decoding, BT haptics sink adapter, initial snapshot).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,8 +17,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::arbiter::{PrioritySource, ResolvedArbitration};
 use crate::automation::{PowerAction, YieldState};
-use crate::config::{AppSettings, AutoChainRule, EasyModeState};
-use crate::device_fx::{DynamicLightbarMode, MultiPadManager, PadSlotId};
+use crate::config::{
+    AppSettings, AutoChainRule, EasyModeState, MAX_CONFIG_BYTES, quarantine_corrupt_file,
+    read_bounded_json_file, sweep_stale_tmp_files,
+};
+use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
 use crate::error::CoreError;
 use crate::hardware_deck::HardwareDeckState;
 use crate::health_bench::HealthBench;
@@ -44,6 +48,85 @@ pub(super) fn input_meaningfully_changed(prev: &InputState, next: &InputState) -
     normalized.seq = prev.seq;
     normalized.sensor_timestamp = prev.sensor_timestamp;
     &normalized != prev
+}
+
+pub(super) struct PowerLedContext<'a> {
+    pub(super) yield_disarm: bool,
+    pub(super) power_action: PowerAction,
+    pub(super) settings: &'a AppSettings,
+    pub(super) mode: ConnectionMode,
+    pub(super) input: &'a InputState,
+    pub(super) led_fx: &'a LedEffectsEngine,
+    pub(super) vcm_peak: f32,
+    pub(super) now_s: f64,
+}
+
+pub(super) fn apply_power_and_led_overrides(cmd: &mut OutputCommand, ctx: &PowerLedContext<'_>) {
+    if ctx.yield_disarm || ctx.power_action == PowerAction::IdleDisarm {
+        cmd.left_trigger = Some(TriggerEffect::off());
+        cmd.right_trigger = Some(TriggerEffect::off());
+        cmd.motor_left = 0;
+        cmd.motor_right = 0;
+        cmd.enable_rumble = false;
+    }
+    let eco_active = ctx.settings.eco_battery_enabled
+        && ctx.mode == ConnectionMode::Bluetooth
+        && ctx.input.battery_percent <= ctx.settings.eco_battery_threshold_pct;
+    if ctx.power_action == PowerAction::DimLeds
+        || ctx.power_action == PowerAction::IdleDisarm
+        || eco_active
+    {
+        cmd.led_brightness = LedBrightness::Low;
+        cmd.explicit_led_brightness = true;
+        if eco_active {
+            cmd.motor_power_reduction = Some(0x33);
+        }
+    } else if ctx.led_fx.mode() != DynamicLightbarMode::Static {
+        cmd.lightbar_rgb = Some(ctx.led_fx.compute_rgb(ctx.input, ctx.vcm_peak, ctx.now_s));
+    } else if ctx.settings.battery_led_indicator {
+        let pct = ctx.input.battery_percent;
+        cmd.lightbar_rgb = Some(if pct >= 60 {
+            [16, 185, 129]
+        } else if pct >= 25 {
+            [245, 158, 11]
+        } else {
+            [239, 68, 68]
+        });
+    }
+}
+
+pub(super) fn build_disarm_output_command() -> OutputCommand {
+    let mut off = OutputCommand::new();
+    off.left_trigger = Some(TriggerEffect::off());
+    off.right_trigger = Some(TriggerEffect::off());
+    off.motor_left = 0;
+    off.motor_right = 0;
+    off.enable_rumble = false;
+    off
+}
+
+pub(super) fn sweep_startup_tmp_files(data_dir: Option<&Path>) {
+    if let Some(dir) = data_dir {
+        sweep_stale_tmp_files(dir);
+        sweep_stale_tmp_files(&dir.join("catalogs"));
+        sweep_stale_tmp_files(&dir.join("profiles"));
+    }
+}
+
+pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> AppSettings {
+    match settings_path {
+        Some(p) if p.exists() => match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
+            Ok(txt) => match AppSettings::parse_tolerant(&txt) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    quarantine_corrupt_file(p);
+                    AppSettings::default()
+                }
+            },
+            Err(_) => AppSettings::default(),
+        },
+        _ => AppSettings::default(),
+    }
 }
 
 pub(super) fn format_tx_hex(raw: &[u8]) -> String {

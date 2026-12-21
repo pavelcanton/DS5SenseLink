@@ -48,13 +48,13 @@ pub struct ModDownloader {
 impl ModDownloader {
     pub fn new(staging_root: impl AsRef<Path>) -> Result<Self, ModsError> {
         let root = staging_root.as_ref().to_path_buf();
-        fs::create_dir_all(&root).map_err(|e| ModsError::Io(e.to_string()))?;
+        ensure_safe_dir_all(&root)?;
         refuse_symlink_or_reparse(&root)?;
         Ok(Self { staging_root: root })
     }
 
     /// Download and stage a mod ZIP using `fetcher`, strictly requiring immutable pinned SHA-256
-    /// for curated `github_release` entries (SEC-002), and atomically write `stage_manifest.json`.
+    /// across ALL non-manual tiers (SEC-002), and atomically write `stage_manifest.json`.
     pub fn download_and_stage(
         &self,
         fetcher: &dyn HttpFetcher,
@@ -68,30 +68,29 @@ impl ModDownloader {
             ));
         }
 
-        // SEC-002: Reject floating /releases/latest or unpinned automatic github_release downloads.
-        if entry.tier.eq_ignore_ascii_case("github_release") {
-            if let Some(ref api) = entry.release_api_url
-                && api.to_ascii_lowercase().contains("/releases/latest")
-            {
-                return Err(ModsError::typed(
-                    ModOpErrorCode::UnpinnedModDownload,
-                    format!("floating /releases/latest download refused for '{mod_id}' (SEC-002)"),
-                    true,
-                ));
-            }
-            let valid_pin = entry.pinned_sha256.as_deref().is_some_and(|p| {
-                let t = p.trim();
-                t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-            if !valid_pin {
-                return Err(ModsError::typed(
-                    ModOpErrorCode::UnpinnedModDownload,
-                    format!(
-                        "missing audited 64-hex pinned_sha256 for github_release mod '{mod_id}' (SEC-002)"
-                    ),
-                    true,
-                ));
-            }
+        // SEC-002: Unconditionally reject floating /releases/latest and unpinned automatic downloads
+        // across ALL tiers (never bypassable via custom/empty tier names).
+        if let Some(ref api) = entry.release_api_url
+            && api.to_ascii_lowercase().contains("/releases/latest")
+        {
+            return Err(ModsError::typed(
+                ModOpErrorCode::UnpinnedModDownload,
+                format!("floating /releases/latest download refused for '{mod_id}' (SEC-002)"),
+                true,
+            ));
+        }
+        let valid_pin = entry.pinned_sha256.as_deref().is_some_and(|p| {
+            let t = p.trim();
+            t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if !valid_pin {
+            return Err(ModsError::typed(
+                ModOpErrorCode::UnpinnedModDownload,
+                format!(
+                    "missing audited 64-hex pinned_sha256 for mod '{mod_id}' (SEC-002)"
+                ),
+                true,
+            ));
         }
 
         let download_url = resolve_download_url(fetcher, entry)?;
@@ -116,17 +115,21 @@ impl ModDownloader {
         write_and_sync(&tmp_zip, &resp.body)?;
 
         let actual_sha = sha256_file_safe(&tmp_zip, DEFAULT_MAX_DOWNLOAD_BYTES as u64)?;
-        let pinned_verified = if let Some(ref pinned) = entry.pinned_sha256 {
-            if !constant_time_eq_hex(&actual_sha, pinned) {
-                let _ = remove_file_with_retry(&tmp_zip, 6);
-                return Err(ModsError::ModHub(format!(
-                    "SHA-256 mismatch for mod '{mod_id}': expected {pinned}, got {actual_sha}"
-                )));
-            }
-            true
-        } else {
-            false
+        let Some(ref pinned) = entry.pinned_sha256 else {
+            let _ = remove_file_with_retry(&tmp_zip, 6);
+            return Err(ModsError::typed(
+                ModOpErrorCode::UnpinnedModDownload,
+                format!("missing pinned_sha256 for mod '{mod_id}' (SEC-002)"),
+                true,
+            ));
         };
+        if !constant_time_eq_hex(&actual_sha, pinned) {
+            let _ = remove_file_with_retry(&tmp_zip, 6);
+            return Err(ModsError::ModHub(format!(
+                "SHA-256 mismatch for mod '{mod_id}': expected {pinned}, got {actual_sha}"
+            )));
+        }
+        let pinned_verified = true;
 
         refuse_symlink_or_reparse(&zip_path)?;
         rename_with_retry(&tmp_zip, &zip_path, 6).map_err(|e| ModsError::Io(e.to_string()))?;

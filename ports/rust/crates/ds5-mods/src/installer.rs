@@ -97,7 +97,7 @@ pub struct ModInstaller {
 impl ModInstaller {
     pub fn new(backups_root: impl AsRef<Path>) -> Result<Self, ModsError> {
         let root = backups_root.as_ref().to_path_buf();
-        fs::create_dir_all(&root).map_err(|e| ModsError::Io(e.to_string()))?;
+        ensure_safe_dir_all(&root)?;
         refuse_symlink_or_reparse(&root)?;
         Ok(Self {
             backups_root: root,

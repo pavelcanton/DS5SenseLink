@@ -1,10 +1,15 @@
 //! Pro Tabs 7 & 8 — DSX UDP 6969 + Read-Only F8 Wiretap (`docs/screenshots/dsx_udp.png`)
 //! and Opt-in OBS `/overlay` Server + BUG-031 Validated URL Builder + DS5Dongle Buyers Guide.
 
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
 use ds5_core::{AppSettings, EngineCommand, EngineHandle, EngineSnapshot};
 use ds5_overlay::{
     OverlayServerHandle, VALID_OVERLAY_LAYOUTS, VALID_OVERLAY_THEMES, build_overlay_url,
 };
+use ds5_protocol::constants::DUALSENSE_PID;
+use ds5_protocol::hardware::decode_board_revision;
 use egui::{RichText, Ui};
 
 use crate::i18n::{Lang, Tr};
@@ -23,7 +28,9 @@ pub(crate) struct ServicesViewState {
     show_battery: bool,
     show_pad: bool,
     show_exe: bool,
+    guide_serial_input: String,
     status_msg: String,
+    overlay_job_rx: Option<Receiver<String>>,
 }
 
 impl Default for ServicesViewState {
@@ -42,7 +49,9 @@ impl Default for ServicesViewState {
             show_battery: true,
             show_pad: false,
             show_exe: false,
+            guide_serial_input: String::new(),
             status_msg: String::new(),
+            overlay_job_rx: None,
         }
     }
 }
@@ -144,11 +153,13 @@ impl ServicesViewState {
                     snap.dsx_rate_limited
                 ));
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let dsx_lbl = ui.label("DSX JSON:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.dsx_test_json)
                             .hint_text("DSX JSON payload"),
-                    );
+                    )
+                    .labelled_by(dsx_lbl.id);
                     if ui.small_button("Send Test JSON").clicked() {
                         match engine.request(|reply| EngineCommand::SendDsxTestPacket {
                             packet_json: self.dsx_test_json.clone(),
@@ -206,6 +217,13 @@ impl ServicesViewState {
         engine: &EngineHandle,
         overlay: &OverlayServerHandle,
     ) {
+        if let Some(ref rx) = self.overlay_job_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.status_msg = msg;
+            self.overlay_job_rx = None;
+        }
+        let ov_busy = self.overlay_job_rx.is_some();
         egui::ScrollArea::vertical().show(ui, |ui| {
             let ov_st = overlay.status();
             card_frame(palette).show(ui, |ui| {
@@ -242,9 +260,25 @@ impl ServicesViewState {
                     ui.add(egui::DragValue::new(&mut self.overlay_port).range(1024..=65535))
                         .labelled_by(ov_port_lbl.id);
                     if ov_st.running {
-                        if ui.button(Tr::OverlayStop.get(lang)).clicked() {
-                            overlay.stop();
-                            self.status_msg = "OBS overlay stopped (0 open sockets)".into();
+                        if ui
+                            .add_enabled(!ov_busy, egui::Button::new(Tr::OverlayStop.get(lang)))
+                            .clicked()
+                        {
+                            let ov = overlay.clone();
+                            let ctx_bg = ui.ctx().clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.status_msg = "Stopping OBS overlay...".into();
+                            if thread::Builder::new()
+                                .name("ds5-ov-stop".to_string())
+                                .spawn(move || {
+                                    ov.stop();
+                                    let _ = tx.send("OBS overlay stopped (0 open sockets)".into());
+                                    ctx_bg.request_repaint();
+                                })
+                                .is_ok()
+                            {
+                                self.overlay_job_rx = Some(rx);
+                            }
                         }
                     } else {
                         let btn = egui::Button::new(
@@ -253,13 +287,26 @@ impl ServicesViewState {
                                 .strong(),
                         )
                         .fill(palette.accent_blue);
-                        if ui.add(btn).clicked() {
-                            match overlay.start(self.overlay_port, engine.clone()) {
-                                Ok(p) => {
-                                    self.status_msg =
-                                        format!("OBS overlay active at 127.0.0.1:{p}")
-                                }
-                                Err(e) => self.status_msg = format!("Overlay error: {e}"),
+                        if ui.add_enabled(!ov_busy, btn).clicked() {
+                            let ov = overlay.clone();
+                            let eng = engine.clone();
+                            let port = self.overlay_port;
+                            let ctx_bg = ui.ctx().clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.status_msg = format!("Starting OBS overlay on 127.0.0.1:{port}...");
+                            if thread::Builder::new()
+                                .name("ds5-ov-start".to_string())
+                                .spawn(move || {
+                                    let msg = match ov.start(port, eng) {
+                                        Ok(p) => format!("OBS overlay active at 127.0.0.1:{p}"),
+                                        Err(e) => format!("Overlay error: {e}"),
+                                    };
+                                    let _ = tx.send(msg);
+                                    ctx_bg.request_repaint();
+                                })
+                                .is_ok()
+                            {
+                                self.overlay_job_rx = Some(rx);
                             }
                         }
                     }
@@ -347,26 +394,64 @@ impl ServicesViewState {
                         .strong(),
                 );
                 ui.add_space(4.0);
-                for (title, body) in [
-                    (
-                        "USB-C Direct (Best Quality)",
-                        "Full 4-ch WASAPI VCM Audio-to-Haptics + 1000 Hz HID + native Sony PC ports auto-yield.",
-                    ),
-                    (
-                        "Bluetooth 5.x + BT 0x32 Haptics",
-                        "Wireless adaptive triggers + 3000 Hz BT 0x32 TLV audio-haptics + 800 Hz ACL motion.",
-                    ),
-                    (
-                        "DS5Dongle (RP2040/ESP32 — Strictly Read-Only)",
-                        "Wireless USB-class DualSense bridge. DS5SenseLink detects DS5Dongle read-only and NEVER flashes EEPROM/NVS.",
-                    ),
-                ] {
+                let guide_items: [(&str, &str); 3] = match lang {
+                    Lang::Ru => [
+                        (
+                            "USB-C напрямую (максимальное качество)",
+                            "Полная 4-кан. WASAPI VCM аудио-хаптика + 1000 Гц HID + авто-уступка нативным портам Sony.",
+                        ),
+                        (
+                            "Bluetooth 5.x + BT 0x32 хаптика",
+                            "Беспроводные адаптивные курки + 3000 Гц BT 0x32 TLV хаптика + 800 Гц гироскоп.",
+                        ),
+                        (
+                            "DS5Dongle (RP2040/ESP32 — только чтение)",
+                            "Беспроводной USB-мост DualSense. DS5SenseLink определяет DS5Dongle строго Read-Only и НИКОГДА не прошивает EEPROM/NVS.",
+                        ),
+                    ],
+                    Lang::En => [
+                        (
+                            "USB-C Direct (Best Quality)",
+                            "Full 4-ch WASAPI VCM Audio-to-Haptics + 1000 Hz HID + native Sony PC ports auto-yield.",
+                        ),
+                        (
+                            "Bluetooth 5.x + BT 0x32 Haptics",
+                            "Wireless adaptive triggers + 3000 Hz BT 0x32 TLV audio-haptics + 800 Hz ACL motion.",
+                        ),
+                        (
+                            "DS5Dongle (RP2040/ESP32 — Strictly Read-Only)",
+                            "Wireless USB-class DualSense bridge. DS5SenseLink detects DS5Dongle read-only and NEVER flashes EEPROM/NVS.",
+                        ),
+                    ],
+                };
+                for (title, body) in guide_items {
                     inner_frame(palette).show(ui, |ui| {
                         ui.strong(title);
                         ui.label(RichText::new(body).color(palette.text_muted).size(11.5));
                     });
                     ui.add_space(4.0);
                 }
+
+                ui.separator();
+                let ser_lbl = ui.label(RichText::new(match lang {
+                    Lang::Ru => "Определение ревизии платы BDM по серийному номеру (Read-Only):",
+                    Lang::En => "Board Revision (BDM-010..060) Serial Lookup (Read-Only):",
+                }).strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.guide_serial_input)
+                            .hint_text("e.g. F423... (2nd digit = BDM rev)"),
+                    )
+                    .labelled_by(ser_lbl.id);
+                    if let Some(summary) = lookup_bdm_from_serial(&self.guide_serial_input) {
+                        pill_badge(
+                            ui,
+                            palette.accent_blue.gamma_multiply(0.18),
+                            palette.accent_cyan,
+                            &summary,
+                        );
+                    }
+                });
             });
 
             if !self.status_msg.is_empty() {
@@ -374,4 +459,23 @@ impl ServicesViewState {
             }
         });
     }
+}
+
+fn lookup_bdm_from_serial(serial: &str) -> Option<String> {
+    let trimmed = serial.trim();
+    let second = trimmed.chars().nth(1)?;
+    let hw_code: u32 = match second {
+        '1' => 0x03,
+        '2' => 0x04,
+        '3' => 0x05,
+        '4' => 0x06,
+        '5' => 0x07,
+        '6' => 0x09,
+        _ => return Some("Unknown serial prefix (expected 2nd char 1..6)".into()),
+    };
+    let info = decode_board_revision(hw_code << 8, DUALSENSE_PID, 0x0402);
+    Some(format!(
+        "{} · LED: {:?}",
+        info.bdm_revision, info.player_led_layout
+    ))
 }

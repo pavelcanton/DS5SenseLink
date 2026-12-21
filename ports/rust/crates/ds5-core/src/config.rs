@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use ds5_audio::HapticsConfig;
 use ds5_safety::net::validate_port;
-use ds5_safety::paths::{rename_with_retry, write_unique_corrupt_backup};
+use ds5_safety::paths::{read_file_with_retry, rename_with_retry, write_unique_corrupt_backup};
 use ds5_safety::pii::scrub_json_value;
 use ds5_safety::reparse::{ensure_safe_dir_all, refuse_symlink_or_reparse};
 use ds5_telemetry::GyroActivationGate;
@@ -105,7 +105,10 @@ impl Default for DesktopPrefs {
 impl DesktopPrefs {
     pub fn validate(&self) -> Result<(), CoreError> {
         let mode = self.ui_open_mode.trim().to_ascii_lowercase();
-        if !matches!(mode.as_str(), "native" | "window" | "tray" | "minimized") {
+        if !matches!(
+            mode.as_str(),
+            "native" | "window" | "app_window" | "browser" | "tray" | "minimized"
+        ) {
             return Err(CoreError::InvalidInput(format!(
                 "invalid ui_open_mode: '{}'",
                 self.ui_open_mode
@@ -378,14 +381,103 @@ impl AppSettings {
         Ok(())
     }
 
-    /// Tolerant parser that preserves future `schema_version` (BUG-027) and retains unknown
+    /// Tolerant parser that strips UTF-8 BOM, migrates legacy Python v0.8.3 nested keys
+    /// (`theme`, `default_profile_id`, `dsx_udp`, `dsu`, `power_guardian`, `audio_haptics`,
+    /// `desktop_prefs`), preserves future `schema_version` (BUG-027) and retains unknown
     /// future-schema subsystem sections in `extra` even when a nested enum is unrecognized (BUG-009).
     pub fn parse_tolerant(raw_json: &str) -> Result<Self, CoreError> {
-        let mut root: Value = serde_json::from_str(raw_json)
+        let trimmed = raw_json.strip_prefix('\u{feff}').unwrap_or(raw_json);
+        let mut root: Value = serde_json::from_str(trimmed)
             .map_err(|e| CoreError::InvalidInput(format!("invalid settings JSON: {e}")))?;
         check_json_depth_iterative(&root, MAX_CONFIG_JSON_DEPTH)?;
 
-        if let Ok(parsed) = serde_json::from_value::<Self>(root.clone())
+        let Some(obj) = root.as_object_mut() else {
+            return Err(CoreError::InvalidInput(
+                "settings root must be object".into(),
+            ));
+        };
+
+        // Migrate legacy Python v0.8.3 keys non-destructively when v1.0 flat keys are absent
+        if !obj.contains_key("ui_theme")
+            && let Some(t) = obj.get("theme").and_then(Value::as_str)
+        {
+            obj.insert("ui_theme".into(), Value::String(t.to_string()));
+        }
+        if !obj.contains_key("selected_profile_id")
+            && let Some(p) = obj.get("default_profile_id").and_then(Value::as_str)
+        {
+            obj.insert("selected_profile_id".into(), Value::String(p.to_string()));
+        }
+        if let Some(dsx) = obj.get("dsx_udp").and_then(Value::as_object).cloned() {
+            if !obj.contains_key("dsx_udp_enabled")
+                && let Some(en) = dsx.get("enabled").and_then(Value::as_bool)
+            {
+                obj.insert("dsx_udp_enabled".into(), Value::Bool(en));
+            }
+            if !obj.contains_key("dsx_ttl_seconds")
+                && let Some(ttl) = dsx.get("ttl_seconds").and_then(Value::as_f64)
+            {
+                obj.insert("dsx_ttl_seconds".into(), serde_json::json!(ttl));
+            }
+        }
+        if let Some(dsu) = obj.get("dsu").and_then(Value::as_object).cloned()
+            && !obj.contains_key("dsu_enabled")
+            && let Some(en) = dsu.get("enabled").and_then(Value::as_bool)
+        {
+            obj.insert("dsu_enabled".into(), Value::Bool(en));
+        }
+        if let Some(pg) = obj
+            .get("power_guardian")
+            .and_then(Value::as_object)
+            .cloned()
+        {
+            if !obj.contains_key("power_guardian_enabled")
+                && let Some(en) = pg.get("enabled").and_then(Value::as_bool)
+            {
+                obj.insert("power_guardian_enabled".into(), Value::Bool(en));
+            }
+            if !obj.contains_key("power_idle_dim_s")
+                && let Some(v) = pg.get("idle_dim_s").and_then(Value::as_u64)
+            {
+                obj.insert("power_idle_dim_s".into(), serde_json::json!(v));
+            }
+            if !obj.contains_key("power_idle_disarm_s")
+                && let Some(v) = pg.get("idle_disarm_s").and_then(Value::as_u64)
+            {
+                obj.insert("power_idle_disarm_s".into(), serde_json::json!(v));
+            }
+        }
+        if let Some(dp) = obj
+            .get("desktop_prefs")
+            .and_then(Value::as_object)
+            .cloned()
+            && !obj.contains_key("hotkeys_enabled")
+            && let Some(en) = dp.get("global_hotkeys_enabled").and_then(Value::as_bool)
+        {
+            obj.insert("hotkeys_enabled".into(), Value::Bool(en));
+        }
+        if !obj.contains_key("haptics")
+            && let Some(ah) = obj
+                .get("audio_haptics")
+                .and_then(Value::as_object)
+                .cloned()
+        {
+            let mut h = HapticsConfig::default();
+            if let Some(lp) = ah.get("lowpass_hz").and_then(Value::as_f64) {
+                h.crossover_hz = lp.clamp(40.0, 500.0);
+            }
+            if let Some(g) = ah.get("haptic_gain").and_then(Value::as_f64) {
+                h.haptics_gain = g.clamp(0.0, 4.0);
+            }
+            if let Some(rv) = ah.get("rumble_to_vcm").and_then(Value::as_f64) {
+                h.rumble_vcm_gain = rv.clamp(0.0, 2.0);
+            }
+            if let Ok(hv) = serde_json::to_value(h) {
+                obj.insert("haptics".into(), hv);
+            }
+        }
+
+        if let Ok(parsed) = serde_json::from_value::<Self>(Value::Object(obj.clone()))
             && parsed.validate().is_ok()
         {
             return Ok(parsed);
@@ -393,11 +485,6 @@ impl AppSettings {
 
         // Forward-compat fallback (BUG-009): if a known enum field has an unrecognized future value
         // under `schema_version > 1`, preserve the raw section in `extra` while using safe runtime defaults.
-        let Some(obj) = root.as_object_mut() else {
-            return Err(CoreError::InvalidInput(
-                "settings root must be object".into(),
-            ));
-        };
         let preserved_schema = obj
             .get("schema_version")
             .and_then(Value::as_u64)
@@ -506,14 +593,16 @@ impl ConfigBackup {
             .map_err(|e| CoreError::Storage(format!("backup format failed: {e}")))
     }
 
-    /// Strict parser with iterative JSON depth check (BUG-019) BEFORE deserialization.
+    /// Strict parser with UTF-8 BOM tolerance, schema_version ceiling check, and iterative JSON
+    /// depth check (BUG-019) BEFORE deserialization.
     pub fn from_json_str(raw: &str) -> Result<Self, CoreError> {
-        if raw.len() > MAX_CONFIG_BYTES {
+        let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        if trimmed.len() > MAX_CONFIG_BYTES {
             return Err(CoreError::InvalidInput(
                 "config backup exceeds maximum size".into(),
             ));
         }
-        let val: Value = serde_json::from_str(raw)
+        let val: Value = serde_json::from_str(trimmed)
             .map_err(|e| CoreError::InvalidInput(format!("invalid config backup JSON: {e}")))?;
         check_json_depth_iterative(&val, MAX_CONFIG_JSON_DEPTH)?;
         let parsed: Self = serde_json::from_value(val)
@@ -522,6 +611,12 @@ impl ConfigBackup {
             return Err(CoreError::InvalidInput(format!(
                 "unexpected backup kind '{}', expected '{CONFIG_BACKUP_KIND}'",
                 parsed.kind
+            )));
+        }
+        if parsed.schema_version == 0 || parsed.schema_version > 1 {
+            return Err(CoreError::InvalidInput(format!(
+                "unsupported future config backup schema_version {} (supported: 1)",
+                parsed.schema_version
             )));
         }
         parsed.settings.validate()?;
@@ -633,7 +728,8 @@ pub fn check_json_depth_iterative(root: &Value, max_depth: usize) -> Result<(), 
     Ok(())
 }
 
-/// Read a bounded regular UTF-8 JSON file, refusing symlinks/junctions.
+/// Read a bounded regular UTF-8 JSON file with WinError 5/32 sharing-lock retry,
+/// refusing symlinks/junctions and stripping an optional UTF-8 BOM.
 pub fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, CoreError> {
     refuse_symlink_or_reparse(path)?;
     let meta = fs::symlink_metadata(path)
@@ -650,11 +746,15 @@ pub fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, C
             path.display()
         )));
     }
-    fs::read_to_string(path)
-        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))
+    let bytes = read_file_with_retry(path, 8)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| CoreError::Storage(format!("utf8 {}: {e}", path.display())))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-/// Atomically write UTF-8 content via sibling `.tmp` + `sync_all` + jittered `rename_with_retry`.
+/// Atomically write UTF-8 content via sibling `.tmp` + `sync_all` + jittered `rename_with_retry`,
+/// cleaning up the `.tmp` file if `rename_with_retry` fails (W5-2-F03).
 pub fn atomic_write_json_file(path: &Path, content: &str) -> Result<(), CoreError> {
     if content.len() > MAX_CONFIG_BYTES {
         return Err(CoreError::InvalidInput(
@@ -683,14 +783,40 @@ pub fn atomic_write_json_file(path: &Path, content: &str) -> Result<(), CoreErro
             .truncate(true)
             .open(&tmp_path)
             .map_err(|e| CoreError::Storage(format!("create tmp {}: {e}", tmp_path.display())))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| CoreError::Storage(format!("write tmp: {e}")))?;
-        f.sync_all()
-            .map_err(|e| CoreError::Storage(format!("fsync tmp: {e}")))?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Storage(format!("write/fsync tmp: {e}")));
+        }
     }
-    rename_with_retry(&tmp_path, path, 6)
-        .map_err(|e| CoreError::Storage(format!("rename into {}: {e}", path.display())))?;
+    if let Err(e) = rename_with_retry(&tmp_path, path, 6) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Storage(format!(
+            "rename into {}: {e}",
+            path.display()
+        )));
+    }
     Ok(())
+}
+
+/// Sweep orphan `.tmp.<pid>` files left behind in `dir` after a hard `TerminateProcess` crash.
+pub fn sweep_stale_tmp_files(dir: &Path) {
+    if !dir.is_dir() || refuse_symlink_or_reparse(dir).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && name.starts_with('.')
+            && name.contains(".tmp.")
+            && refuse_symlink_or_reparse(&p).is_ok()
+            && p.is_file()
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 /// Quarantine a corrupt JSON file atomically without clobbering prior backups (CONCURRENCY-022).

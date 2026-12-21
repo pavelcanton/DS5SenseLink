@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::arbiter::TRIGGER_GEAR_SAFE_THRESHOLD;
 use crate::config::{
-    EasyModeState, EasyPresetId, MAX_CONFIG_BYTES, atomic_write_json_file, read_bounded_json_file,
+    DesktopPrefs, EasyModeState, EasyPresetId, MAX_CONFIG_BYTES, atomic_write_json_file,
+    quarantine_corrupt_file, read_bounded_json_file,
 };
 use crate::error::CoreError;
 
@@ -228,17 +229,68 @@ impl EasyPresetController {
         prefs_path: Option<PathBuf>,
         legacy_root_path: Option<&Path>,
     ) -> Self {
-        let try_load = |p: &Path| -> Option<EasyModeState> {
-            read_bounded_json_file(p, MAX_CONFIG_BYTES)
-                .ok()
-                .and_then(|txt| serde_json::from_str::<EasyModeState>(&txt).ok())
-                .filter(|s| s.validate().is_ok())
+        let parse_easy = |txt: &str| -> Option<EasyModeState> {
+            let clean = txt.strip_prefix('\u{feff}').unwrap_or(txt);
+            let mut val: serde_json::Value = serde_json::from_str(clean).ok()?;
+            let obj = val.as_object_mut()?;
+            // Support legacy Python v0.8.3 nested `easy_mode` wrapper and `easy_preset: "shooter"` alias.
+            let mut target = if let Some(inner) = obj.get("easy_mode").and_then(|v| v.as_object()) {
+                let mut merged = inner.clone();
+                if let Some(dp) = obj.get("desktop_prefs")
+                    && !merged.contains_key("desktop_prefs")
+                {
+                    merged.insert("desktop_prefs".into(), dp.clone());
+                }
+                merged
+            } else {
+                obj.clone()
+            };
+            if !target.contains_key("preset")
+                && let Some(raw_p) = target.get("easy_preset").and_then(|v| v.as_str())
+            {
+                let mapped = match raw_p.trim().to_ascii_lowercase().as_str() {
+                    "shooter" | "fps" => "fps",
+                    "racing" | "race" => "race",
+                    "story" | "cinema" => "story",
+                    "eco" | "battery" => "eco",
+                    _ => "auto",
+                };
+                target.insert("preset".into(), serde_json::Value::String(mapped.into()));
+            }
+            let mut state = serde_json::from_value::<EasyModeState>(serde_json::Value::Object(target)).ok()?;
+            if state.desktop_prefs.ui_open_mode.eq_ignore_ascii_case("app_window") {
+                state.desktop_prefs.ui_open_mode = "window".to_string();
+            } else if state.desktop_prefs.ui_open_mode.eq_ignore_ascii_case("browser") {
+                state.desktop_prefs.ui_open_mode = "native".to_string();
+            }
+            if state.desktop_prefs.validate().is_err() {
+                state.desktop_prefs = DesktopPrefs::default();
+            }
+            state.validate().ok()?;
+            Some(state)
+        };
+        let try_load_or_quarantine = |p: &Path| -> Option<EasyModeState> {
+            if !p.exists() {
+                return None;
+            }
+            match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
+                Ok(txt) => {
+                    if let Some(st) = parse_easy(&txt) {
+                        Some(st)
+                    } else {
+                        // Preserve corrupt/truncated/incompatible easy_prefs.json before defaulting (W5-2-F02).
+                        quarantine_corrupt_file(p);
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
         };
         let state = if let Some(ref primary) = prefs_path {
-            if let Some(loaded) = try_load(primary) {
+            if let Some(loaded) = try_load_or_quarantine(primary) {
                 loaded
             } else if let Some(legacy) = legacy_root_path
-                && let Some(migrated) = try_load(legacy)
+                && let Some(migrated) = try_load_or_quarantine(legacy)
             {
                 if let Ok(json) = serde_json::to_string_pretty(&migrated) {
                     let _ = atomic_write_json_file(primary, &json);

@@ -2,11 +2,14 @@
 //! Fits `1280x800` above the fold (QW-UI-03), default-open Feel Playground + 1-click Instant Feel
 //! Tour (QW-UI-01), Hero Inline Blockers (QW-UI-02), and consistent L2/R2 deferral toasts (UX-004).
 
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
 use ds5_core::{EasyPresetId, EngineCommand, EngineHandle, EngineSnapshot, PlaygroundSensation};
 use ds5_doctor::{CheckStatus, run_diagnostics};
 use ds5_protocol::recipes::{DecodedRecipe, encode_recipe};
 use ds5_transport::{ConnectionMode, SimulatedInputPatch};
-use egui::{CornerRadius, ProgressBar, RichText, Stroke, Ui};
+use egui::{CornerRadius, Key, ProgressBar, RichText, Stroke, Ui};
 
 use crate::dualsense_view::{draw_dualsense_widget, draw_preset_sparkline};
 use crate::i18n::{Lang, Tr};
@@ -19,27 +22,12 @@ pub(crate) struct SimpleViewState {
     recipe_paste_buf: String,
     show_paste_box: bool,
     hero_doctor_blockers: Vec<(String, String)>,
+    diag_rx: Option<Receiver<Vec<(String, String)>>>,
+    diag_started: bool,
 }
 
 impl Default for SimpleViewState {
     fn default() -> Self {
-        let diag = run_diagnostics(None);
-        let hero_doctor_blockers = diag
-            .checks
-            .into_iter()
-            .filter(|c| {
-                c.status != CheckStatus::Ok
-                    && matches!(
-                        c.id.as_str(),
-                        "AUDIO_DEFAULT_HIJACK"
-                            | "DUALSENSE_HAPTICS_ENDPOINT_HEALTH"
-                            | "conflict_steam_running"
-                            | "STEAM_INPUT_CONFLICT"
-                            | "steam_input_conflict"
-                    )
-            })
-            .map(|c| (c.id, c.summary))
-            .collect();
         Self {
             // QW-UI-01: Feel Playground auto-opened on first run.
             playground_open: true,
@@ -47,7 +35,9 @@ impl Default for SimpleViewState {
             demo_r2: 0,
             recipe_paste_buf: String::new(),
             show_paste_box: false,
-            hero_doctor_blockers,
+            hero_doctor_blockers: Vec::new(),
+            diag_rx: None,
+            diag_started: false,
         }
     }
 }
@@ -60,6 +50,47 @@ pub(crate) struct SimpleViewOut {
 }
 
 impl SimpleViewState {
+    fn poll_background_diagnostics(&mut self, ctx: &egui::Context) {
+        if !self.diag_started {
+            self.diag_started = true;
+            let (tx, rx) = mpsc::channel();
+            let ctx_bg = ctx.clone();
+            if thread::Builder::new()
+                .name("ds5-hero-diag".to_string())
+                .spawn(move || {
+                    let diag = run_diagnostics(None);
+                    let blockers = diag
+                        .checks
+                        .into_iter()
+                        .filter(|c| {
+                            c.status != CheckStatus::Ok
+                                && matches!(
+                                    c.id.as_str(),
+                                    "AUDIO_DEFAULT_HIJACK"
+                                        | "DUALSENSE_HAPTICS_ENDPOINT_HEALTH"
+                                        | "conflict_steam_running"
+                                        | "STEAM_INPUT_CONFLICT"
+                                        | "steam_input_conflict"
+                                )
+                        })
+                        .map(|c| (c.id, c.summary))
+                        .collect();
+                    let _ = tx.send(blockers);
+                    ctx_bg.request_repaint();
+                })
+                .is_ok()
+            {
+                self.diag_rx = Some(rx);
+            }
+        }
+        if let Some(ref rx) = self.diag_rx
+            && let Ok(blockers) = rx.try_recv()
+        {
+            self.hero_doctor_blockers = blockers;
+            self.diag_rx = None;
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         ui: &mut Ui,
@@ -68,6 +99,7 @@ impl SimpleViewState {
         snap: &EngineSnapshot,
         engine: &EngineHandle,
     ) -> SimpleViewOut {
+        self.poll_background_diagnostics(ui.ctx());
         let mut out = SimpleViewOut {
             open_doctor: false,
             open_games: false,
@@ -112,11 +144,17 @@ impl SimpleViewState {
             ui.add_space(6.0);
         }
 
-        // Two-column hero fitting comfortably inside 1280x800 above the fold (QW-UI-03)
-        ui.columns(2, |cols| {
-            self.draw_left_controller_card(&mut cols[0], palette, lang, snap, engine, &mut out);
-            self.draw_right_feel_card(&mut cols[1], palette, lang, snap, engine, &mut out);
-        });
+        // Two-column hero fitting comfortably inside 1280x800 above the fold; stack vertically when narrow.
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |cols| {
+                self.draw_left_controller_card(&mut cols[0], palette, lang, snap, engine, &mut out);
+                self.draw_right_feel_card(&mut cols[1], palette, lang, snap, engine, &mut out);
+            });
+        } else {
+            self.draw_left_controller_card(ui, palette, lang, snap, engine, &mut out);
+            ui.add_space(8.0);
+            self.draw_right_feel_card(ui, palette, lang, snap, engine, &mut out);
+        }
 
         ui.add_space(8.0);
         self.draw_bottom_games_mods_card(ui, palette, lang, snap, &mut out);
@@ -141,12 +179,25 @@ impl SimpleViewState {
                         .color(palette.text_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pill_badge(
-                        ui,
-                        palette.bg_elevated,
-                        palette.ok,
-                        &format!("{}%", snap.input.battery_percent),
-                    );
+                    if snap.connected {
+                        pill_badge(
+                            ui,
+                            palette.bg_elevated,
+                            palette.ok,
+                            &format!("{}%", snap.input.battery_percent),
+                        );
+                    } else {
+                        pill_badge(
+                            ui,
+                            palette.warn.gamma_multiply(0.18),
+                            palette.warn,
+                            if lang == Lang::Ru {
+                                "Отключён"
+                            } else {
+                                "Disconnected"
+                            },
+                        );
+                    }
                     let mode_txt = match (snap.device.connection_mode, lang) {
                         (ConnectionMode::Mock, Lang::Ru) => "Демо-режим",
                         (ConnectionMode::Mock, Lang::En) => "Demo Mode",
@@ -222,18 +273,22 @@ impl SimpleViewState {
                             .size(12.0),
                     );
                     let mut changed = false;
-                    ui.horizontal(|ui| {
+                    let mut l2_val = snap.input.l2;
+                    let mut r2_val = snap.input.r2;
+                    ui.horizontal_wrapped(|ui| {
                         let l2_lbl = ui.label("L2");
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.demo_l2, 0..=255).show_value(false))
-                            .labelled_by(l2_lbl.id)
-                            .changed();
+                        let l2_resp = ui
+                            .add(egui::Slider::new(&mut l2_val, 0..=255).show_value(false))
+                            .labelled_by(l2_lbl.id);
+                        changed |= l2_resp.changed();
                         let r2_lbl = ui.label("R2");
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.demo_r2, 0..=255).show_value(false))
-                            .labelled_by(r2_lbl.id)
-                            .changed();
+                        let r2_resp = ui
+                            .add(egui::Slider::new(&mut r2_val, 0..=255).show_value(false))
+                            .labelled_by(r2_lbl.id);
+                        changed |= r2_resp.changed();
                     });
+                    self.demo_l2 = l2_val;
+                    self.demo_r2 = r2_val;
                     if changed {
                         let _ = engine.send(EngineCommand::SimulateMockInput {
                             patch: SimulatedInputPatch {
@@ -263,7 +318,7 @@ impl SimpleViewState {
                         .color(palette.text_on_accent)
                         .strong(),
                 )
-                .fill(palette.danger);
+                .fill(palette.danger_fill);
                 if ui.add(panic_btn).clicked() {
                     let _ = engine.send(EngineCommand::DisarmTriggers { reply: None });
                     out.toast = Some(if lang == Lang::Ru {
@@ -610,40 +665,77 @@ fn draw_preset_tile(
     spec: PresetTileSpec<'_>,
     on_click: impl FnOnce(),
 ) {
+    let tile_id = ui.make_persistent_id(("preset_tile", spec.title));
+    let has_focus = ui.memory(|m| m.has_focus(tile_id));
     let fill = if spec.selected {
         palette.accent_blue.gamma_multiply(0.18)
     } else {
         palette.bg_elevated
     };
-    let stroke = if spec.selected {
+    let stroke = if has_focus {
+        Stroke::new(2.0, palette.accent_cyan)
+    } else if spec.selected {
         Stroke::new(1.5, palette.accent_blue)
     } else {
         Stroke::new(1.0, palette.border)
     };
-    let resp = egui::Frame::new()
+    let frame_out = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::symmetric(9, 6))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(spec.title).strong().size(12.5));
-                    ui.label(
-                        RichText::new(spec.desc)
-                            .color(palette.text_muted)
-                            .size(10.5),
-                    );
+            let avail_w = ui.available_width();
+            ui.set_min_width(avail_w);
+            let inline_sparkline = avail_w >= 260.0;
+            if inline_sparkline {
+                ui.horizontal(|ui| {
+                    let text_w = (avail_w - 108.0).max(110.0);
+                    ui.allocate_ui(egui::vec2(text_w, 0.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(spec.title).strong().size(12.5))
+                                    .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(spec.desc)
+                                        .color(palette.text_muted)
+                                        .size(10.5),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_preset_sparkline(ui, palette, spec.l2_curve, spec.r2_curve);
+                    });
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            } else {
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(spec.title).strong().size(12.5)).wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(spec.desc)
+                                .color(palette.text_muted)
+                                .size(10.5),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
                     draw_preset_sparkline(ui, palette, spec.l2_curve, spec.r2_curve);
                 });
-            });
-        })
-        .response
-        .interact(egui::Sense::click());
-    if resp.clicked() {
+            }
+        });
+    let resp = ui.interact(frame_out.response.rect, tile_id, egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, spec.selected, spec.title)
+    });
+    let key_activate = resp.has_focus()
+        && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+    if resp.clicked() || key_activate {
         on_click();
     }
 }

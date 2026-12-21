@@ -22,6 +22,7 @@ mod trigger_designer;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ds5_core::{EngineCommand, EngineHandle, EngineSnapshot};
@@ -96,6 +97,7 @@ pub struct StudioApp {
     theme: StudioTheme,
     lang: Lang,
     ui_mode: UiMode,
+    last_settings_ui_mode: String,
     active_tab: StudioTab,
     simple_view: simple_view::SimpleViewState,
     pro_overview: pro_overview::ProOverviewState,
@@ -108,6 +110,8 @@ pub struct StudioApp {
     licenses_modal_open: bool,
     status_toast: Option<String>,
     renderer_banner: Option<String>,
+    repaint_stop: Arc<AtomicBool>,
+    repaint_watcher: Option<JoinHandle<()>>,
 }
 
 impl StudioApp {
@@ -146,6 +150,7 @@ impl StudioApp {
             theme,
             lang,
             ui_mode,
+            last_settings_ui_mode: snap.settings.ui_mode.clone(),
             active_tab: StudioTab::Overview,
             simple_view: simple_view::SimpleViewState::default(),
             pro_overview: pro_overview::ProOverviewState::default(),
@@ -158,6 +163,40 @@ impl StudioApp {
             licenses_modal_open: false,
             status_toast: None,
             renderer_banner,
+            repaint_stop: Arc::new(AtomicBool::new(false)),
+            repaint_watcher: None,
+        }
+    }
+
+    /// Starts an event-driven snapshot/IPC repaint watcher for live native windows so idle GUI
+    /// consumes ~0% GPU and <1% CPU instead of spinning at 60 FPS when nothing changes.
+    fn start_repaint_watcher(&mut self, ctx: egui::Context) {
+        if self.repaint_watcher.is_some() {
+            return;
+        }
+        let mut rx = self.engine.subscribe();
+        let mut prev = Arc::clone(&rx.borrow_and_update());
+        let stop = Arc::clone(&self.repaint_stop);
+        let show_req = Arc::clone(&self.show_request);
+        let shut_req = Arc::clone(&self.shutdown_request);
+        if let Ok(jh) = thread::Builder::new()
+            .name("ds5-gui-repaint".to_string())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if show_req.load(Ordering::Acquire) || shut_req.load(Ordering::Acquire) {
+                        ctx.request_repaint();
+                    } else if rx.has_changed().unwrap_or(false) {
+                        let next = Arc::clone(&rx.borrow_and_update());
+                        if snapshot_ui_changed(&prev, &next) {
+                            ctx.request_repaint();
+                        }
+                        prev = next;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        {
+            self.repaint_watcher = Some(jh);
         }
     }
 
@@ -217,6 +256,7 @@ impl StudioApp {
 
     fn draw_top_bar(&mut self, ui: &mut Ui, snap: &EngineSnapshot, palette: &theme::Palette) {
         let ctx = ui.ctx().clone();
+        let narrow = ui.available_width() < 1020.0;
         egui::Panel::top("ds5_top_bar")
             .frame(
                 egui::Frame::new()
@@ -225,7 +265,7 @@ impl StudioApp {
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     // Glowing PS5 brand dot + title + version pill
                     let (orb_rect, _) =
                         ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
@@ -241,53 +281,14 @@ impl StudioApp {
                     );
                     theme::pill_badge(ui, palette.bg_elevated, palette.text_muted, "v1.0.0");
 
-                    // Status pills strictly in Pro mode (QW-UI-03: collapsed in Simple mode for clean hierarchy!)
-                    if self.ui_mode == UiMode::Pro {
+                    // Status pills strictly in Pro mode (shown inline on wide screens, separate row on narrow)
+                    if self.ui_mode == UiMode::Pro && !narrow {
                         ui.add_space(6.0);
-                        let link_bg = if snap.connected {
-                            palette.ok.gamma_multiply(0.18)
-                        } else {
-                            palette.warn.gamma_multiply(0.18)
-                        };
-                        let link_fg = if snap.connected {
-                            palette.ok
-                        } else {
-                            palette.warn
-                        };
-                        theme::pill_badge(
-                            ui,
-                            link_bg,
-                            link_fg,
-                            &format!(
-                                "{}: {}",
-                                Tr::LinkStatus.get(self.lang),
-                                snap.device.connection_mode.as_str().to_uppercase()
-                            ),
-                        );
-                        theme::pill_badge(
-                            ui,
-                            palette.bg_elevated,
-                            palette.accent_cyan,
-                            &format!(
-                                "{}: {}",
-                                Tr::LayerLabel.get(self.lang),
-                                snap.active_source.as_str()
-                            ),
-                        );
-                        theme::pill_badge(
-                            ui,
-                            palette.bg_elevated,
-                            palette.text_primary,
-                            &format!(
-                                "{}: {}%",
-                                Tr::Battery.get(self.lang),
-                                snap.input.battery_percent
-                            ),
-                        );
+                        draw_pro_status_pills(ui, snap, palette, self.lang);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Licenses button (LEGAL-001)
+                        // Licenses button
                         if ui.small_button(Tr::LicensesBtn.get(self.lang)).clicked() {
                             self.licenses_modal_open = true;
                         }
@@ -324,7 +325,7 @@ impl StudioApp {
                                     .size(11.5)
                                     .strong(),
                             )
-                            .fill(palette.danger);
+                            .fill(palette.danger_fill);
                             if ui.add(panic_btn).clicked() {
                                 let _ = self
                                     .engine
@@ -339,6 +340,7 @@ impl StudioApp {
                         );
                         if ui.add(pro_btn).clicked() {
                             self.ui_mode = UiMode::Pro;
+                            self.last_settings_ui_mode = "pro".to_string();
                             let mut next = snap.settings.clone();
                             next.ui_mode = "pro".to_string();
                             let _ = self.engine.send(EngineCommand::UpdateSettings {
@@ -353,6 +355,7 @@ impl StudioApp {
                         );
                         if ui.add(simple_btn).clicked() {
                             self.ui_mode = UiMode::Simple;
+                            self.last_settings_ui_mode = "simple".to_string();
                             let mut next = snap.settings.clone();
                             next.ui_mode = "simple".to_string();
                             let _ = self.engine.send(EngineCommand::UpdateSettings {
@@ -362,6 +365,13 @@ impl StudioApp {
                         }
                     });
                 });
+
+                if self.ui_mode == UiMode::Pro && narrow {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        draw_pro_status_pills(ui, snap, palette, self.lang);
+                    });
+                }
 
                 // Pro Mode 9-tab horizontal scroll strip matching docs/screenshots (UX-008)
                 if self.ui_mode == UiMode::Pro {
@@ -475,6 +485,14 @@ impl StudioApp {
         let ctx = ui.ctx().clone();
         self.handle_shortcuts(&ctx);
         let snap = self.engine.snapshot();
+        if snap.settings.ui_mode != self.last_settings_ui_mode {
+            self.last_settings_ui_mode = snap.settings.ui_mode.clone();
+            self.ui_mode = if snap.settings.ui_mode.eq_ignore_ascii_case("pro") {
+                UiMode::Pro
+            } else {
+                UiMode::Simple
+            };
+        }
         if self.shutdown_request.load(Ordering::Acquire) || !snap.running {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -586,8 +604,14 @@ impl StudioApp {
                         }
                         StudioTab::DoctorHealth => {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                self.doctor
-                                    .draw(ui, &palette, self.lang, &snap, &self.engine);
+                                self.doctor.draw(
+                                    ui,
+                                    &palette,
+                                    self.lang,
+                                    &snap,
+                                    &self.engine,
+                                    &mut self.licenses_modal_open,
+                                );
                                 ui.add_space(8.0);
                                 let mut note = String::new();
                                 health_lab::draw_health_lab(
@@ -620,11 +644,116 @@ impl StudioApp {
     }
 }
 
+impl Drop for StudioApp {
+    fn drop(&mut self) {
+        self.repaint_stop.store(true, Ordering::Release);
+        if let Some(jh) = self.repaint_watcher.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        let snap = self.engine.snapshot();
+        // Event-driven repaints via `start_repaint_watcher`: only request continuous animation frames
+        // when a real-time waveform, calibration bar, or recording/replay is actively running.
+        let needs_animation = snap.haptics_status.running
+            || snap.gyro_tare_active
+            || snap.recording_active
+            || snap.replaying_active;
+        if needs_animation {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
     }
+}
+
+fn draw_pro_status_pills(
+    ui: &mut Ui,
+    snap: &EngineSnapshot,
+    palette: &theme::Palette,
+    lang: Lang,
+) {
+    let link_bg = if snap.connected {
+        palette.ok.gamma_multiply(0.18)
+    } else {
+        palette.warn.gamma_multiply(0.18)
+    };
+    let link_fg = if snap.connected {
+        palette.ok
+    } else {
+        palette.warn
+    };
+    theme::pill_badge(
+        ui,
+        link_bg,
+        link_fg,
+        &format!(
+            "{}: {}",
+            Tr::LinkStatus.get(lang),
+            if snap.connected {
+                snap.device.connection_mode.as_str().to_uppercase()
+            } else {
+                "OFFLINE".to_string()
+            }
+        ),
+    );
+    theme::pill_badge(
+        ui,
+        palette.bg_elevated,
+        palette.accent_cyan,
+        &format!(
+            "{}: {}",
+            Tr::LayerLabel.get(lang),
+            snap.active_source.as_str()
+        ),
+    );
+    theme::pill_badge(
+        ui,
+        palette.bg_elevated,
+        palette.text_primary,
+        &format!(
+            "{}: {}%",
+            Tr::Battery.get(lang),
+            snap.input.battery_percent
+        ),
+    );
+}
+
+fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
+    prev.running != next.running
+        || prev.connected != next.connected
+        || prev.hid_open_blocked != next.hid_open_blocked
+        || prev.tx_count != next.tx_count
+        || prev.input != next.input
+        || prev.active_source != next.active_source
+        || prev.active_label != next.active_label
+        || prev.selected_profile_id != next.selected_profile_id
+        || prev.profiles.len() != next.profiles.len()
+        || prev.lightbar_rgb != next.lightbar_rgb
+        || prev.led_mode != next.led_mode
+        || prev.easy_mode != next.easy_mode
+        || prev.settings.ui_mode != next.settings.ui_mode
+        || prev.settings.ui_theme != next.settings.ui_theme
+        || prev.settings.language != next.settings.language
+        || prev.settings.couch_control_enabled != next.settings.couch_control_enabled
+        || prev.haptics_status.running != next.haptics_status.running
+        || prev.haptics_status.frames_processed != next.haptics_status.frames_processed
+        || prev.dsu_running != next.dsu_running
+        || prev.dsu_clients != next.dsu_clients
+        || prev.dsx_running != next.dsx_running
+        || prev.dsx_packets_rx != next.dsx_packets_rx
+        || prev.overlay_running != next.overlay_running
+        || prev.overlay_port != next.overlay_port
+        || prev.detected_game != next.detected_game
+        || prev.yield_state.paused != next.yield_state.paused
+        || prev.gyro_tare_active != next.gyro_tare_active
+        || prev.recording_active != next.recording_active
+        || prev.replaying_active != next.replaying_active
+        || prev.wiretap.len() != next.wiretap.len()
+        || prev.telemetry_source != next.telemetry_source
+        || prev.last_error != next.last_error
 }
 
 fn mode_segment_btn<'a>(
@@ -710,7 +839,7 @@ pub fn run_studio_app(cfg: StudioLaunchConfig) -> Result<(), GuiError> {
             "DS5SenseLink",
             options,
             Box::new(move |cc| {
-                Ok(Box::new(StudioApp::new_for_context(
+                let mut app = StudioApp::new_for_context(
                     &cc.egui_ctx,
                     StudioLaunchConfig {
                         engine,
@@ -721,7 +850,9 @@ pub fn run_studio_app(cfg: StudioLaunchConfig) -> Result<(), GuiError> {
                         zip_picker: picker,
                     },
                     banner_clone,
-                )))
+                );
+                app.start_repaint_watcher(cc.egui_ctx.clone());
+                Ok(Box::new(app))
             }),
         );
         match res {

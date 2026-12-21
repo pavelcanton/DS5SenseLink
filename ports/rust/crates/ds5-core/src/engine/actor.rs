@@ -16,7 +16,7 @@ use ds5_audio::{
 };
 use ds5_mods::{DsxUdpServer, decode_dsx_packet};
 use ds5_protocol::calibration::{ImuCalibration, calibrate_input_state, parse_feature_calibration};
-use ds5_protocol::constants::{AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS, LedBrightness};
+use ds5_protocol::constants::AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS;
 use ds5_protocol::hardware::decode_edge_telemetry;
 use ds5_protocol::reports::{InputState, OutputCommand};
 use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
@@ -37,8 +37,7 @@ use crate::automation::{
     ProcessWindowProbe, YieldPolicyController, YieldSignal,
 };
 use crate::config::{
-    AppSettings, BackupImportMode, ConfigBackup, EasyPresetId, MAX_CONFIG_BYTES,
-    atomic_write_json_file, read_bounded_json_file,
+    AppSettings, BackupImportMode, ConfigBackup, EasyPresetId, atomic_write_json_file,
 };
 use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
 use crate::easy_preset::{
@@ -52,8 +51,10 @@ use crate::engine::backup_tx::{
 };
 use crate::engine::gyro_tare::{GyroTareCollector, TareStepOutcome, device_tare_key};
 use crate::engine::helpers::{
-    InitSnapshotParts, TransportBtSink, build_dsx_callbacks, build_initial_snapshot,
+    InitSnapshotParts, PowerLedContext, TransportBtSink, apply_power_and_led_overrides,
+    build_disarm_output_command, build_dsx_callbacks, build_initial_snapshot,
     build_telemetry_callback, decode_recipe_to_output, format_tx_hex, input_meaningfully_changed,
+    load_or_quarantine_settings, sweep_startup_tmp_files,
 };
 use crate::error::CoreError;
 use crate::hardware_deck::{DeckOverrideEvaluator, DeckOverrideOutcome, HardwareDeck};
@@ -172,6 +173,9 @@ impl EngineActor {
             ProfileStore::in_memory_builtins()
         };
 
+        // Sweep orphan .tmp.<pid> files from prior hard crashes before loading stores (W5-2-F03).
+        sweep_startup_tmp_files(data_dir.as_deref());
+
         // BUG-007/030: recover any incomplete crash-interrupted replace backup journal BEFORE loading stores.
         if let (Some(dir), Some(sp), Some(ep), Some(cp)) =
             (&data_dir, &settings_path, &easy_path, &chains_path)
@@ -179,12 +183,9 @@ impl EngineActor {
             let _ = recover_backup_journal_on_startup(dir, sp, ep, cp, &mut profiles);
         }
 
-        // BUG-009/027: tolerant settings hydration preserving forward-compat schema_version & unknown sections.
-        let settings = settings_path
-            .as_ref()
-            .and_then(|p| read_bounded_json_file(p, MAX_CONFIG_BYTES).ok())
-            .and_then(|txt| AppSettings::parse_tolerant(&txt).ok())
-            .unwrap_or_default();
+        // BUG-009/027 & W5-2-F02: tolerant settings hydration preserving forward-compat schema_version &
+        // unknown sections; quarantine corrupt/truncated/incompatible settings.json before defaulting!
+        let settings = load_or_quarantine_settings(settings_path.as_deref());
 
         // BUG-014/029: load Easy prefs gracefully with legacy root migration (never abort startup on locked file).
         let easy = EasyPresetController::load_with_legacy_migration(
@@ -614,9 +615,8 @@ impl EngineActor {
         let prev_chains = self.auto_chains.export_rules();
         let prev_raw_profiles = self.profiles.snapshot_raw_disk_profiles();
 
-        if mode == BackupImportMode::Replace
-            && let Some(ref dir) = self.data_dir
-        {
+        // Always persist pre-overwrite backup journal on both Merge and Replace imports (W5-2-F02).
+        if let Some(ref dir) = self.data_dir {
             write_backup_journal(
                 dir,
                 &prev_settings,
@@ -652,6 +652,22 @@ impl EngineActor {
             }
             self.auto_chains.replace_all(backup.auto_chains)?;
             apply_backup_profiles(&mut self.profiles, parsed_profiles, mode)?;
+
+            // Resync live selected_profile_id, default arbiter profile, and base lightbar RGB (W5-1-F01).
+            let target_profile_id = if self.profiles.get(&self.settings.selected_profile_id).is_ok()
+            {
+                self.settings.selected_profile_id.clone()
+            } else {
+                "default".to_string()
+            };
+            if let Ok(prof) = self.profiles.get(&target_profile_id).cloned()
+                && let Ok(out_cmd) = prof.to_output_command()
+            {
+                let _ = self.arbiter.select_default_profile(out_cmd, &prof.id);
+                self.selected_profile_id = prof.id.clone();
+                self.settings.selected_profile_id = prof.id;
+                self.led_fx.set_base_rgb(prof.lightbar_rgb);
+            }
             Ok(())
         })();
 
@@ -706,13 +722,17 @@ impl EngineActor {
                 let res = (|| -> Result<(), CoreError> {
                     let profile = self.profiles.get(&profile_id)?.clone();
                     let out_cmd = profile.to_output_command()?;
+                    let prev_id = self.settings.selected_profile_id.clone();
+                    self.settings.selected_profile_id = profile.id.clone();
+                    if let Err(err) = self.persist_settings_strict() {
+                        self.settings.selected_profile_id = prev_id;
+                        return Err(err);
+                    }
                     self.arbiter
                         .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
                     self.arbiter.select_default_profile(out_cmd, &profile.id)?;
-                    self.selected_profile_id = profile.id.clone();
-                    self.settings.selected_profile_id = profile.id;
+                    self.selected_profile_id = profile.id;
                     self.led_fx.set_base_rgb(profile.lightbar_rgb);
-                    self.persist_settings();
                     Ok(())
                 })();
                 if res.is_ok() {
@@ -766,6 +786,10 @@ impl EngineActor {
                 restore_previous,
                 reply,
             } => {
+                if source == PrioritySource::Telemetry {
+                    self.arbiter
+                        .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
+                }
                 let res =
                     self.arbiter
                         .set_layer(source, *command, &label, ttl_s, restore_previous, now);
@@ -1242,6 +1266,8 @@ impl EngineActor {
                 port_override,
                 reply,
             } => {
+                self.arbiter
+                    .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
                 let res = self.start_telemetry_internal(source, port_override);
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
@@ -1255,6 +1281,8 @@ impl EngineActor {
                 self.arbiter.clear_layer(PrioritySource::Telemetry);
             }
             EngineCommand::InjectTelemetryFrame { frame } => {
+                self.arbiter
+                    .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
                 let cmd = telemetry_to_output_command(&frame);
                 let label = if frame.is_race_on {
                     format!("telemetry_sim:{}", frame.source.as_str())
@@ -1276,6 +1304,7 @@ impl EngineActor {
                 self.wiretap
                     .push(self.now_ms(), "telemetry", &label, &detail);
                 self.last_injected_frame = Some(frame);
+                self.tick(true);
             }
             EngineCommand::UpdateSettings { settings, reply } => {
                 let prev = self.settings.clone();
@@ -1702,41 +1731,19 @@ impl EngineActor {
             self.arbiter
                 .resolve_gear_safe(now, &self.latest_input, self.release_safe_gate);
 
-        if yield_state.disarm_triggers || power_action == PowerAction::IdleDisarm {
-            resolved.command.left_trigger = Some(TriggerEffect::off());
-            resolved.command.right_trigger = Some(TriggerEffect::off());
-            resolved.command.motor_left = 0;
-            resolved.command.motor_right = 0;
-            resolved.command.enable_rumble = false;
-        }
-        let eco_active = self.settings.eco_battery_enabled
-            && mode == ConnectionMode::Bluetooth
-            && self.latest_input.battery_percent <= self.settings.eco_battery_threshold_pct;
-        if power_action == PowerAction::DimLeds
-            || power_action == PowerAction::IdleDisarm
-            || eco_active
-        {
-            resolved.command.led_brightness = LedBrightness::Low;
-            resolved.command.explicit_led_brightness = true;
-            if eco_active {
-                resolved.command.motor_power_reduction = Some(0x33);
-            }
-        } else if self.led_fx.mode() != DynamicLightbarMode::Static {
-            resolved.command.lightbar_rgb = Some(self.led_fx.compute_rgb(
-                &self.latest_input,
-                haptics_status.vcm_peak,
-                now,
-            ));
-        } else if self.settings.battery_led_indicator {
-            let pct = self.latest_input.battery_percent;
-            resolved.command.lightbar_rgb = Some(if pct >= 60 {
-                [16, 185, 129]
-            } else if pct >= 25 {
-                [245, 158, 11]
-            } else {
-                [239, 68, 68]
-            });
-        }
+        apply_power_and_led_overrides(
+            &mut resolved.command,
+            &PowerLedContext {
+                yield_disarm: yield_state.disarm_triggers,
+                power_action,
+                settings: &self.settings,
+                mode,
+                input: &self.latest_input,
+                led_fx: &self.led_fx,
+                vcm_peak: haptics_status.vcm_peak,
+                now_s: now,
+            },
+        );
 
         // CONCURRENCY-013: On yield exit, explicitly assert HID AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS (0x08)
         // in the HID output report BEFORE unpausing USB 4ch Live Haptics so speaker routing is muted cleanly.
@@ -1955,12 +1962,7 @@ impl EngineActor {
     }
 
     fn send_disarm_now(&self) -> Result<(), CoreError> {
-        let mut off = OutputCommand::new();
-        off.left_trigger = Some(TriggerEffect::off());
-        off.right_trigger = Some(TriggerEffect::off());
-        off.motor_left = 0;
-        off.motor_right = 0;
-        off.enable_rumble = false;
+        let off = build_disarm_output_command();
         let _ = self.transport.send_output(&off)?;
         Ok(())
     }

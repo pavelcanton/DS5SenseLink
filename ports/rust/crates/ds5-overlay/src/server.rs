@@ -242,6 +242,7 @@ impl Drop for RunningOverlay {
 #[derive(Clone, Default)]
 pub struct OverlayServerHandle {
     inner: Arc<Mutex<Option<RunningOverlay>>>,
+    lifecycle_lock: Arc<Mutex<()>>,
 }
 
 impl OverlayServerHandle {
@@ -269,7 +270,9 @@ impl OverlayServerHandle {
         if port != 0 {
             validate_port(port, true)?;
         }
-        self.stop();
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = self.inner.lock().unwrap_or_else(|p| p.into_inner()).take();
+        drop(prev);
 
         let (ready_tx, ready_rx) = oneshot::channel::<Result<u16, OverlayError>>();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -349,16 +352,22 @@ impl OverlayServerHandle {
             running: true,
             port: actual_port,
         });
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(RunningOverlay {
-            port: actual_port,
-            shutdown_tx,
-            join: Some(join),
-            engine,
-        });
+        let replaced = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(RunningOverlay {
+                port: actual_port,
+                shutdown_tx,
+                join: Some(join),
+                engine,
+            });
+        drop(replaced);
         Ok(actual_port)
     }
 
     pub fn stop(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|p| p.into_inner());
         let running = self.inner.lock().unwrap_or_else(|p| p.into_inner()).take();
         drop(running);
     }
@@ -380,7 +389,7 @@ fn is_loopback_host_header(host: &str, expected_port: u16) -> bool {
         || h == "[::1]"
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
+fn is_loopback_origin(origin: &str, expected_port: u16) -> bool {
     let o = origin.trim();
     let Some(rest) = o.strip_prefix("http://") else {
         return false;
@@ -389,10 +398,13 @@ fn is_loopback_origin(origin: &str) -> bool {
         return false;
     }
     if let Some(after_v6) = rest.strip_prefix("[::1]") {
-        return after_v6.is_empty()
-            || after_v6
+        return if after_v6.is_empty() {
+            expected_port == 80
+        } else {
+            after_v6
                 .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+                .is_some_and(|p| p.parse::<u16>().ok() == Some(expected_port))
+        };
     }
     let (host, port_opt) = match rest.split_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -401,7 +413,10 @@ fn is_loopback_origin(origin: &str) -> bool {
     if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
         return false;
     }
-    port_opt.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
+    match port_opt {
+        Some(p) => p.parse::<u16>().ok() == Some(expected_port),
+        None => expected_port == 80,
+    }
 }
 
 async fn security_headers_and_host_guard(
@@ -416,7 +431,7 @@ async fn security_headers_and_host_guard(
     }
     if let Some(origin_hdr) = headers.get(header::ORIGIN) {
         match origin_hdr.to_str() {
-            Ok(origin_val) if is_loopback_origin(origin_val) => {}
+            Ok(origin_val) if is_loopback_origin(origin_val, state.port) => {}
             _ => return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response(),
         }
     }

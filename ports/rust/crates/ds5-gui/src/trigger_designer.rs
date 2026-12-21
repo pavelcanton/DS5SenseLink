@@ -3,7 +3,10 @@
 //! live L2/R2 travel lines, interactive draggable 10-zone bars, Session Recorder/Replayer,
 //! A/B Comparison, DSB1/DSB2 Recipe Exchange, and Edge/Touchpad Trigger Shift (QW-FEAT-02).
 
-use ds5_core::{DeckAction, DeckOverrides, EngineCommand, EngineHandle, EngineSnapshot};
+use ds5_core::{
+    DeckAction, DeckOverrides, EngineCommand, EngineHandle, EngineSnapshot, ReactiveTriggerConfig,
+    TriggerDetentsConfig, TriggerRecording,
+};
 use ds5_protocol::recipes::{DecodedRecipe, encode_recipe};
 use ds5_protocol::triggers::{
     TriggerEffect, TriggerMode, TriggerSide, trigger_preset, trigger_preset_names,
@@ -22,6 +25,10 @@ pub(crate) struct TriggerDesignerState {
     strength: u8,
     frequency: u8,
     rec_name: String,
+    rec_json_buf: String,
+    detents_draft: TriggerDetentsConfig,
+    reactive_draft: ReactiveTriggerConfig,
+    fx_initialized: bool,
     ab_left: String,
     ab_right: String,
     recipe_input: String,
@@ -39,6 +46,10 @@ impl Default for TriggerDesignerState {
             strength: 6,
             frequency: 28,
             rec_name: "lab_session".into(),
+            rec_json_buf: String::new(),
+            detents_draft: TriggerDetentsConfig::default(),
+            reactive_draft: ReactiveTriggerConfig::default(),
+            fx_initialized: false,
             ab_left: "off".into(),
             ab_right: "heavy_rifle".into(),
             recipe_input: String::new(),
@@ -89,6 +100,11 @@ impl TriggerDesignerState {
         snap: &EngineSnapshot,
         engine: &EngineHandle,
     ) {
+        if !self.fx_initialized {
+            self.detents_draft = snap.detents_config.clone();
+            self.reactive_draft = snap.reactive_config.clone();
+            self.fx_initialized = true;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
                 // Top-Left: Nielk1 Trigger Controls + Opcode Firewall pill
@@ -242,19 +258,29 @@ impl TriggerDesignerState {
                         });
 
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let rec_name_lbl = ui.label("Session:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.rec_name)
                                 .hint_text("Recording name"),
-                        );
+                        )
+                        .labelled_by(rec_name_lbl.id);
                         if !snap.recording_active {
                             if ui.button(Tr::RecordStart.get(lang)).clicked() {
                                 let _ = engine.send(EngineCommand::StartRecording {
                                     name: self.rec_name.clone(),
                                 });
                             }
-                        } else if ui.button(Tr::RecordStop.get(lang)).clicked() {
-                            let _ = engine.send(EngineCommand::StopRecording { reply: None });
+                        } else if ui.button(Tr::RecordStop.get(lang)).clicked()
+                            && let Ok(rec) = engine
+                                .query(|reply| EngineCommand::StopRecording { reply: Some(reply) })
+                            && let Ok(js) = serde_json::to_string(&rec)
+                        {
+                            self.rec_json_buf = js;
+                            self.status_msg = format!(
+                                "Recorded {} event(s) to JSON buffer",
+                                rec.events.len()
+                            );
                         }
                         if ui
                             .add_enabled(
@@ -264,6 +290,40 @@ impl TriggerDesignerState {
                             .clicked()
                         {
                             let _ = engine.send(EngineCommand::StartReplay { recording: None });
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let rec_js_lbl = ui.label("Session JSON:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rec_json_buf)
+                                .hint_text("Recording JSON (export/import)"),
+                        )
+                        .labelled_by(rec_js_lbl.id);
+                        if ui
+                            .add_enabled(
+                                !self.rec_json_buf.trim().is_empty(),
+                                egui::Button::new("Copy JSON").small(),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.rec_json_buf.clone());
+                            self.status_msg = "Recording JSON copied".into();
+                        }
+                        if ui.small_button("Import & Replay").clicked() {
+                            match serde_json::from_str::<TriggerRecording>(self.rec_json_buf.trim())
+                            {
+                                Ok(rec) => {
+                                    let cnt = rec.events.len();
+                                    let _ = engine.send(EngineCommand::StartReplay {
+                                        recording: Some(rec),
+                                    });
+                                    self.status_msg =
+                                        format!("Imported & replaying {cnt} event(s)");
+                                }
+                                Err(e) => {
+                                    self.status_msg = format!("Invalid recording JSON: {e}");
+                                }
+                            }
                         }
                     });
                 });
@@ -289,28 +349,76 @@ impl TriggerDesignerState {
                             self.zones = [0; 10];
                         }
                     });
+                    ui.separator();
+                    let mut det_changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        det_changed |= ui
+                            .checkbox(&mut self.detents_draft.enabled, "Trigger Detents")
+                            .changed();
+                        det_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.detents_draft.intensity, 0.05..=1.0)
+                                    .text("Detent Intensity"),
+                            )
+                            .changed();
+                    });
+                    if det_changed {
+                        let _ = engine.send(EngineCommand::UpdateDetentsConfig {
+                            config: self.detents_draft.clone(),
+                        });
+                    }
+                    let mut react_changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        react_changed |= ui
+                            .checkbox(&mut self.reactive_draft.enabled, "Reactive ADS (L2->R2)")
+                            .changed();
+                        react_changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.reactive_draft.ads_l2_threshold,
+                                    32..=240,
+                                )
+                                .text("L2 Thresh"),
+                            )
+                            .changed();
+                        react_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.reactive_draft.r2_ads_strength, 1..=8)
+                                    .text("R2 ADS"),
+                            )
+                            .changed();
+                    });
+                    if react_changed {
+                        let _ = engine.send(EngineCommand::UpdateReactiveConfig {
+                            config: self.reactive_draft.clone(),
+                        });
+                    }
                 });
 
                 // Bottom-Right: A/B Compare + DSB1/DSB2 + Edge/Touchpad Trigger Shift (QW-FEAT-02)
                 card_frame(palette).show(&mut cols[1], |ui| {
                     ui.label(RichText::new(Tr::AbCompareTitle.get(lang)).strong());
-                    ui.horizontal(|ui| {
-                        ui.label("L2:");
+                    ui.horizontal_wrapped(|ui| {
+                        let ab_l2_lbl = ui.label("L2:");
                         egui::ComboBox::from_id_salt("ab_l2")
                             .selected_text(&self.ab_left)
                             .show_ui(ui, |ui| {
                                 for &n in trigger_preset_names() {
                                     ui.selectable_value(&mut self.ab_left, n.to_string(), n);
                                 }
-                            });
-                        ui.label("R2:");
+                            })
+                            .response
+                            .labelled_by(ab_l2_lbl.id);
+                        let ab_r2_lbl = ui.label("R2:");
                         egui::ComboBox::from_id_salt("ab_r2")
                             .selected_text(&self.ab_right)
                             .show_ui(ui, |ui| {
                                 for &n in trigger_preset_names() {
                                     ui.selectable_value(&mut self.ab_right, n.to_string(), n);
                                 }
-                            });
+                            })
+                            .response
+                            .labelled_by(ab_r2_lbl.id);
                         if ui.small_button("A/B").clicked() {
                             if let Some(l) = trigger_preset(&self.ab_left) {
                                 let _ = engine.send(EngineCommand::ApplyManualTrigger {

@@ -330,6 +330,36 @@ fn dispatch_ipc_request(
                 Err(e) => IpcResponse::err(e.to_string()),
             }
         }
+        "easy_mode" => {
+            let raw_mode = req
+                .args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let normalized = match raw_mode.as_str() {
+                "simple" | "easy" => "simple",
+                "pro" | "advanced" => "pro",
+                other => {
+                    return IpcResponse::err(format!(
+                        "Unsupported UI mode '{other}' (expected 'simple' or 'pro')"
+                    ));
+                }
+            };
+            let mut next = engine.snapshot().settings.clone();
+            next.ui_mode = normalized.to_string();
+            match engine.request(|reply| EngineCommand::UpdateSettings {
+                settings: Box::new(next),
+                reply: Some(reply),
+            }) {
+                Ok(()) => IpcResponse::ok_val(
+                    format!("UI mode set to '{normalized}'"),
+                    json!({"ui_mode": normalized}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            }
+        }
         "pause" => {
             let _ = engine.send(EngineCommand::SetManualPause { paused: true });
             IpcResponse::ok_val("Paused", json!({"paused": true}))

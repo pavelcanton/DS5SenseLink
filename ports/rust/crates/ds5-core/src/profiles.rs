@@ -215,7 +215,7 @@ pub struct ProfileConfig {
     pub left_trigger: TriggerConfig,
     #[serde(default)]
     pub right_trigger: TriggerConfig,
-    #[serde(default = "default_rgb")]
+    #[serde(default = "default_rgb", alias = "led_rgb")]
     pub lightbar_rgb: [u8; 3],
     #[serde(default = "default_player_leds")]
     pub player_leds: u8,

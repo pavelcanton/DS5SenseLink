@@ -142,13 +142,13 @@ pub(crate) fn draw_dualsense_widget(
         palette.ds_shell_light,
         Stroke::NONE,
     ));
-    // Closed organic outline + smooth Bezier grip flanks (WCAG >= 3:1 shell border in Light mode)
+    // Closed organic outline + smooth Bezier grip flanks (WCAG 2.2 >= 3:1 shell border in Light & Dark)
     let shell_stroke = Stroke::new(
         1.8,
         if palette.is_light {
             Color32::from_rgb(71, 85, 105)
         } else {
-            palette.border
+            Color32::from_rgb(100, 116, 139) // #64748B (4.16:1 on #080D18 dark showcase canvas)
         },
     );
     // Left grip + body filled cleanly via 3 overlapping rounded sections
@@ -173,17 +173,23 @@ pub(crate) fn draw_dualsense_widget(
             palette.ds_shell_light,
             Stroke::NONE,
         ));
-        p.circle(
-            pt(sign * 136.0, 76.0),
-            r(20.0),
-            palette.ds_shell_light,
-            shell_stroke,
-        );
-        // Stroke inner & bottom grip edges so Light-mode white grips maintain >= 5.9:1 contrast vs showcase_bg.
+        p.circle_filled(pt(sign * 136.0, 76.0), r(20.0), palette.ds_shell_light);
+        // Stroke inner & bottom rounded grip contour without an interior circle seam.
         p.line_segment(
             [pt(sign * 92.0, 48.0), pt(sign * 124.0, 92.0)],
             shell_stroke,
         );
+        p.add(CubicBezierShape::from_points_stroke(
+            [
+                pt(sign * 124.0, 92.0),
+                pt(sign * 134.0, 98.0),
+                pt(sign * 144.0, 96.0),
+                pt(sign * 148.0, 90.0),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            shell_stroke,
+        ));
     }
 
     // Two-tone black lower center faceplate (iconic PS5 DualSense styling!)

@@ -62,7 +62,7 @@ impl From<RendererArg> for RendererChoice {
     about = "DS5SenseLink v1.0 — Pure Native Rust DualSense PC Adapter, Trigger Lab & Haptics Studio"
 )]
 pub struct Cli {
-    /// Print complete offline OSS NOTICE & Third-Party Licenses and exit (LEGAL-001).
+    /// Print complete offline OSS NOTICE & Third-Party Licenses and exit.
     #[arg(long, global = true)]
     pub licenses: bool,
 
@@ -132,6 +132,9 @@ pub enum Commands {
         json: bool,
         #[arg(long)]
         markdown: bool,
+        /// Export a Zero-PII diagnostic support_bundle.zip into the user data directory.
+        #[arg(long)]
+        bundle: bool,
     },
     /// List connected Sony DualSense / Edge HID devices and passive DS5Dongle status.
     ProbeHid,
@@ -153,7 +156,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
-    /// Print offline bundled NOTICE and Third-Party Licenses (LEGAL-001).
+    /// Print offline bundled NOTICE and Third-Party Licenses.
     Licenses,
     /// Hidden deterministic batch evaluator for Dual-Run Differential Oracle QA.
     #[command(hide = true)]
@@ -205,10 +208,10 @@ pub enum CtlAction {
         layout: String,
         #[arg(long, default_value = "ru")]
         lang: String,
-        /// Optional comma-separated overlay sections (triggers,haptics,gyro,battery,pad) (BUG-031).
+        /// Optional comma-separated overlay sections (triggers,haptics,gyro,battery,pad).
         #[arg(long)]
         show: Option<String>,
-        /// Include active game executable badge (`show_exe=1`) (BUG-031).
+        /// Include active game executable badge (`show_exe=1`).
         #[arg(long)]
         show_exe: bool,
     },
@@ -271,6 +274,8 @@ pub enum TriggerCtl {
 pub enum EasyCtl {
     Preset { name: String },
     Cycle,
+    /// Switch studio UI mode (`simple` or `pro`).
+    Mode { mode: String },
 }
 
 #[derive(Debug, Subcommand)]

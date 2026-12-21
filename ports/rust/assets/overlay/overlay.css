@@ -477,7 +477,9 @@ html[data-ov-hide-offline="1"][data-ov-offline="1"] #hud-root {
 }
 
 /* Opt-in Mini-DualSense Input Silhouette (?show=...,pad) */
-html[data-ov-pad="1"] .hud-shell { max-width: min(740px, calc((100vw - 1rem) / var(--ov-scale, 1))); }
+html[data-ov-pad="1"]:not([data-ov-layout="bar"]):not([data-ov-layout="strip"]) .hud-shell { max-width: min(740px, calc((100vw - 1rem) / var(--ov-scale, 1))); }
+html[data-ov-pad="1"][data-ov-layout="bar"] .hud-shell,
+html[data-ov-pad="1"][data-ov-layout="strip"] .hud-shell { max-width: min(980px, calc((100vw - 1rem) / var(--ov-scale, 1))); }
 html[data-ov-pad="1"][data-ov-layout="compact"] .hud-shell { max-width: min(300px, calc((100vw - 1rem) / var(--ov-scale, 1))); width: min(300px, calc((100vw - 1rem) / var(--ov-scale, 1))); }
 html[data-ov-pad="1"][data-ov-layout="compact"] .hud-body { flex-wrap: wrap; }
 html[data-ov-pad="1"][data-ov-layout="compact"] .hud-pad-sec { width: 100%; min-width: 0; }

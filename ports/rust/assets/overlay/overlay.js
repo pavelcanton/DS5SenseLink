@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
+/* DS5SenseLink v1.0.0 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
 "use strict";
 
 (function () {

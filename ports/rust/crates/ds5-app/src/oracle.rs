@@ -152,6 +152,12 @@ fn build_output_cmd(v: &Value) -> Result<OutputCommand, String> {
     if let Some(mic) = v.get("mic_volume").and_then(Value::as_u64) {
         cmd.mic_volume = Some(mic.min(64) as u8);
     }
+    if let Some(ac) = v.get("audio_control").and_then(Value::as_u64) {
+        cmd.audio_control = Some(ac.min(255) as u8);
+    }
+    if let Some(ac2) = v.get("audio_control2").and_then(Value::as_u64) {
+        cmd.audio_control2 = Some(ac2.min(255) as u8);
+    }
     if let Some(lt) = v.get("left_trigger").filter(|x| !x.is_null()) {
         cmd.left_trigger = Some(parse_trigger_effect(lt)?);
     }
@@ -491,7 +497,8 @@ fn eval_one(item: &Value) -> Value {
             }
         }
         "dsu_version_packet" => {
-            let payload = DSU_PROTOCOL_VERSION.to_le_bytes();
+            let mut payload = [0u8; 4];
+            payload[0..2].copy_from_slice(&DSU_PROTOCOL_VERSION.to_le_bytes());
             match build_dsu_packet(DSU_MSG_VERSION, &payload, DSU_DEFAULT_SERVER_ID) {
                 Ok(raw) => json!({"ok": true, "hex": hex_encode(&raw)}),
                 Err(e) => json!({"ok": false, "error": e.to_string()}),
