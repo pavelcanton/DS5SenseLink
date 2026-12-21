@@ -749,7 +749,7 @@ pub fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, C
     let bytes = read_file_with_retry(path, 8)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
     let text = String::from_utf8(bytes)
-        .map_err(|e| CoreError::Storage(format!("utf8 {}: {e}", path.display())))?;
+        .map_err(|e| CoreError::InvalidInput(format!("utf8 {}: {e}", path.display())))?;
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 

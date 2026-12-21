@@ -283,6 +283,10 @@ impl EasyPresetController {
                         None
                     }
                 }
+                Err(CoreError::InvalidInput(_)) => {
+                    quarantine_corrupt_file(p);
+                    None
+                }
                 Err(_) => None,
             }
         };

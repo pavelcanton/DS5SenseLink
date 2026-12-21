@@ -128,6 +128,35 @@ fn w5_r1_bom_corrupt_vfuture_quarantine_and_v083_migration() -> TestResult {
         !easy_corrupts.is_empty(),
         "truncated easy_prefs.json must be quarantined to .corrupt"
     );
+
+    // 5. Raw non-UTF-8 bytes in settings.json & easy_prefs.json MUST also be quarantined
+    let tmp_bin = tempfile::tempdir()?;
+    let bin_cat = tmp_bin.path().join("catalogs");
+    fs::create_dir_all(&bin_cat)?;
+    fs::write(tmp_bin.path().join("settings.json"), [0xFFu8, 0xFE, 0x00, 0x80, 0x99])?;
+    fs::write(bin_cat.join("easy_prefs.json"), [0xFFu8, 0xFE, 0x00, 0x80, 0x99])?;
+    let mut rt_bin = EngineRuntime::start(
+        Arc::new(MockTransport::new(ConnectionMode::Usb)),
+        EngineConfig {
+            data_dir: Some(tmp_bin.path().to_path_buf()),
+            ..EngineConfig::default()
+        },
+        None,
+        None,
+    )?;
+    rt_bin.stop();
+    let bin_settings_q: Vec<PathBuf> = fs::read_dir(tmp_bin.path())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("settings.json.corrupt"))
+        .collect();
+    let bin_easy_q: Vec<PathBuf> = fs::read_dir(&bin_cat)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("easy_prefs.json.corrupt"))
+        .collect();
+    assert!(!bin_settings_q.is_empty(), "non-UTF-8 settings.json must be quarantined");
+    assert!(!bin_easy_q.is_empty(), "non-UTF-8 easy_prefs.json must be quarantined");
     Ok(())
 }
 

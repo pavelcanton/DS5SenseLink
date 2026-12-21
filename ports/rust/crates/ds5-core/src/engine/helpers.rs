@@ -123,6 +123,10 @@ pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> AppSe
                     AppSettings::default()
                 }
             },
+            Err(CoreError::InvalidInput(_)) => {
+                quarantine_corrupt_file(p);
+                AppSettings::default()
+            }
             Err(_) => AppSettings::default(),
         },
         _ => AppSettings::default(),

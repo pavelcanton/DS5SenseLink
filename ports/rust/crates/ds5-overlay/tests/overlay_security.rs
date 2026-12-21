@@ -139,20 +139,30 @@ fn overlay_server_lifecycle_csp_origin_host_port_3240_and_url_builder() -> TestR
     let bad_static = raw_http_get(port, "/static/secret.txt", &[]).map_err(|e| e.to_string())?;
     assert_eq!(bad_static.status, 404);
 
-    // 4. Non-loopback and spoofed-prefix Origins rejected with 403
+    // 4. Non-loopback, spoofed-prefix, and cross-port loopback Origins rejected with 403
+    let wrong_port = if port == 65535 { port - 1 } else { port + 1 };
+    let wrong_port_v4 = format!("http://127.0.0.1:{wrong_port}");
+    let wrong_port_lh = format!("http://localhost:{wrong_port}");
     for bad_origin in [
         "https://evil.attacker.example",
         "http://localhost:1234@evil.com",
         "http://127.0.0.1:80.evil.com",
         "http://localhost.evil.com",
+        "http://127.0.0.1",
+        wrong_port_v4.as_str(),
+        wrong_port_lh.as_str(),
     ] {
         let evil_origin = raw_http_get(port, "/api/state", &[("Origin", bad_origin)])
             .map_err(|e| e.to_string())?;
         assert_eq!(
             evil_origin.status, 403,
-            "spoofed origin must be rejected: {bad_origin}"
+            "spoofed or cross-port origin must be rejected: {bad_origin}"
         );
     }
+    let exact_origin = format!("http://127.0.0.1:{port}");
+    let good_origin = raw_http_get(port, "/api/state", &[("Origin", exact_origin.as_str())])
+        .map_err(|e| e.to_string())?;
+    assert_eq!(good_origin.status, 200);
 
     // 5. Non-loopback Host header rejected with 403 (DNS rebinding guard)
     let evil_host = raw_http_get(

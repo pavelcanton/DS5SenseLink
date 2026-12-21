@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use ds5_mods::catalog::{CatalogGame, ModCatalogEntry};
 use ds5_mods::downloader::ModDownloader;
@@ -7,11 +9,16 @@ use ds5_mods::http_safe::{HttpFetcher, HttpResponse};
 use ds5_mods::scanners::{parse_steam_library_folders, scan_installed_games};
 use ds5_mods::ModsError;
 
-struct PanicFetcher;
-impl HttpFetcher for PanicFetcher {
+#[derive(Default)]
+struct CountingRefusalFetcher {
+    calls: AtomicUsize,
+}
+
+impl HttpFetcher for CountingRefusalFetcher {
     fn get_bytes(&self, url: &str, _max_bytes: usize) -> Result<HttpResponse, ModsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Err(ModsError::ModHub(format!(
-            "SEC-002 should have blocked before network fetch: {url}"
+            "UNEXPECTED_NETWORK_FETCH_SENTINEL: {url}"
         )))
     }
 }
@@ -46,7 +53,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn w5_r1_sec002_blocks_unpinned_and_latest_regardless_of_tier() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let dl = ModDownloader::new(tmp.path().join("staging"))?;
-    let fetcher = PanicFetcher;
+    let fetcher = CountingRefusalFetcher::default();
 
     // Non-github_release tier with /releases/latest and pinned_sha256: None MUST be rejected BEFORE fetch!
     let custom_latest = sample_entry(
@@ -59,6 +66,11 @@ fn w5_r1_sec002_blocks_unpinned_and_latest_regardless_of_tier() -> TestResult {
         Ok(_) => return Err("custom tier with /releases/latest must be rejected".into()),
         Err(e) => e.to_string(),
     };
+    assert_eq!(
+        fetcher.calls.load(Ordering::SeqCst),
+        0,
+        "SEC-002 must reject /releases/latest before any network fetch call"
+    );
     assert!(
         msg.contains("SEC-002") || msg.contains("Unpinned") || msg.contains("pinned_sha256"),
         "expected SEC-002 error before fetcher call, got: {msg}"
@@ -74,6 +86,11 @@ fn w5_r1_sec002_blocks_unpinned_and_latest_regardless_of_tier() -> TestResult {
         Ok(_) => return Err("custom tier without pinned_sha256 must be rejected".into()),
         Err(e) => e.to_string(),
     };
+    assert_eq!(
+        fetcher.calls.load(Ordering::SeqCst),
+        0,
+        "SEC-002 must reject unpinned custom tier before any network fetch call"
+    );
     assert!(
         msg2.contains("SEC-002") || msg2.contains("pinned_sha256"),
         "expected SEC-002 error before fetcher call, got: {msg2}"
@@ -91,6 +108,7 @@ fn w5_r1_scanners_reject_unc_and_device_paths_before_fs_probe() -> TestResult {
         "\"libraryfolders\"\n{\n  \"0\" { \"path\" \"\\\\\\\\192.0.2.1\\\\attacker_share\" }\n  \"1\" { \"path\" \"\\\\\\\\?\\\\C:\\\\Windows\" }\n}\n",
     )?;
 
+    let t0 = Instant::now();
     let libs = parse_steam_library_folders(tmp.path());
     assert_eq!(libs.len(), 1, "UNC/device paths in libraryfolders.vdf must be rejected");
 
@@ -102,6 +120,11 @@ fn w5_r1_scanners_reject_unc_and_device_paths_before_fs_probe() -> TestResult {
             PathBuf::from(r"\\?\C:\Windows\System32"),
         ],
     );
+    let elapsed = t0.elapsed();
     assert!(res.is_empty());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "UNC/device paths must be rejected syntactically BEFORE any Win32/SMB FS probe (took {elapsed:?})"
+    );
     Ok(())
 }
