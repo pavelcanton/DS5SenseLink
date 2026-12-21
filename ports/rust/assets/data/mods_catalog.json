@@ -1,0 +1,1021 @@
+[
+  {
+    "id": "oldkrab_rdr2_dualsense",
+    "name": "RDR2 DualSense Adaptive Triggers (OldKrab)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "rdr2"
+    ],
+    "repo": "OldKrab/rdr2-dualsense",
+    "version": "v1.4.0",
+    "license": "MIT (README)",
+    "stars": 2,
+    "trust": "community",
+    "bridge_mode": "direct_hid_yield",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/OldKrab/rdr2-dualsense/releases/tags/v1.4.0",
+    "page_url": "https://github.com/OldKrab/rdr2-dualsense/releases/tag/v1.4.0",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "story_only": true,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · курки и вибрация",
+    "role": "triggers_haptics",
+    "summary_ru": "Добавляет в сюжетный режим RDR2 живые адаптивные курки под каждый тип оружия и детальную вибрацию уровня PS5.",
+    "what_it_adds": [
+      "Разное усилие на курке R2 для револьверов, винтовок, дробовиков и тугого натяжения лука",
+      "Натяжение лассо, отдача при стрельбе и ощутимые удары в рукопашных драках",
+      "Вибрация копыт коня, езды в повозке, погоды и сердцебиения при низком здоровье",
+      "Подсветка геймпада реагирует на здоровье, розыск и события в мире"
+    ],
+    "community_review": "Игроки хвалят этот мод за самое «нативное» ощущение DualSense в RDR2 на ПК. Главные нюансы: потребуются ScriptHookRDR2 (dev-c.com) и ASI-загрузчик (dinput8.dll / Ultimate ASI Loader), работает только в сюжетной кампании — перед запуском Red Dead Online обязательно откатите мод в 1 клик и выключите Steam Input; авто-уступка игре в нашей программе включится сама.",
+    "connection_req": "Лучше всего по кабелю USB (или через адаптер DS5Dongle); по обычному Bluetooth часть вибрации упрощается.",
+    "pair_with": [
+      "nexus_rdr2_ps_icons"
+    ],
+    "prerequisites_ru": [
+      "ScriptHookRDR2 (dev-c.com) + ASI-загрузчик (dinput8.dll / Ultimate ASI Loader)",
+      "Отключить Steam Input в свойствах RDR2; использовать только в сюжетном режиме (не для RDO)"
+    ],
+    "notes": "Прямой мод для сюжетного режима RDR2 (револьверы, винтовки, лук, лассо). Авто-уступка игре включается автоматически при установке, чтобы мост не конфликтовал с модом.",
+    "requires": [
+      "ultimate_asi_loader"
+    ],
+    "pinned_sha256": "1e02cce13eca9c66b569c279174454ee726e8ff5fee1f9f3171f7d77b3cd14e1"
+  },
+  {
+    "id": "zyancalili_rdr2_dsx",
+    "name": "RDR2 DSX Rumble & Adaptive Triggers",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "rdr2"
+    ],
+    "repo": "Zyancalili/RDR2-DSX-Rumble",
+    "version": "v1.8.2",
+    "license": "BSD-2-Clause",
+    "stars": 1,
+    "trust": "community",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/Zyancalili/RDR2-DSX-Rumble/releases/tags/v1.8.2",
+    "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.2",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "story_only": true,
+    "requires": [
+      "ultimate_asi_loader"
+    ],
+    "recommended": false,
+    "recommended_label": "Альтернатива · через наш мост",
+    "role": "triggers_haptics",
+    "summary_ru": "Альтернативный мод курков и вибрации для RDR2, который работает через встроенный мост DS5SenseLink без конфликтов за геймпад.",
+    "what_it_adds": [
+      "Адаптивные курки для огнестрельного оружия, лука и прицеливания",
+      "Усиленная вибрация при стрельбе, скачке на коне и столкновениях",
+      "Работает через встроенный мост программы — проще переживает патчи игры",
+      "Настройка силы эффектов прямо в игре через встроенное меню по клавише F11"
+    ],
+    "community_review": "Хороший запасной вариант, если прямой мод OldKrab перестал работать после свежего патча или хочется крутить ползунки в меню по F11. Версия v1.8.2 — чистый C++ .asi-мод: потребуются только ScriptHookRDR2 и Ultimate ASI Loader (без .NET и LemonUI). Только для сюжетного режима!",
+    "connection_req": "USB или Bluetooth — эффекты передаются через встроенный мост DS5SenseLink.",
+    "pair_with": [
+      "nexus_rdr2_ps_icons"
+    ],
+    "prerequisites_ru": [
+      "ScriptHookRDR2 (dev-c.com) и Ultimate ASI Loader (v1.8.2 — чистый C++ .asi, без .NET и LemonUI)",
+      "Только для сюжетного режима RDR2 (перед Red Dead Online удалите файлы модов)"
+    ],
+    "notes": "Работает через встроенный мост DS5SenseLink (чистый C++ .asi + меню F11). Требует только ScriptHookRDR2 и Ultimate ASI Loader.",
+    "pinned_sha256": "5ee2efb56fa840cb756e38b0b74790938e54c3555e6b270688bf70de7ce49610"
+  },
+  {
+    "id": "zelmer69_dualsense4gta5",
+    "name": "dualsense4GTA5 (Legacy)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "gta5_legacy"
+    ],
+    "repo": "zelmer69/dualsense4GTA5",
+    "version": "1.4.5.2",
+    "license": "GPL-3.0",
+    "stars": 22,
+    "trust": "community",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "rar",
+    "release_api_url": "https://api.github.com/repos/zelmer69/dualsense4GTA5/releases/tags/1.4.5.2",
+    "page_url": "https://github.com/zelmer69/dualsense4GTA5/releases/tag/1.4.5.2",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "story_only": true,
+    "requires": [
+      "scripthookvdotnet",
+      "ultimate_asi_loader"
+    ],
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · оружие и вождение",
+    "role": "triggers_haptics",
+    "summary_ru": "Добавляет адаптивные курки для оружия и педалей авто в сюжетный режим GTA V (Legacy) через встроенный мост программы.",
+    "what_it_adds": [
+      "Отдельные профили нажатия курков для пистолетов, автоматов, снайперских винтовок и дробовиков",
+      "Упругое сопротивление педалей газа и тормоза при вождении",
+      "Работает через встроенный мост программы без платных приложений",
+      "Гибкая настройка эффектов в игре через меню NativeUI"
+    ],
+    "community_review": "Один из самых проверенных и популярных DualSense-модов для классической GTA V (Legacy), на его основе сделали многие форки сообщества. Нюансы: архив .rar нужно распаковать вручную, понадобятся 2 загрузчика (ScriptHookVDotNet и Ultimate ASI Loader; меню работает на NativeUI без LemonUI), и мод строго для сюжетки — перед GTA Online файлы нужно удалить. Для GTA V Enhanced мод не нужен: там есть родная поддержка по USB.",
+    "connection_req": "USB или Bluetooth через встроенный мост DS5SenseLink (требуется ручная распаковка .rar).",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (меню на NativeUI, LemonUI не нужен)",
+      "Архиватор 7-Zip или WinRAR для ручной распаковки .rar в папку GTA V Legacy (только сюжетка)"
+    ],
+    "notes": "Архив .rar сохраняется в downloads/mods/ для ручной распаковки через 7-Zip/WinRAR. Работает через встроенный мост с ScriptHookVDotNet и NativeUI."
+  },
+  {
+    "id": "vrtn096_dualsensev",
+    "name": "DualSenseV (GTA V Legacy)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "gta5_legacy"
+    ],
+    "repo": "vrtn096/DualSenseV",
+    "version": "v1.1.2",
+    "license": "None",
+    "stars": 1,
+    "trust": "community",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "rar",
+    "release_api_url": "https://api.github.com/repos/vrtn096/DualSenseV/releases/tags/v1.1.2",
+    "page_url": "https://github.com/vrtn096/DualSenseV/releases/tag/v1.1.2",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "story_only": true,
+    "requires": [
+      "scripthookvdotnet",
+      "ultimate_asi_loader"
+    ],
+    "recommended": false,
+    "recommended_label": "Альтернатива · с подсветкой героев",
+    "role": "triggers_haptics",
+    "summary_ru": "Альтернативный мод для GTA V (Legacy) с адаптивными курками оружия, динамической подсветкой персонажей и меню по F10.",
+    "what_it_adds": [
+      "Сопротивление курков при стрельбе из разного оружия",
+      "Подсветка геймпада меняется под цвет Майкла, Франклина, Тревора и мигает при погоне полиции",
+      "Встроенное меню настроек внутри игры по клавише F10",
+      "Работает через встроенный мост DS5SenseLink"
+    ],
+    "community_review": "Игрокам нравятся смена цвета подсветки под активного героя, полицейские мигалки и простое меню по F10. Обновляется реже, чем dualsense4GTA5, требует ручной распаковки .rar и двух загрузчиков (ScriptHookVDotNet и Ultimate ASI Loader; LemonUI.SHVDN3.dll уже встроен через Costura). Строго для одиночного режима — в GTA Online с ним заходить нельзя.",
+    "connection_req": "USB или Bluetooth через встроенный мост DS5SenseLink (ручная распаковка .rar).",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (LemonUI уже встроен через Costura)",
+      "Архиватор 7-Zip или WinRAR для ручной распаковки .rar в папку GTA V Legacy (только сюжетка)"
+    ],
+    "notes": "Архив .rar для GTA V Legacy (оружие и подсветка через встроенный мост; LemonUI встроен). Распакуйте из downloads/mods/."
+  },
+  {
+    "id": "tpetsas_control",
+    "name": "Control DualSense Mod (MIT)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "control"
+    ],
+    "repo": "tpetsas/control-dualsense-mod",
+    "version": "v2.3.1",
+    "license": "MIT",
+    "stars": 25,
+    "trust": "community",
+    "bridge_mode": "direct_hid_yield",
+    "asset_type": "exe",
+    "release_api_url": "https://api.github.com/repos/tpetsas/control-dualsense-mod/releases/tags/v2.3.1",
+    "page_url": "https://github.com/tpetsas/control-dualsense-mod/releases/tag/v2.3.1",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · все формы оружия",
+    "role": "triggers_haptics",
+    "summary_ru": "Добавляет в Control Ultimate Edition уникальное сопротивление курков для каждой формы Табельного оружия на уровне версии PS5.",
+    "what_it_adds": [
+      "Собственное ощущение на курке R2 для всех форм оружия: «Захват», «Осколок», «Вращение», «Пробой», «Заряд» и «Всплеск»",
+      "Чёткий щелчок спуска и ощущение пустой обоймы при разряженном оружии",
+      "Работает автономно без сторонних программ-посредников",
+      "Открытый исходный код (MIT) и понятный мастер установки"
+    ],
+    "community_review": "Один из самых высоко оценённых DualSense-модов на ПК: игроки отмечают, что каждая форма Табельного оружия чувствуется по-разному и возвращаться к обычным куркам уже не хочется. Установщик .exe скачивается для ручного запуска ради безопасности; после установки включите уступку геймпада моду для Control в карточке игры или в Pro-режиме (Вкладка 1 «Обзор»), чтобы мост не конфликтовал с модом.",
+    "connection_req": "Рекомендуется кабель USB (или DS5Dongle); отключите Steam Input в свойствах игры.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Ручной запуск установщика _Setup.exe после скачивания",
+      "Кабель USB (или DS5Dongle) и отключённый Steam Input в свойствах игры"
+    ],
+    "notes": "Установщик _Setup.exe (MIT). Скачивается в downloads/mods/ с расчётом SHA-256 — никогда не запускается автоматически.",
+    "pinned_sha256": "e980708e178bbf2075778ff1e6c216109dde25e15db40ee52b6b70804dba8ca4"
+  },
+  {
+    "id": "tpetsas_dead_space",
+    "name": "Dead Space (2023) DualSense Mod (MIT)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "dead_space_remake"
+    ],
+    "repo": "tpetsas/dead-space-dualsense-mod",
+    "version": "v1.0.1",
+    "license": "MIT",
+    "stars": 3,
+    "trust": "community",
+    "bridge_mode": "direct_hid_yield",
+    "asset_type": "exe",
+    "release_api_url": "https://api.github.com/repos/tpetsas/dead-space-dualsense-mod/releases/tags/v1.0.1",
+    "page_url": "https://github.com/tpetsas/dead-space-dualsense-mod/releases/tag/v1.0.1",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · резак и весь арсенал",
+    "role": "triggers_haptics",
+    "summary_ru": "Возвращает в ПК-версию ремейка Dead Space (2023) адаптивные курки для плазменного резака и всего арсенала Айзека.",
+    "what_it_adds": [
+      "Отдельные профили сопротивления курка R2 для плазменного резака, импульсной винтовки, труборезов и другого оружия",
+      "Ощутимый «пустой щелчок» курка, когда в обойме закончились патроны",
+      "Прямая работа с геймпадом без сторонних платных приложений",
+      "Открытый исходный код (MIT) от автора популярного мода для Control"
+    ],
+    "community_review": "Фанаты ремейка хвалят мод за то, что он закрывает главный пробел ПК-порта, где адаптивные курки с PS5 так и не появились официально. Скачивается в виде .exe-установщика для ручного запуска после проверки; после установки включите уступку геймпада моду для Dead Space в карточке игры или в Pro-режиме (Вкладка 1 «Обзор»), чтобы избежать конфликтов с мостом.",
+    "connection_req": "Кабель USB (или DS5Dongle); Steam Input для игры лучше отключить.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Ручной запуск установщика _Setup.exe после скачивания",
+      "Кабель USB (или DS5Dongle) и отключённый Steam Input в свойствах игры"
+    ],
+    "notes": "Установщик _Setup.exe (MIT). Требует ручного подтверждения запуска после проверки SHA-256.",
+    "pinned_sha256": "013e577971144c44bdca5731aeecf974967973f9c2f4351a810f3971c9f9d571"
+  },
+  {
+    "id": "tpetsas_doom2016",
+    "name": "DOOM (2016) DualSense Mod (MIT)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "doom_2016"
+    ],
+    "repo": "tpetsas/doom-2016-dualsense-mod",
+    "version": "v1.2.0",
+    "license": "MIT",
+    "stars": 4,
+    "trust": "community",
+    "bridge_mode": "direct_hid_yield",
+    "asset_type": "exe",
+    "release_api_url": "https://api.github.com/repos/tpetsas/doom-2016-dualsense-mod/releases/tags/v1.2.0",
+    "page_url": "https://github.com/tpetsas/doom-2016-dualsense-mod/releases/tag/v1.2.0",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · стволы и модули",
+    "role": "triggers_haptics",
+    "summary_ru": "Добавляет в DOOM (2016) уникальное сопротивление курков для каждого вида оружия и его альтернативных модулей стрельбы.",
+    "what_it_adds": [
+      "Разная тяжесть спуска для дробовика, супердробовика, пулемёта, рельсотрона и BFG",
+      "Отдельные ощущения на курках для модификаций и альтернативных режимов стрельбы",
+      "Прямое управление геймпадом без лишних программ в фоне",
+      "Открытый исходный код (MIT) и простой мастер установки"
+    ],
+    "community_review": "Игроки отмечают, что адаптивные курки отлично ложатся на динамику DOOM (2016) и делают переключение между оружием ощутимее. Установщик .exe никогда не запускается сам — проверьте файл и запустите вручную; после установки включите уступку геймпада моду для DOOM (2016) в карточке игры или в Pro-режиме (Вкладка 1 «Обзор»), чтобы мост уступал ему управление.",
+    "connection_req": "Кабель USB (или DS5Dongle); отключите Steam Input в настройках игры.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Ручной запуск установщика _Setup.exe после скачивания",
+      "Кабель USB (или DS5Dongle) и отключённый Steam Input в свойствах игры"
+    ],
+    "notes": "Установщик _Setup.exe (MIT) для DOOM 2016. Автозапуск отключён в целях безопасности.",
+    "pinned_sha256": "da174650127485817e5a873c2bf64c952a6e0d264da3a8971f4f15d41ac1bc39"
+  },
+  {
+    "id": "tpetsas_sh2_pacemaker",
+    "name": "Silent Hill 2 DualSense Pacemaker (MIT)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "silent_hill_2"
+    ],
+    "repo": "tpetsas/sh2-dualsense-pacemaker",
+    "version": "1.0.0",
+    "license": "MIT",
+    "stars": 4,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "exe",
+    "release_api_url": "https://api.github.com/repos/tpetsas/sh2-dualsense-pacemaker/releases/tags/1.0.0",
+    "page_url": "https://github.com/tpetsas/sh2-dualsense-pacemaker/releases/tag/1.0.0",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · фикс отвала вибрации",
+    "role": "performance_fix",
+    "summary_ru": "Лёгкая утилита в трее, которая не даёт ПК-версии Silent Hill 2 Remake терять родную вибрацию, адаптивные курки и звук из динамика геймпада.",
+    "what_it_adds": [
+      "Удерживает родную хаптику, курки и динамик геймпада активными всю игровую сессию",
+      "Убирает баг порта, из-за которого приходилось шевелить мышью или сворачивать игру",
+      "Не изменяет файлы игры и полностью безопасна для сохранений",
+      "Работает тихо в фоне с минимальной нагрузкой на систему"
+    ],
+    "community_review": "Сообщество на Reddit и в Steam называет эту утилиту спасением для ПК-версии Silent Hill 2: игра известна тем, что родная вибрация DualSense в ней самопроизвольно «засыпает». Утилита решает проблему без модификации файлов игры. Запускайте вручную перед игрой при подключении по USB.",
+    "connection_req": "Кабель USB (или DS5Dongle) — нужен для родной поддержки DualSense в Silent Hill 2.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Ручной запуск утилиты .exe перед игрой",
+      "Кабель USB (или DS5Dongle) для родной поддержки DualSense в Silent Hill 2"
+    ],
+    "notes": "Утилита .exe (MIT), не дающая родной вибрации и куркам DualSense отключаться в Silent Hill 2 Remake."
+  },
+  {
+    "id": "osyka_inputnext",
+    "name": "InputNext (GameInput / DualSense SDK, MIT, SHA256SUMS)",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [
+      "skyrim_se",
+      "fallout_4"
+    ],
+    "repo": "osyka-yuri/InputNext",
+    "version": "latest",
+    "license": "MIT",
+    "stars": 0,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNext/releases/latest",
+    "page_url": "https://github.com/osyka-yuri/InputNext/releases",
+    "sha256_asset_pattern": "SHA256SUMS",
+    "requires_manual_exec": true,
+    "recommended": false,
+    "recommended_label": "Базовый модуль · для адаптеров InputNext",
+    "role": "companion",
+    "summary_ru": "Универсальный открытый модуль ввода для DualSense и DualSense Edge — нужен как основа для игровых адаптеров InputNext в Skyrim SE и Fallout 4.",
+    "what_it_adds": [
+      "Прямая поддержка DualSense и DualSense Edge без программ-эмуляторов",
+      "Передача адаптивных курков, HD-вибрации по USB и подсветки геймпада",
+      "Гибкие профили настроек в текстовых файлах TOML",
+      "Контроль целостности файлов по списку SHA256SUMS"
+    ],
+    "community_review": "Современный открытый проект с чистой архитектурой (MIT), но пока молодой и с небольшим числом пользователей. Ставьте его в паре с адаптером для Skyrim SE или Fallout 4; без игрового адаптера сам по себе эффекты в играх не добавляет.",
+    "connection_req": "Кабель USB для полной HD-вибрации; по Bluetooth работают базовые функции и курки.",
+    "pair_with": [
+      "osyka_inputnext_skyrim_se",
+      "osyka_inputnext_fallout4"
+    ],
+    "prerequisites_ru": [],
+    "notes": "Базовый открытый модуль ввода для DualSense/Edge с проверкой SHA256SUMS. Нужен для работы адаптеров InputNextAdapters."
+  },
+  {
+    "id": "osyka_inputnext_skyrim_se",
+    "name": "InputNextAdapters — Skyrim SE (x64, MIT)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "skyrim_se"
+    ],
+    "repo": "osyka-yuri/InputNextAdapters",
+    "version": "skyrim-se/v0.2.0",
+    "license": "MIT",
+    "stars": 0,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/skyrim-se/v0.2.0",
+    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/skyrim-se/v0.2.0",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "requires": [
+      "osyka_inputnext"
+    ],
+    "recommended": false,
+    "recommended_label": "Альтернатива · нативная база InputNext",
+    "role": "triggers_haptics",
+    "summary_ru": "Адаптер InputNext для Skyrim Special Edition (x64): добавляет адаптивные курки, HD-вибрацию по USB и подсветку без сторонних эмуляторов.",
+    "what_it_adds": [
+      "Адаптивные курки для лука, магии и ближнего боя в Skyrim SE",
+      "Детальная HD-вибрация по USB и динамическая подсветка геймпада",
+      "Работает напрямую с InputNext без платных приложений",
+      "Открытый код (MIT) и установка из .zip с откатом в 1 клик"
+    ],
+    "community_review": "Перспективная современная альтернатива моду с NexusMods, особенно если нужна HD-вибрация по USB. Проект ещё на ранней версии (v0.2.0), поэтому отзывов пока мало — для проверенной классики проще начать с NexusMods #66165. Требует базовый модуль InputNext.",
+    "connection_req": "Кабель USB для HD-вибрации и полных эффектов (требуется InputNext).",
+    "pair_with": [
+      "osyka_inputnext"
+    ],
+    "prerequisites_ru": [
+      "Базовый модуль InputNext (устанавливается из каталога)",
+      "SKSE64 (Skyrim Script Extender) и кабель USB для полной HD-вибрации"
+    ],
+    "notes": "Адаптер адаптивных триггеров, USB HD-вибрации и подсветки для Skyrim SE (x64, требует InputNext).",
+    "pinned_sha256": "1a2b9558831e87f6cd0447d658c8c000c55d567b2e016156dd3d07bc80cd1e5d"
+  },
+  {
+    "id": "osyka_inputnext_fallout4",
+    "name": "InputNextAdapters — Fallout 4 (x64, MIT)",
+    "tier": "github_release",
+    "category": "Game Mod",
+    "games": [
+      "fallout_4"
+    ],
+    "repo": "osyka-yuri/InputNextAdapters",
+    "version": "fallout4/v0.4.0",
+    "license": "MIT",
+    "stars": 0,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/fallout4/v0.4.0",
+    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/fallout4/v0.4.0",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "requires": [
+      "osyka_inputnext"
+    ],
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · курки и HD-вибрация",
+    "role": "triggers_haptics",
+    "summary_ru": "Адаптер InputNext для Fallout 4 (x64): добавляет сопротивление курков, HD-вибрацию по USB и световую индикацию на геймпаде.",
+    "what_it_adds": [
+      "Адаптивные курки для огнестрельного и энергетического оружия Fallout 4",
+      "USB HD-вибрация выстрелов и окружения без сторонних эмуляторов",
+      "Динамическая подсветка геймпада под игровые события",
+      "Открытый код (MIT) и безопасная установка из .zip с откатом"
+    ],
+    "community_review": "Единственное готовое открытое решение с прямым адаптером под Fallout 4 в нашем каталоге. Версия ещё молодая (v0.3.0), поэтому проверьте совместимость после свежих патчей Fallout 4 — при необходимости мод откатывается в 1 клик. Требует базовый модуль InputNext.",
+    "connection_req": "Кабель USB для HD-вибрации и полных эффектов (требуется InputNext).",
+    "pair_with": [
+      "osyka_inputnext"
+    ],
+    "prerequisites_ru": [
+      "Базовый модуль InputNext (устанавливается из каталога)",
+      "F4SE (Fallout 4 Script Extender) и кабель USB для полной HD-вибрации"
+    ],
+    "notes": "Адаптер адаптивных триггеров, USB HD-вибрации и подсветки для Fallout 4 (x64, требует InputNext).",
+    "pinned_sha256": "6885baa0f25866ff06337fa01541ccaa3df7f405fa89a9f7b844fc3b16d90fa7"
+  },
+  {
+    "id": "piereacy_fh_enhanced",
+    "name": "FH-DualSense-Enhanced (FH4/5/6, .exe + .sha256)",
+    "tier": "github_release",
+    "category": "Racing & Companion",
+    "games": [
+      "forza_horizon_5",
+      "forza_horizon_6"
+    ],
+    "repo": "piereacy/FH-DualSense-Enhanced",
+    "version": "R12",
+    "license": "Custom",
+    "stars": 97,
+    "trust": "verified",
+    "bridge_mode": "direct_hid_yield",
+    "asset_type": "exe",
+    "release_api_url": "https://api.github.com/repos/piereacy/FH-DualSense-Enhanced/releases/tags/R12",
+    "page_url": "https://github.com/piereacy/FH-DualSense-Enhanced/releases/tag/R12",
+    "sha256_asset_pattern": ".sha256",
+    "requires_manual_exec": true,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · тонкая настройка Forza",
+    "role": "triggers_haptics",
+    "summary_ru": "Популярная утилита-компаньон для Forza Horizon 4/5/6 с расширенной настройкой ABS на тормозе, пробуксовки газа и вибрации дороги по телеметрии.",
+    "what_it_adds": [
+      "Реалистичная пульсация ABS на левом курке (L2) при блокировке колёс",
+      "Сопротивление и дрожь пробуксовки на правом курке (R2) при разгоне",
+      "Тонкая настройка кривых педалей и дорожной отдачи под свой стиль вождения",
+      "Не трогает файлы игры — безопасно для онлайна, работает по Data Out телеметрии"
+    ],
+    "community_review": "Один из самых любимых инструментов у игроков Forza на DualSense (почти 100 звёзд на GitHub): хвалят за точное чувство сцепления шин и полную безопасность для онлайна. Важно: наш DS5SenseLink уже умеет принимать телеметрию Forza сам вообще без модов — эту утилиту стоит ставить, если хочется ещё более тонкой настройки.",
+    "connection_req": "USB или Bluetooth; в настройках Forza нужно включить передачу телеметрии (Data Out).",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Ручной запуск утилиты .exe после проверки SHA-256",
+      "Включить Data Out (передачу телеметрии) в настройках HUD Forza Horizon"
+    ],
+    "notes": "Специализированный Windows-компаньон (.exe) для Forza Horizon 4/5/6 с проверкой .sha256 — не запускается автоматически. В DS5SenseLink также уже встроен приёмник телеметрии Forza.",
+    "pinned_sha256": "cd9e52cccd75568486b829de98f79c5c43838309fb92b8c3b3def166065a97a7"
+  },
+  {
+    "id": "adudumax_gamepad_assist",
+    "name": "DualSense-Gamepad-Assist",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [
+      "assetto_corsa"
+    ],
+    "repo": "Adudumax/DualSense-Gamepad-Assist",
+    "version": "v1.0.1",
+    "license": "None",
+    "stars": 10,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/Adudumax/DualSense-Gamepad-Assist/releases/tags/v1.0.1",
+    "page_url": "https://github.com/Adudumax/DualSense-Gamepad-Assist/releases/tag/v1.0.1",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "recommended": false,
+    "recommended_label": "Компаньон · для Assetto Corsa (CSP)",
+    "role": "companion",
+    "summary_ru": "Помощник управления и DualSense-отдачи для Assetto Corsa с Custom Shaders Patch: плавное руление, вибрация поребриков и адаптивные педали.",
+    "what_it_adds": [
+      "Улучшенная помощь в рулении с геймпада и гироскопом в Assetto Corsa",
+      "Прогрессивные курки газа и тормоза с пульсацией ABS и отсечкой оборотов",
+      "Вибрация двигателя, поребриков, пробуксовки и неровностей трассы",
+      "Удобная панель настроек прямо внутри игры"
+    ],
+    "community_review": "Хорошо известен среди игроков Assetto Corsa с Custom Shaders Patch: помогает комфортно ехать на геймпаде и даёт богатую обратную связь. Если вы играете без модификации CSP, достаточно встроенной телеметрии DS5SenseLink, которая работает сразу.",
+    "connection_req": "USB или Bluetooth; требуется Assetto Corsa с установленным Custom Shaders Patch.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Assetto Corsa с установленным Custom Shaders Patch (CSP)"
+    ],
+    "notes": "Помощник руления, профилей и адаптивных триггеров DualSense для Assetto Corsa (CSP).",
+    "pinned_sha256": "e7b9293b4759ad3915eafb6e278316d40843c0cc2dc3a7c9084f7151b67bf739"
+  },
+  {
+    "id": "ragnarok179_haptics_bridge",
+    "name": "Enhanced PS5 DualSense Haptics Bridge (MIT)",
+    "tier": "github_release",
+    "category": "Audio Haptics",
+    "games": [
+      "beamng_drive"
+    ],
+    "repo": "ragnarok179/Enhanced-PS5-DualSense-Haptics-Bridge",
+    "version": "V1.51",
+    "license": "MIT",
+    "stars": 2,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/ragnarok179/Enhanced-PS5-DualSense-Haptics-Bridge/releases/tags/V1.51",
+    "page_url": "https://github.com/ragnarok179/Enhanced-PS5-DualSense-Haptics-Bridge/releases/tag/V1.51",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "recommended": false,
+    "recommended_label": "Альтернатива · внешний мост вибрации",
+    "role": "companion",
+    "summary_ru": "Утилита телеметрии BeamNG.drive: передаёт вибрацию и динамические эффекты подвески/колёс на DualSense через ручной запуск.",
+    "what_it_adds": [
+      "Отдельный открытый мост (MIT) для экспериментов с вибрацией и курками",
+      "Поддержка подключения как по USB, так и по Bluetooth",
+      "Не изменяет файлы игры — запускается как внешнее приложение"
+    ],
+    "community_review": "Нишевый открытый проект (изначально создавался для физической телеметрии BeamNG.drive). Для DOOM Eternal, Black Myth: Wukong и S.T.A.L.K.E.R. 2 его ставить необязательно: в нашем DS5SenseLink уже встроен собственный движок живой аудио-вибрации, который работает сразу и без конфликтов.",
+    "connection_req": "USB или Bluetooth; при запуске отключите встроенную аудио-вибрацию, чтобы не было двойного эффекта.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Отключить встроенную живую аудио-вибрацию DS5SenseLink на время работы, чтобы эффекты не двоились"
+    ],
+    "notes": "Альтернативный открытый мост вибрации (MIT). В DS5SenseLink уже встроена собственная живая аудио-вибрация.",
+    "pinned_sha256": "d131b9ed3fab344dc397e9fdc15970637cd08639898e8de3a735793c14913b7e"
+  },
+  {
+    "id": "awalol_ds5dongle",
+    "name": "DS5Dongle Firmware (Pico 2 W, MIT .uf2)",
+    "tier": "github_release",
+    "category": "Hardware Firmware",
+    "games": [
+      "tlou_part_1",
+      "tlou_part_2",
+      "gta5_enhanced",
+      "gta6_preload",
+      "spiderman_remastered",
+      "spiderman_miles",
+      "spiderman_2",
+      "ghost_of_tsushima",
+      "god_of_war_ragnarok",
+      "horizon_forbidden_west",
+      "horizon_zero_dawn_remastered",
+      "returnal",
+      "ratchet_rift_apart",
+      "uncharted_lot",
+      "death_stranding",
+      "helldivers_2",
+      "silent_hill_2",
+      "alan_wake_2",
+      "stellar_blade",
+      "ffxvi",
+      "ff7_rebirth",
+      "monster_hunter_wilds",
+      "ac_shadows",
+      "star_wars_outlaws",
+      "avatar_fop",
+      "witcher_3",
+      "metro_exodus",
+      "hogwarts_legacy",
+      "cod_hq",
+      "kingdom_come_2",
+      "doom_dark_ages",
+      "mgs_delta",
+      "silent_hill_f",
+      "lost_soul_aside",
+      "until_dawn_remake",
+      "borderlands_4",
+      "resident_evil_requiem",
+      "indiana_jones_great_circle",
+      "deathloop",
+      "plague_tale_requiem",
+      "the_finals",
+      "battlefield_6",
+      "cyberpunk_2077"
+    ],
+    "repo": "awalol/DS5Dongle",
+    "version": "v0.8.0",
+    "license": "MIT",
+    "stars": 3133,
+    "trust": "verified",
+    "bridge_mode": "hardware_dongle",
+    "asset_type": "uf2",
+    "release_api_url": "https://api.github.com/repos/awalol/DS5Dongle/releases/tags/v0.8.0",
+    "page_url": "https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0",
+    "sha256_asset_pattern": null,
+    "pinned_sha256": "f28bce8b8e900641bd648113cbe2058474d00844849623a2e607d542b7420441",
+    "requires_manual_exec": true,
+    "recommended": true,
+    "recommended_label": "⭐ Для беспровода · прошивка Pico 2 W",
+    "role": "hardware_firmware",
+    "summary_ru": "Официальная открытая прошивка для платы Raspberry Pi Pico 2 W: превращает её в беспроводной USB-донгл с полной родной вибрацией и курками.",
+    "what_it_adds": [
+      "Полная родная 4-канальная вибрация и курки Sony без провода — ПК видит геймпад как подключённый по USB",
+      "Работает в играх с жёсткими античитами без установки драйверов в Windows",
+      "Поддерживает свежие ревизии DualSense (включая CFI-ZCT2W / BDM-060) и DualSense Edge",
+      "Простая прошивка копированием одного файла .uf2 на плату"
+    ],
+    "community_review": "Самый популярный аппаратный проект сообщества DualSense на ПК (более 3000 звёзд на GitHub). Игроки хвалят минимальную задержку, отсутствие проблем с античитами и точное определение в Steam. Единственный нюанс — нужно купить недорогую плату Raspberry Pi Pico 2 W и один раз скопировать на неё файл прошивки.",
+    "connection_req": "Требуется плата Raspberry Pi Pico 2 W (вставляется в USB ПК, а геймпад подключается к ней по Bluetooth).",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Плата Raspberry Pi Pico 2 W (RP2350), переведённая в режим BOOTSEL (удерживайте кнопку BOOTSEL при подключении к USB)",
+      "Скопировать скачанный файл ds5-bridge-v0.8.0.uf2 на съёмный диск RP2350"
+    ],
+    "notes": "Прошивка .uf2 для Raspberry Pi Pico 2 W (v0.8.0 исправляет проблемы CFI-ZCT2W/BDM-060). 0 драйверов на ПК, 0 риска античита."
+  },
+  {
+    "id": "sundaymoments_ds5_bridge",
+    "name": "DS5_Bridge (AGPL-3.0)",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [],
+    "repo": "SundayMoments/DS5_Bridge",
+    "version": "v2.0.1",
+    "license": "AGPL-3.0",
+    "stars": 443,
+    "trust": "verified",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/SundayMoments/DS5_Bridge/releases/tags/v2.0.1",
+    "page_url": "https://github.com/SundayMoments/DS5_Bridge/releases/tag/v2.0.1",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "recommended": false,
+    "recommended_label": "Компаньон · для донгла Pico 2 W",
+    "role": "companion",
+    "summary_ru": "Популярное ответвление DS5Dongle с собственным Windows-приложением для удобной настройки адаптера Pico 2 W, подсветки и профилей.",
+    "what_it_adds": [
+      "Графическая оболочка на Windows для настройки адаптера Pico 2 W",
+      "Гибкая настройка мёртвых зон, подсветки, звука и уровня заряда",
+      "Частые обновления с поддержкой кнопки микрофона и режимов совместимости"
+    ],
+    "community_review": "Сообщество хвалит проект за дружелюбный интерфейс и регулярные обновления, если вы пользуетесь донглом Pico 2 W. Часть игроков отмечает, что в редких играх базовая прошивка awalol/DS5Dongle точнее определяется в Steam. Не запускайте одновременно с нашим мостом на одном геймпаде.",
+    "connection_req": "Плата Raspberry Pi Pico 2 W с прошивкой DS5_Bridge + USB-подключение к ПК.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Плата Raspberry Pi Pico 2 W с прошивкой DS5_Bridge",
+      "Не запускать одновременно с DS5SenseLink на одном контроллере"
+    ],
+    "notes": "Внешний мост DualSense и оболочка для донгла Pico 2 W (лицензия AGPL-3.0).",
+    "pinned_sha256": "59dd034d70bece35731df01322f64f546b6026589e16d72fcdef8702fb7ba765"
+  },
+  {
+    "id": "wujekfoliarz_dualsensey",
+    "name": "DualSenseY-v2 (MIT)",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [],
+    "repo": "WujekFoliarz/DualSenseY-v2",
+    "version": "59",
+    "license": "MIT",
+    "stars": 465,
+    "trust": "verified",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/WujekFoliarz/DualSenseY-v2/releases/tags/59",
+    "page_url": "https://github.com/WujekFoliarz/DualSenseY-v2/releases/tag/59",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "recommended": false,
+    "recommended_label": "Компаньон · альтернативная утилита",
+    "role": "companion",
+    "summary_ru": "Известная бесплатная утилита DualSenseY v2 (MIT): эмуляция Xbox/DS4, профили курков и перевод звука в вибрацию для Windows.",
+    "what_it_adds": [
+      "Эмуляция геймпада Xbox 360 и DualShock 4 для старых игр",
+      "Настройка тачпада как мыши, гироскопа и пользовательских курков",
+      "Полностью бесплатный открытый проект без подписок"
+    ],
+    "community_review": "Хорошо зарекомендовавшая себя бесплатная альтернатива платным программам вроде DSX. Внимание: для эмуляции требует драйвер ViGEmBus, и её не стоит держать запущенной одновременно с DS5SenseLink — две программы будут мешать друг другу управлять геймпадом.",
+    "connection_req": "USB или Bluetooth; закрывайте DS5SenseLink на время работы DualSenseY.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Драйвер ViGEmBus (только для режимов эмуляции Xbox 360 / DualShock 4)",
+      "Закрывать DS5SenseLink на время работы DualSenseY"
+    ],
+    "notes": "Популярная C++ утилита DualSenseY v2 (релиз 59, MIT).",
+    "pinned_sha256": "96fc1467659f5bc0b0c0bbc56b3ec61c3ca3da4f4eebf59e9009c573c469c8c9"
+  },
+  {
+    "id": "scripthookvdotnet",
+    "name": "ScriptHookVDotNet (GTA V Loader)",
+    "tier": "github_release",
+    "category": "Mod Loader",
+    "games": [
+      "gta5_legacy"
+    ],
+    "repo": "scripthookvdotnet/scripthookvdotnet-nightly",
+    "version": "v3.7.0-nightly.211",
+    "license": "Zlib",
+    "stars": 1385,
+    "trust": "verified",
+    "bridge_mode": "mod_loader",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/tags/v3.7.0-nightly.211",
+    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.211",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "story_only": true,
+    "recommended": false,
+    "recommended_label": "Загрузчик · для модов GTA V Legacy",
+    "role": "loader_dependency",
+    "summary_ru": "Служебный загрузчик C#-скриптов для GTA V (Legacy): сам по себе ничего не меняет, но без него не запустятся моды dualsense4GTA5 и DualSenseV.",
+    "what_it_adds": [
+      "Позволяет запускать C#-моды внутри GTA V (Legacy)",
+      "Необходим для работы dualsense4GTA5 и DualSenseV",
+      "Проверенная временем открытая библиотека сообщества (Zlib)"
+    ],
+    "community_review": "Обязательный фундамент для скриптовых модов GTA V Legacy. Важно: релиз v3.6.0 вылетает по клавише F4 в GTA V версии 1.0.3258 и выше — для актуальной игры ставьте сборку scripthookvdotnet-nightly. Перед GTA Online уберите файлы из папки игры; для GTA V Enhanced не нужен.",
+    "connection_req": "Распаковывается в папку игры рядом с GTA5.exe; нужен только для сюжетного режима.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "ScriptHookV (dev-c.com) и .NET Framework 4.8 в папке GTA V Legacy (только сюжетный режим)",
+      "Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)"
+    ],
+    "notes": "Обязательный .NET загрузчик для dualsense4GTA5 и DualSenseV в GTA V Legacy. Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4).",
+    "pinned_sha256": "a084fee07d5a535eef793c24d94373ab3f6bfe3437121f295e36cdadae826d2d"
+  },
+  {
+    "id": "scripthookrdr2dotnet_v2",
+    "name": "ScriptHookRDR2DotNet-V2 (RDR2 Loader)",
+    "tier": "github_release",
+    "category": "Mod Loader",
+    "games": [],
+    "repo": "Halen84/ScriptHookRDR2DotNet-V2",
+    "version": "latest",
+    "license": "Zlib",
+    "stars": 91,
+    "trust": "verified",
+    "bridge_mode": "mod_loader",
+    "asset_type": "rar",
+    "release_api_url": "https://api.github.com/repos/Halen84/ScriptHookRDR2DotNet-V2/releases/latest",
+    "page_url": "https://github.com/Halen84/ScriptHookRDR2DotNet-V2/releases",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "story_only": true,
+    "recommended": false,
+    "recommended_label": "Дополнительный загрузчик · C# в RDR2",
+    "role": "loader_dependency",
+    "summary_ru": "Дополнительный загрузчик C#-скриптов для RDR2: для OldKrab и RDR2 DSX Rumble v1.8.2 он не требуется, нужен только сторонним C#-модам.",
+    "what_it_adds": [
+      "Позволяет запускать сторонние C#-моды внутри Red Dead Redemption 2",
+      "Для OldKrab и RDR2 DSX Rumble v1.8.2 (чистый C++ .asi) не требуется",
+      "Поддерживает современные версии скриптовых модов RDR2"
+    ],
+    "community_review": "Стандартная библиотека сообщества для сторонних C#-модов RDR2. Распространяется в архиве .rar (потребуется ручная распаковка). Для OldKrab и RDR2 DSX Rumble v1.8.2 этот загрузчик не нужен. Перед Red Dead Online обязательно удалить!",
+    "connection_req": "Ручная распаковка .rar в папку с RDR2.exe; строго для сюжетного режима.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "ScriptHookRDR2 (dev-c.com) и архиватор 7-Zip/WinRAR для ручной распаковки .rar в папку RDR2 (только сюжетка)"
+    ],
+    "notes": "Дополнительный .NET загрузчик для сторонних C#-модов RDR2 (не нужен для OldKrab и RDR2-DSX-Rumble v1.8.2). Архив .rar для ручной распаковки через 7-Zip/WinRAR."
+  },
+  {
+    "id": "lemonui",
+    "name": "LemonUI (GTA V / RDR2 Menu Framework)",
+    "tier": "github_release",
+    "category": "Mod Loader",
+    "games": [],
+    "repo": "LemonUIbyLemon/LemonUI",
+    "version": "latest",
+    "license": "MIT",
+    "stars": 253,
+    "trust": "verified",
+    "bridge_mode": "mod_loader",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/LemonUIbyLemon/LemonUI/releases/latest",
+    "page_url": "https://github.com/LemonUIbyLemon/LemonUI/releases",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "story_only": true,
+    "recommended": false,
+    "recommended_label": "Дополнительный загрузчик · меню скриптов",
+    "role": "loader_dependency",
+    "summary_ru": "Дополнительная библиотека внутриигровых меню для сторонних C#-модов Rockstar (для OldKrab, RDR2 DSX v1.8.2, dualsense4GTA5 и DualSenseV отдельно не нужна).",
+    "what_it_adds": [
+      "Отображает удобные меню настроек сторонних C#-модов прямо поверх игры",
+      "Для DualSense-модов каталога отдельно не требуется (DualSenseV вшивает её сам)",
+      "Открытая и лёгкая библиотека (MIT)"
+    ],
+    "community_review": "Надёжная и популярная библиотека меню для сторонних C#-модов Rockstar. Самостоятельно ничего не меняет и не требуется ни для RDR2 DSX Rumble v1.8.2 (C++), ни для dualsense4GTA5 (NativeUI), ни для DualSenseV (вшита через Costura). Перед сетевой игрой убирайте вместе с загрузчиками.",
+    "connection_req": "Ставится в папку scripts внутри каталога игры; строго для одиночного режима.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "ScriptHookVDotNet (для GTA V Legacy) или ScriptHookRDR2DotNet-V2 (для RDR2)"
+    ],
+    "notes": "Дополнительная библиотека UI-меню для сторонних C#-модов GTA V / RDR2 (для основных DualSense-модов каталога не требуется)."
+  },
+  {
+    "id": "ultimate_asi_loader",
+    "name": "Ultimate ASI Loader (ThirteenAG)",
+    "tier": "github_release",
+    "category": "Mod Loader",
+    "games": [
+      "rdr2",
+      "gta5_legacy"
+    ],
+    "repo": "ThirteenAG/Ultimate-ASI-Loader",
+    "version": "latest",
+    "license": "MIT",
+    "stars": 2499,
+    "trust": "verified",
+    "bridge_mode": "mod_loader",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/releases/latest",
+    "page_url": "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "story_only": true,
+    "recommended": false,
+    "recommended_label": "Загрузчик · базовый ASI-загрузчик",
+    "role": "loader_dependency",
+    "summary_ru": "Базовый загрузчик .asi-плагинов (dinput8.dll / version.dll): нужен для запуска модов в GTA V Legacy и RDR2 (OldKrab и RDR2 DSX Rumble).",
+    "what_it_adds": [
+      "Подгружает .asi-плагины и скрипты при запуске игры",
+      "Требуется для dualsense4GTA5, DualSenseV и RDR2 DSX Rumble",
+      "Открытый проект ThirteenAG с высокой репутацией в сообществе"
+    ],
+    "community_review": "Золотой стандарт ASI-загрузчика для сотен ПК-игр (около 2500 звёзд на GitHub). Сам по себе эффектов не добавляет, но без него не запускаются многие скрипты. Важно: удаляйте dinput8.dll и version.dll перед входом в Red Dead Online или GTA Online.",
+    "connection_req": "Кладётся в корневую папку игры; строго для одиночной кампании.",
+    "pair_with": [],
+    "prerequisites_ru": [],
+    "notes": "Базовый загрузчик .asi плагинов (dinput8.dll / version.dll) для RDR2 (OldKrab, RDR2 DSX Rumble) и модов GTA V Legacy."
+  },
+  {
+    "id": "nexus_rdr2_ps_icons",
+    "name": "RDR2 PlayStation Button Prompts (NexusMods #660)",
+    "tier": "nexusmods",
+    "category": "NexusMods (Compliant)",
+    "games": [
+      "rdr2"
+    ],
+    "repo": "nexusmods:reddeadredemption2/660",
+    "version": "NexusMods",
+    "license": "NexusMods ToS",
+    "stars": 0,
+    "trust": "nexus_compliant",
+    "bridge_mode": "game_asset",
+    "asset_type": "zip",
+    "release_api_url": "https://api.nexusmods.com/v1/games/reddeadredemption2/mods/660/files.json",
+    "page_url": "https://www.nexusmods.com/reddeadredemption2/mods/660",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "story_only": true,
+    "recommended": true,
+    "recommended_label": "⭐ В пару · иконки PlayStation",
+    "role": "ps_icons",
+    "summary_ru": "Чисто визуальный мод: заменяет подсказки кнопок Xbox (A/B/X/Y) на родные значки PlayStation (✕/○/□/△). Курки и вибрацию сам не добавляет — ставьте вместе с OldKrab.",
+    "what_it_adds": [
+      "Меняет все подсказки кнопок в меню и бою на аккуратные иконки PlayStation (✕/○/□/△)",
+      "Полностью совместим с модами курков OldKrab и RDR2 DSX Rumble",
+      "Не влияет на производительность и не конфликтует с мостом"
+    ],
+    "community_review": "Один из самых востребованных модов для RDR2 на геймпаде PS5, потому что игра на ПК по умолчанию показывает кнопки Xbox. Важные нюансы: мод только косметический (без курков), для полноценной работы использует Lenny's Mod Loader (LML) и Script Hook RDR2, а перед Red Dead Online его нужно откатить.",
+    "connection_req": "Любое подключение (USB или Bluetooth); скачайте .zip с официальной страницы NexusMods и перетащите сюда.",
+    "pair_with": [
+      "oldkrab_rdr2_dualsense"
+    ],
+    "prerequisites_ru": [
+      "Lenny's Mod Loader (LML) для RDR2 и ScriptHookRDR2",
+      "Скачать архив .zip вручную со страницы NexusMods #660 и перетащить в окно программы"
+    ],
+    "notes": "Заменяет Xbox-иконки на кнопки PlayStation в RDR2. Откройте официальную страницу в 1 клик и перетащите скачанный .zip сюда."
+  },
+  {
+    "id": "nexus_cp2077_4156",
+    "name": "Cyberpunk 2077 Enhanced DualSense Support (NexusMods #4156)",
+    "tier": "nexusmods",
+    "category": "NexusMods (Compliant)",
+    "games": [
+      "cyberpunk_2077"
+    ],
+    "repo": "nexusmods:cyberpunk2077/4156",
+    "version": "NexusMods",
+    "license": "NexusMods ToS",
+    "stars": 0,
+    "trust": "nexus_compliant",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "zip",
+    "release_api_url": "https://api.nexusmods.com/v1/games/cyberpunk2077/mods/4156/files.json",
+    "page_url": "https://www.nexusmods.com/cyberpunk2077/mods/4156",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · глубже родных курков",
+    "role": "triggers_haptics",
+    "summary_ru": "Enhanced DualSense Support: расширяет и позволяет тонко настраивать адаптивные курки для оружия и машин в Cyberpunk 2077 через наш встроенный мост.",
+    "what_it_adds": [
+      "Отдельные настраиваемые кривые сопротивления курков для каждого типа оружия",
+      "Усиленное ощущение переключения передач, газа и тормоза в автомобилях",
+      "Работает через встроенный мост программы — даже по Bluetooth",
+      "Безопасный локальный импорт .zip с резервной копией и откатом в 1 клик"
+    ],
+    "community_review": "Игроки часто предпочитают этот мод встроенной поддержке Cyberpunk 2077 за более выразительную отдачу и гибкую настройку под каждый ствол. Учтите: по кабелю USB в игре уже есть хорошие родные курки (наша программа сама уступит ей управление), а этот мод пригодится для более глубокой настройки или игры по Bluetooth.",
+    "connection_req": "USB или Bluetooth через встроенный мост; скачайте .zip с NexusMods #4156 и перетащите в окно.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "Cyber Engine Tweaks (CET) и RED4ext для Cyberpunk 2077",
+      "Скачать архив .zip вручную со страницы NexusMods #4156 и перетащить в окно программы"
+    ],
+    "notes": "Расширенные профили адаптивных триггеров Cyberpunk 2077 (NexusMods #4156). Поддерживает безопасную локальную установку .zip с бэкапом и откатом в 1 клик."
+  },
+  {
+    "id": "nexus_skyrim_dsx",
+    "name": "Skyrim SE DualSense / DSX Triggers (NexusMods #66165)",
+    "tier": "nexusmods",
+    "category": "NexusMods (Compliant)",
+    "games": [
+      "skyrim_se"
+    ],
+    "repo": "nexusmods:skyrimspecialedition/66165",
+    "version": "NexusMods",
+    "license": "NexusMods ToS",
+    "stars": 0,
+    "trust": "nexus_compliant",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "zip",
+    "release_api_url": "https://api.nexusmods.com/v1/games/skyrimspecialedition/mods/66165/files.json",
+    "page_url": "https://www.nexusmods.com/skyrimspecialedition/mods/66165",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "recommended": true,
+    "recommended_label": "⭐ Рекомендуем · луки, магия и щиты",
+    "role": "triggers_haptics",
+    "summary_ru": "Добавляет в Skyrim SE/AE динамическое сопротивление курков под лук, заклинания, блокирование щитом и удары оружием через встроенный мост.",
+    "what_it_adds": [
+      "Нарастающее натяжение тетивы на курке при стрельбе из лука и арбалета",
+      "Отдельное ощущение при зарядке заклинаний и удержании блока щитом",
+      "Поддерживает Skyrim Special Edition и Anniversary Edition",
+      "Работает через встроенный мост программы без платных приложений"
+    ],
+    "community_review": "Самый проверенный и известный мод адаптивных курков для Skyrim SE/AE на NexusMods: игроки особенно хвалят ощущение натяжения лука и магии. Для работы требуется стандартный SKSE64; архив .zip скачивается с официальной страницы NexusMods и безопасно ставится с откатом.",
+    "connection_req": "USB или Bluetooth через встроенный мост DS5SenseLink; требуется SKSE64.",
+    "pair_with": [],
+    "prerequisites_ru": [
+      "SKSE64 (Skyrim Script Extender) и Address Library for SKSE Plugins",
+      "Скачать архив .zip вручную со страницы NexusMods #66165 и перетащить в окно программы"
+    ],
+    "notes": "Луки, магия и щиты Skyrim SE/AE через встроенный мост DS5SenseLink. Безопасный локальный импорт .zip."
+  },
+  {
+    "id": "tpetsas_dualsensitive",
+    "name": "DualSensitive C++ Trigger Agent & Library (MIT)",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [],
+    "repo": "tpetsas/dualsensitive",
+    "version": "latest",
+    "license": "MIT",
+    "stars": 10,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/tpetsas/dualsensitive/releases/latest",
+    "page_url": "https://github.com/tpetsas/dualsensitive/releases",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "recommended": false,
+    "recommended_label": "Библиотека · база для модов tpetsas",
+    "role": "companion",
+    "summary_ru": "Открытая C++-библиотека и агент адаптивных курков (MIT), на которых построены моды Control, Dead Space и DOOM (2016) от tpetsas.",
+    "what_it_adds": [
+      "Базовый агент управления курками DualSense для ПК",
+      "Поддержка клиент-серверных профилей для разработчиков и энтузиастов",
+      "Полностью открытый исходный код под лицензией MIT"
+    ],
+    "community_review": "Техническая основа серии модов tpetsas. Обычным игрокам отдельно скачивать её не нужно — всё необходимое уже встроено в установщики модов для Control, Dead Space и DOOM (2016).",
+    "connection_req": "USB или Bluetooth; предназначена для разработчиков и продвинутой настройки.",
+    "pair_with": [],
+    "prerequisites_ru": [],
+    "notes": "Базовая C++ библиотека и агент адаптивных триггеров DualSense (MIT) для серии модов tpetsas."
+  }
+]

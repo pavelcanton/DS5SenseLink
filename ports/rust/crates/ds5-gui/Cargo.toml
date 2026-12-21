@@ -1,0 +1,30 @@
+[package]
+name = "ds5-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ds5-audio = { path = "../ds5-audio" }
+ds5-core = { path = "../ds5-core" }
+ds5-doctor = { path = "../ds5-doctor" }
+ds5-mods = { path = "../ds5-mods" }
+ds5-overlay = { path = "../ds5-overlay" }
+ds5-protocol = { path = "../ds5-protocol" }
+ds5-safety = { path = "../ds5-safety" }
+ds5-telemetry = { path = "../ds5-telemetry" }
+ds5-transport = { path = "../ds5-transport" }
+accesskit.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+tempfile.workspace = true

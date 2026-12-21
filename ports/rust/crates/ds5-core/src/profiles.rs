@@ -1,0 +1,818 @@
+//! v0.8.3-compatible DualSense profile repository with Trigger Opcode Firewall,
+//! unknown-field preservation, and corrupt JSON quarantine.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ds5_protocol::constants::{LedBrightness, MuteLedMode};
+use ds5_protocol::reports::OutputCommand;
+use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
+use ds5_safety::paths::is_windows_reserved_filename;
+use ds5_safety::reparse::refuse_symlink_or_reparse;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{atomic_write_json_file, quarantine_corrupt_file, read_bounded_json_file};
+use crate::error::CoreError;
+
+/// Release-gated trigger shift / preset cycle actions for Edge back paddles and touchpad zones
+/// (QW-FEAT-02: strictly zero `SendInput`, zero keyboard hooks, zero virtual drivers).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeckAction {
+    #[default]
+    None,
+    /// Temporarily shift L2/R2 trigger resistance when released (`l2 < 16 && r2 < 16`).
+    TriggerShift {
+        left_trigger: Option<TriggerEffect>,
+        right_trigger: Option<TriggerEffect>,
+        #[serde(default)]
+        label: String,
+    },
+    /// Cycle through a list of official trigger presets on button/zone release edge.
+    CycleTriggerPreset {
+        #[serde(default)]
+        presets: Vec<String>,
+    },
+}
+
+/// Optional per-profile hardware deck overrides for DualSense Edge paddles & touchpad L/R zones (QW-FEAT-02).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeckOverrides {
+    #[serde(default)]
+    pub edge_left_paddle: DeckAction,
+    #[serde(default)]
+    pub edge_right_paddle: DeckAction,
+    #[serde(default)]
+    pub touchpad_left_zone: DeckAction,
+    #[serde(default)]
+    pub touchpad_right_zone: DeckAction,
+}
+
+impl DeckOverrides {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for action in [
+            &self.edge_left_paddle,
+            &self.edge_right_paddle,
+            &self.touchpad_left_zone,
+            &self.touchpad_right_zone,
+        ] {
+            if let DeckAction::TriggerShift {
+                left_trigger,
+                right_trigger,
+                ..
+            } = action
+            {
+                if let Some(lt) = left_trigger {
+                    lt.encode(false)?;
+                }
+                if let Some(rt) = right_trigger {
+                    rt.encode(false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_PROFILE_JSON_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileOrigin {
+    Builtin,
+    BuiltinOverride,
+    Custom,
+}
+
+pub fn sanitize_profile_id(id: &str) -> Result<String, CoreError> {
+    if id.chars().any(|c| c.is_control()) {
+        return Err(CoreError::InvalidInput(
+            "profile_id must not contain control characters".into(),
+        ));
+    }
+    let clean = id.trim();
+    if clean.is_empty()
+        || clean.len() > 48
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || is_windows_reserved_filename(clean)
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid profile_id '{clean}': expected ^[a-zA-Z0-9_-]{{1,48}}$"
+        )));
+    }
+    Ok(clean.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerConfig {
+    #[serde(default)]
+    pub mode: TriggerMode,
+    #[serde(default)]
+    pub position: u8,
+    #[serde(default = "default_end_pos")]
+    pub end_position: u8,
+    #[serde(default)]
+    pub strength: u8,
+    #[serde(default = "default_snap")]
+    pub snap_force: u8,
+    #[serde(default = "default_freq")]
+    pub frequency: u8,
+    #[serde(default = "default_first_foot")]
+    pub first_foot: u8,
+    #[serde(default = "default_second_foot")]
+    pub second_foot: u8,
+    #[serde(default = "default_amp_a")]
+    pub amplitude_a: u8,
+    #[serde(default = "default_amp_b")]
+    pub amplitude_b: u8,
+    #[serde(default = "default_period")]
+    pub period: u8,
+    #[serde(default)]
+    pub zones: Option<[u8; 10]>,
+}
+
+fn default_end_pos() -> u8 {
+    6
+}
+fn default_snap() -> u8 {
+    4
+}
+fn default_freq() -> u8 {
+    20
+}
+fn default_first_foot() -> u8 {
+    2
+}
+fn default_second_foot() -> u8 {
+    5
+}
+fn default_amp_a() -> u8 {
+    4
+}
+fn default_amp_b() -> u8 {
+    7
+}
+fn default_period() -> u8 {
+    4
+}
+
+impl Default for TriggerConfig {
+    fn default() -> Self {
+        Self::from_effect(&TriggerEffect::off())
+    }
+}
+
+impl TriggerConfig {
+    pub fn from_effect(eff: &TriggerEffect) -> Self {
+        Self {
+            mode: eff.mode,
+            position: eff.position,
+            end_position: eff.end_position,
+            strength: eff.strength,
+            snap_force: eff.snap_force,
+            frequency: eff.frequency,
+            first_foot: eff.first_foot,
+            second_foot: eff.second_foot,
+            amplitude_a: eff.amplitude_a,
+            amplitude_b: eff.amplitude_b,
+            period: eff.period,
+            zones: eff.zones,
+        }
+    }
+
+    pub fn to_effect(&self) -> Result<TriggerEffect, CoreError> {
+        let eff = TriggerEffect {
+            mode: self.mode,
+            position: self.position,
+            end_position: self.end_position,
+            strength: self.strength,
+            snap_force: self.snap_force,
+            frequency: self.frequency,
+            first_foot: self.first_foot,
+            second_foot: self.second_foot,
+            amplitude_a: self.amplitude_a,
+            amplitude_b: self.amplitude_b,
+            period: self.period,
+            zones: self.zones,
+        };
+        // Enforce Trigger Opcode Firewall on every load/conversion.
+        eff.encode(true)?;
+        Ok(eff)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub left_trigger: TriggerConfig,
+    #[serde(default)]
+    pub right_trigger: TriggerConfig,
+    #[serde(default = "default_rgb")]
+    pub lightbar_rgb: [u8; 3],
+    #[serde(default = "default_player_leds")]
+    pub player_leds: u8,
+    #[serde(default)]
+    pub mute_led: u8,
+    #[serde(default = "default_true")]
+    pub preserve_audio_haptics: bool,
+    #[serde(default)]
+    pub speaker_volume: Option<u8>,
+    #[serde(default)]
+    pub headphone_volume: Option<u8>,
+    #[serde(default)]
+    pub mic_volume: Option<u8>,
+    #[serde(default)]
+    pub audio_control: Option<u8>,
+    #[serde(default)]
+    pub audio_control2: Option<u8>,
+    #[serde(default)]
+    pub led_brightness: Option<u8>,
+    #[serde(default)]
+    pub motor_power_reduction: Option<u8>,
+    #[serde(default)]
+    pub led_mode: Option<String>,
+    /// Optional per-profile Edge paddle & touchpad-zone trigger overrides (QW-FEAT-02, Zero-SendInput).
+    #[serde(default)]
+    pub deck_overrides: Option<DeckOverrides>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn default_rgb() -> [u8; 3] {
+    [0, 112, 243]
+}
+fn default_player_leds() -> u8 {
+    0x04
+}
+fn default_true() -> bool {
+    true
+}
+
+impl ProfileConfig {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        sanitize_profile_id(&self.id)?;
+        if self.name.trim().is_empty()
+            || self.name.len() > 80
+            || self.name.chars().any(|c| c.is_control())
+        {
+            return Err(CoreError::InvalidInput("invalid profile name".into()));
+        }
+        if self.description.len() > 240 || self.description.chars().any(|c| c.is_control()) {
+            return Err(CoreError::InvalidInput(
+                "invalid profile description".into(),
+            ));
+        }
+        if self.player_leds > 0x1F || self.mute_led > 2 {
+            return Err(CoreError::InvalidInput(
+                "invalid player_leds or mute_led".into(),
+            ));
+        }
+        if self.headphone_volume.is_some_and(|v| v > 127)
+            || self.mic_volume.is_some_and(|v| v > 64)
+            || self.led_brightness.is_some_and(|v| v > 2)
+        {
+            return Err(CoreError::InvalidInput(
+                "hardware control value out of range".into(),
+            ));
+        }
+        self.left_trigger.to_effect()?;
+        self.right_trigger.to_effect()?;
+        if let Some(ref deck_ov) = self.deck_overrides {
+            deck_ov.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn to_output_command(&self) -> Result<OutputCommand, CoreError> {
+        let lt = self.left_trigger.to_effect()?;
+        let rt = self.right_trigger.to_effect()?;
+        let allow_unofficial = lt.mode.is_unofficial() || rt.mode.is_unofficial();
+        let mut cmd = OutputCommand::new();
+        cmd.left_trigger = Some(lt);
+        cmd.right_trigger = Some(rt);
+        cmd.lightbar_rgb = Some(self.lightbar_rgb);
+        cmd.player_leds = Some(self.player_leds);
+        cmd.led_brightness = match self.led_brightness {
+            Some(1) => LedBrightness::Medium,
+            Some(2) => LedBrightness::Low,
+            _ => LedBrightness::High,
+        };
+        cmd.explicit_led_brightness = self.led_brightness.is_some();
+        cmd.mute_led = Some(match self.mute_led {
+            1 => MuteLedMode::On,
+            2 => MuteLedMode::Pulse,
+            _ => MuteLedMode::Off,
+        });
+        cmd.speaker_volume = self.speaker_volume;
+        cmd.headphone_volume = self.headphone_volume;
+        cmd.mic_volume = self.mic_volume;
+        cmd.audio_control = self.audio_control;
+        cmd.audio_control2 = self.audio_control2;
+        cmd.motor_power_reduction = self.motor_power_reduction;
+        cmd.preserve_audio_haptics = Some(self.preserve_audio_haptics);
+        cmd.allow_unofficial_triggers = allow_unofficial;
+        Ok(cmd)
+    }
+}
+
+pub fn builtin_profiles() -> BTreeMap<String, ProfileConfig> {
+    let mut map = BTreeMap::new();
+    let specs = [
+        (
+            "default",
+            "Default Balanced",
+            "Neutral triggers, PS Blue lightbar, audio-haptics preserved.",
+            TriggerEffect::off(),
+            TriggerEffect::off(),
+            [0, 112, 243],
+            0x04,
+        ),
+        (
+            "fps_shooter",
+            "FPS Tactical Rifle",
+            "Crisp ADS resistance on L2 + sharp weapon snap on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 2,
+                strength: 4,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Weapon,
+                position: 2,
+                end_position: 5,
+                strength: 7,
+                ..TriggerEffect::off()
+            },
+            [230, 57, 70],
+            0x0A,
+        ),
+        (
+            "racing_sim",
+            "Racing Brake & ABS",
+            "Progressive 10-zone brake pedal on L2 + 28 Hz ABS vibration on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                zones: Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 8]),
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Vibration,
+                position: 4,
+                strength: 6,
+                frequency: 28,
+                ..TriggerEffect::off()
+            },
+            [16, 185, 129],
+            0x15,
+        ),
+        (
+            "bow_adventure",
+            "Bow & Adventure",
+            "Smooth focus pull on L2 + bow draw & snap release on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 3,
+                strength: 3,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Bow,
+                position: 1,
+                end_position: 7,
+                strength: 6,
+                snap_force: 7,
+                ..TriggerEffect::off()
+            },
+            [245, 158, 11],
+            0x04,
+        ),
+        (
+            "cyberpunk_2077",
+            "Cyberpunk 2077 (Auto-Profile)",
+            "Heavy cyber-optic ADS on L2 + rapid SMG machine recoil on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 2,
+                strength: 5,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Machine,
+                position: 2,
+                end_position: 8,
+                amplitude_a: 3,
+                amplitude_b: 7,
+                frequency: 30,
+                period: 3,
+                ..TriggerEffect::off()
+            },
+            [6, 182, 212],
+            0x11,
+        ),
+        (
+            "spiderman_pc",
+            "Marvel's Spider-Man (Auto-Profile)",
+            "Elastic web-swing resistance on R2 + soft zip on L2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 3,
+                strength: 4,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Bow,
+                position: 2,
+                end_position: 8,
+                strength: 5,
+                snap_force: 6,
+                ..TriggerEffect::off()
+            },
+            [220, 38, 38],
+            0x0E,
+        ),
+        (
+            "tlou_stealth",
+            "The Last of Us / Stealth Action",
+            "Steady aim resistance on L2 + crisp bow/revolver on R2 (BT fallback).",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 2,
+                strength: 4,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Bow,
+                position: 2,
+                end_position: 7,
+                strength: 6,
+                snap_force: 7,
+                ..TriggerEffect::off()
+            },
+            [132, 204, 22],
+            0x04,
+        ),
+        (
+            "rdr2_western",
+            "RDR2 Western Revolver & Bow",
+            "Heavy Dead-Eye aim pull on L2 + single-action revolver break on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 1,
+                strength: 5,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Weapon,
+                position: 3,
+                end_position: 6,
+                strength: 8,
+                ..TriggerEffect::off()
+            },
+            [185, 28, 28],
+            0x11,
+        ),
+        (
+            "gta_action",
+            "GTA V / GTA VI Action & Driving",
+            "Progressive brake/ADS on L2 + responsive weapon/throttle resistance on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                zones: Some([0, 1, 2, 3, 4, 4, 5, 6, 6, 7]),
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Weapon,
+                position: 2,
+                end_position: 6,
+                strength: 6,
+                ..TriggerEffect::off()
+            },
+            [249, 115, 22],
+            0x0A,
+        ),
+        (
+            "survival_horror",
+            "Survival Horror (SH2 / Alan Wake 2 / Dead Space)",
+            "Tense heavy aim on L2 + deliberate firearm snap on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 2,
+                strength: 6,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Weapon,
+                position: 3,
+                end_position: 6,
+                strength: 7,
+                ..TriggerEffect::off()
+            },
+            [147, 51, 234],
+            0x04,
+        ),
+        (
+            "action_rpg",
+            "Action RPG (GoW / Witcher / FFXVI / Expedition 33)",
+            "Tactile guard/parry resistance on L2 + weighty strike feedback on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 2,
+                strength: 5,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                position: 3,
+                strength: 6,
+                ..TriggerEffect::off()
+            },
+            [59, 130, 246],
+            0x0E,
+        ),
+        (
+            "melee_souls",
+            "Souls & Heavy Melee (Elden Ring / Wukong)",
+            "Crisp parry wall on L2 + charged heavy attack resistance on R2.",
+            TriggerEffect {
+                mode: TriggerMode::Weapon,
+                position: 2,
+                end_position: 4,
+                strength: 6,
+                ..TriggerEffect::off()
+            },
+            TriggerEffect {
+                mode: TriggerMode::Feedback,
+                zones: Some([0, 0, 2, 3, 4, 5, 6, 7, 8, 8]),
+                ..TriggerEffect::off()
+            },
+            [234, 179, 8],
+            0x15,
+        ),
+    ];
+
+    for (id, name, desc, lt, rt, rgb, player_leds) in specs {
+        map.insert(
+            id.to_string(),
+            ProfileConfig {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: desc.to_string(),
+                left_trigger: TriggerConfig::from_effect(&lt),
+                right_trigger: TriggerConfig::from_effect(&rt),
+                lightbar_rgb: rgb,
+                player_leds,
+                mute_led: 0,
+                preserve_audio_haptics: true,
+                speaker_volume: None,
+                headphone_volume: None,
+                mic_volume: None,
+                audio_control: None,
+                audio_control2: None,
+                led_brightness: None,
+                motor_power_reduction: None,
+                led_mode: None,
+                deck_overrides: None,
+                extra: BTreeMap::new(),
+            },
+        );
+    }
+    map
+}
+
+pub struct ProfileStore {
+    dir: Option<PathBuf>,
+    builtins: BTreeMap<String, ProfileConfig>,
+    profiles: BTreeMap<String, ProfileConfig>,
+    disk_ids: BTreeSet<String>,
+    /// Raw verbatim JSON snapshots of disk profiles so replace rollback preserves unknown keys (BUG-030).
+    raw_disk_json: BTreeMap<String, String>,
+    quarantined_files: Vec<String>,
+}
+
+impl ProfileStore {
+    /// Pure in-memory store preloaded with built-in profiles (zero filesystem access).
+    pub fn in_memory_builtins() -> Self {
+        let builtins = builtin_profiles();
+        Self {
+            dir: None,
+            profiles: builtins.clone(),
+            builtins,
+            disk_ids: BTreeSet::new(),
+            raw_disk_json: BTreeMap::new(),
+            quarantined_files: Vec::new(),
+        }
+    }
+
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        refuse_symlink_or_reparse(&dir)?;
+        if dir.exists() && !dir.is_dir() {
+            return Err(CoreError::Storage(format!(
+                "profile path is not a directory: {}",
+                dir.display()
+            )));
+        }
+        let builtins = builtin_profiles();
+        let mut store = Self {
+            dir: Some(dir),
+            profiles: builtins.clone(),
+            builtins,
+            disk_ids: BTreeSet::new(),
+            raw_disk_json: BTreeMap::new(),
+            quarantined_files: Vec::new(),
+        };
+        store.load_disk_profiles()?;
+        Ok(store)
+    }
+
+    fn load_disk_profiles(&mut self) -> Result<(), CoreError> {
+        let Some(ref dir) = self.dir else {
+            return Ok(());
+        };
+        if !dir.exists() {
+            return Ok(());
+        }
+        refuse_symlink_or_reparse(dir)?;
+        let entries = fs::read_dir(dir)
+            .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?;
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let text = match read_bounded_json_file(&path, MAX_PROFILE_JSON_BYTES) {
+                Ok(t) => t,
+                Err(CoreError::Storage(_)) => {
+                    // Transient I/O lock (e.g. WinError 32) must NOT quarantine a valid profile file!
+                    continue;
+                }
+                Err(_) => {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        self.quarantined_files.push(name.to_string());
+                    }
+                    quarantine_corrupt_file(&path);
+                    continue;
+                }
+            };
+            let loaded = (|| -> Result<ProfileConfig, CoreError> {
+                let profile: ProfileConfig = serde_json::from_str(&text)
+                    .map_err(|e| CoreError::InvalidInput(format!("parse profile JSON: {e}")))?;
+                profile.validate()?;
+                if profile.id != stem {
+                    return Err(CoreError::InvalidInput(format!(
+                        "profile id '{}' != filename stem '{stem}'",
+                        profile.id
+                    )));
+                }
+                profile.to_output_command()?;
+                Ok(profile)
+            })();
+
+            match loaded {
+                Ok(p) => {
+                    self.disk_ids.insert(p.id.clone());
+                    self.raw_disk_json.insert(p.id.clone(), text);
+                    self.profiles.insert(p.id.clone(), p);
+                }
+                Err(_) => {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        self.quarantined_files.push(name.to_string());
+                    }
+                    quarantine_corrupt_file(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<&ProfileConfig> {
+        self.profiles.values().collect()
+    }
+
+    pub fn get(&self, id: &str) -> Result<&ProfileConfig, CoreError> {
+        let clean = sanitize_profile_id(id)?;
+        self.profiles
+            .get(&clean)
+            .ok_or(CoreError::ProfileNotFound(clean))
+    }
+
+    pub fn origin(&self, id: &str) -> ProfileOrigin {
+        let is_builtin = self.builtins.contains_key(id);
+        let is_disk = self.disk_ids.contains(id);
+        match (is_builtin, is_disk) {
+            (true, false) => ProfileOrigin::Builtin,
+            (true, true) => ProfileOrigin::BuiltinOverride,
+            (false, _) => ProfileOrigin::Custom,
+        }
+    }
+
+    pub fn quarantined_files(&self) -> &[String] {
+        &self.quarantined_files
+    }
+
+    pub fn save(&mut self, profile: ProfileConfig) -> Result<(), CoreError> {
+        profile.validate()?;
+        profile.to_output_command()?;
+        let json = serde_json::to_string_pretty(&profile)
+            .map_err(|e| CoreError::Storage(format!("serialize profile: {e}")))?;
+        if let Some(ref dir) = self.dir {
+            let dest = dir.join(format!("{}.json", profile.id));
+            atomic_write_json_file(&dest, &json)?;
+        }
+        self.disk_ids.insert(profile.id.clone());
+        self.raw_disk_json.insert(profile.id.clone(), json);
+        self.profiles.insert(profile.id.clone(), profile);
+        Ok(())
+    }
+
+    /// Save validated raw profile JSON verbatim (used by crash-safe replace rollback, BUG-030).
+    pub fn save_raw_json(&mut self, id: &str, raw_json: &str) -> Result<(), CoreError> {
+        let clean = sanitize_profile_id(id)?;
+        let profile: ProfileConfig = serde_json::from_str(raw_json)
+            .map_err(|e| CoreError::InvalidInput(format!("invalid profile rollback JSON: {e}")))?;
+        profile.validate()?;
+        if profile.id != clean {
+            return Err(CoreError::InvalidInput(
+                "rollback profile id mismatch".into(),
+            ));
+        }
+        profile.to_output_command()?;
+        if let Some(ref dir) = self.dir {
+            let dest = dir.join(format!("{clean}.json"));
+            atomic_write_json_file(&dest, raw_json)?;
+        }
+        self.disk_ids.insert(clean.clone());
+        self.raw_disk_json
+            .insert(clean.clone(), raw_json.to_string());
+        self.profiles.insert(clean, profile);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<(), CoreError> {
+        let clean = sanitize_profile_id(id)?;
+        if !self.disk_ids.contains(&clean) {
+            return Err(CoreError::ProfileNotFound(clean));
+        }
+        if let Some(ref dir) = self.dir {
+            let dest = dir.join(format!("{clean}.json"));
+            refuse_symlink_or_reparse(&dest)?;
+            if dest.exists() {
+                fs::remove_file(&dest)
+                    .map_err(|e| CoreError::Storage(format!("remove {}: {e}", dest.display())))?;
+            }
+        }
+        self.disk_ids.remove(&clean);
+        self.raw_disk_json.remove(&clean);
+        if let Some(builtin) = self.builtins.get(&clean).cloned() {
+            self.profiles.insert(clean, builtin);
+        } else {
+            self.profiles.remove(&clean);
+        }
+        Ok(())
+    }
+
+    pub fn disk_profile_ids(&self) -> Vec<String> {
+        self.disk_ids.iter().cloned().collect()
+    }
+
+    /// Snapshot raw verbatim disk JSON payloads for crash-safe replace rollback (BUG-007/030).
+    pub fn snapshot_raw_disk_profiles(&self) -> BTreeMap<String, String> {
+        self.raw_disk_json.clone()
+    }
+
+    pub fn export_disk_profiles_json(&self) -> Vec<Value> {
+        self.disk_ids
+            .iter()
+            .filter_map(|id| {
+                self.raw_disk_json
+                    .get(id)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .or_else(|| {
+                        self.profiles
+                            .get(id)
+                            .and_then(|p| serde_json::to_value(p).ok())
+                    })
+            })
+            .collect()
+    }
+}

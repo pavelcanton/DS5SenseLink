@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ds5-protocol",
+    "crates/ds5-safety",
+    "crates/ds5-transport",
+    "crates/ds5-audio",
+    "crates/ds5-telemetry",
+    "crates/ds5-mods",
+    "crates/ds5-core",
+    "crates/ds5-doctor",
+    "crates/ds5-overlay",
+    "crates/ds5-gui",
+    "crates/ds5-app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+missing_docs = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+accesskit = "0.25.2"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.5.6"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu_no_default_features", "glow"] }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }
+egui_plot = "0.39.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+proptest = "1.6"
+regex = "1.11"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls-no-provider", "charset", "http2"] }
+ring = "0.17.14"
+rustfft = "6.2"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11.3"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[workspace.dependencies.windows]
+version = "0.101.0"
+features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+]
+
+[workspace.dependencies.windows-core]
+version = "0.101.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

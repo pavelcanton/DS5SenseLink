@@ -1,0 +1,287 @@
+//! Pure stateless Engine helpers (recipe decoding, BT haptics sink adapter, initial snapshot).
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use ds5_audio::{AudioError, BtHapticsSink, LiveHapticsStatus};
+use ds5_mods::DsxServerCallbacks;
+use ds5_protocol::constants::{LedBrightness, MuteLedMode};
+use ds5_protocol::hardware::decode_edge_telemetry;
+use ds5_protocol::recipes::decode_recipe;
+use ds5_protocol::reports::{InputState, OutputCommand};
+use ds5_protocol::triggers::TriggerEffect;
+use ds5_telemetry::{TelemetryFrame, telemetry_to_output_command};
+use ds5_transport::{ConnectionMode, ControllerTransport};
+use tokio::sync::{mpsc, watch};
+
+use crate::arbiter::{PrioritySource, ResolvedArbitration};
+use crate::automation::{PowerAction, YieldState};
+use crate::config::{AppSettings, AutoChainRule, EasyModeState};
+use crate::device_fx::{DynamicLightbarMode, MultiPadManager, PadSlotId};
+use crate::error::CoreError;
+use crate::hardware_deck::HardwareDeckState;
+use crate::health_bench::HealthBench;
+use crate::pnp_runtime::{WiretapBuffer, parse_board_revision_from_device};
+use crate::profiles::ProfileConfig;
+use crate::snapshot::{EngineCommand, EngineSnapshot};
+use crate::trigger_fx::{AudioTriggerConfig, ReactiveTriggerConfig, TriggerDetentsConfig};
+
+pub(super) struct TransportBtSink {
+    pub(super) transport: Arc<dyn ControllerTransport>,
+}
+
+impl BtHapticsSink for TransportBtSink {
+    fn send_bt_tlv(&mut self, payload: &[u8; 64]) -> Result<(), AudioError> {
+        self.transport
+            .send_bt_haptics(payload)
+            .map(|_| ())
+            .map_err(|e| AudioError::Wasapi(e.to_string()))
+    }
+}
+
+pub(super) fn input_meaningfully_changed(prev: &InputState, next: &InputState) -> bool {
+    let mut normalized = next.clone();
+    normalized.seq = prev.seq;
+    normalized.sensor_timestamp = prev.sensor_timestamp;
+    &normalized != prev
+}
+
+pub(super) fn format_tx_hex(raw: &[u8]) -> String {
+    raw.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn build_dsx_callbacks(
+    cmd_tx: &mpsc::Sender<EngineCommand>,
+    snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
+    tap: WiretapBuffer,
+    started: Instant,
+) -> DsxServerCallbacks {
+    let tx_cmd = cmd_tx.clone();
+    let tx_reset = cmd_tx.clone();
+    DsxServerCallbacks {
+        on_command: Arc::new(move |out_cmd, ttl| {
+            let _ = tx_cmd.try_send(EngineCommand::ApplyManualCommand {
+                source: PrioritySource::ModUdp,
+                command: Box::new(out_cmd),
+                label: "dsx_udp".to_string(),
+                ttl_s: ttl,
+                restore_previous: false,
+                reply: None,
+            });
+        }),
+        on_reset: Arc::new(move || {
+            let _ = tx_reset.try_send(EngineCommand::ClearLayer {
+                source: PrioritySource::ModUdp,
+            });
+        }),
+        status_provider: Arc::new(move || {
+            let s = snap_rx.borrow();
+            (
+                s.connected,
+                s.input.battery_percent,
+                s.device.connection_mode == ConnectionMode::Bluetooth,
+            )
+        }),
+        wiretap: Some(Arc::new(move |ev| {
+            let detail = if !ev.errors.is_empty() {
+                format!("err={}", ev.errors.join("; "))
+            } else {
+                format!(
+                    "instr={} blocked={} reset={} status={} wav={}",
+                    ev.instruction_count,
+                    ev.blocked_opcodes,
+                    ev.reset_to_user,
+                    ev.status_requested,
+                    ev.has_wav_audio
+                )
+            };
+            tap.push(
+                started.elapsed().as_millis() as u64,
+                "dsx",
+                if ev.blocked_opcodes > 0 {
+                    "DSX UDP packet (firewall blocked)"
+                } else {
+                    "DSX UDP packet"
+                },
+                &detail,
+            );
+        })),
+    }
+}
+
+pub(super) fn build_telemetry_callback(
+    tx_frame: mpsc::Sender<EngineCommand>,
+    paused_ttl_s: f64,
+) -> Arc<dyn Fn(TelemetryFrame) + Send + Sync> {
+    Arc::new(move |frame| {
+        let cmd = telemetry_to_output_command(&frame);
+        // BUG-015: ALWAYS attach a finite TTL (even when paused / !is_race_on)
+        // so stopping or exiting a racing game cleanly expires the TELEMETRY layer.
+        let label = if frame.is_race_on {
+            format!("telemetry:{}", frame.source.as_str())
+        } else {
+            format!("telemetry:{}:paused", frame.source.as_str())
+        };
+        let _ = tx_frame.try_send(EngineCommand::ApplyManualCommand {
+            source: PrioritySource::Telemetry,
+            command: Box::new(cmd),
+            label,
+            ttl_s: Some(paused_ttl_s),
+            restore_previous: false,
+            reply: None,
+        });
+    })
+}
+
+pub(super) fn decode_recipe_to_output(code: &str) -> Result<(String, OutputCommand), CoreError> {
+    let recipe = decode_recipe(code)?;
+    let mut out = OutputCommand::new();
+    out.left_trigger = Some(recipe.left_trigger);
+    out.right_trigger = Some(recipe.right_trigger);
+    out.lightbar_rgb = Some(recipe.lightbar_rgb);
+    out.player_leds = Some(recipe.player_leds);
+    out.mute_led = Some(match recipe.mute_led {
+        1 => MuteLedMode::On,
+        2 => MuteLedMode::Pulse,
+        _ => MuteLedMode::Off,
+    });
+    out.preserve_audio_haptics = Some(recipe.preserve_audio_haptics);
+    if let Some(&v) = recipe.extras.get("speaker_volume") {
+        out.speaker_volume = u8::try_from(v).ok();
+    }
+    if let Some(&v) = recipe.extras.get("headphone_volume") {
+        out.headphone_volume = u8::try_from(v).ok();
+    }
+    if let Some(&v) = recipe.extras.get("mic_volume") {
+        out.mic_volume = u8::try_from(v).ok();
+    }
+    if let Some(&v) = recipe.extras.get("led_brightness") {
+        out.led_brightness = match v {
+            1 => LedBrightness::Medium,
+            2 => LedBrightness::Low,
+            _ => LedBrightness::High,
+        };
+        out.explicit_led_brightness = true;
+    }
+    out.allow_unofficial_triggers = out
+        .left_trigger
+        .as_ref()
+        .is_some_and(|t| t.mode.is_unofficial())
+        || out
+            .right_trigger
+            .as_ref()
+            .is_some_and(|t| t.mode.is_unofficial());
+    Ok((recipe.name, out))
+}
+
+pub(super) struct InitSnapshotParts<'a> {
+    pub(super) transport: &'a dyn ControllerTransport,
+    pub(super) initial_resolved: &'a ResolvedArbitration,
+    pub(super) selected_profile_id: &'a str,
+    pub(super) profiles: Vec<ProfileConfig>,
+    pub(super) auto_chains: Vec<AutoChainRule>,
+    pub(super) led_base_rgb: [u8; 3],
+    pub(super) yield_state: YieldState,
+    pub(super) easy_mode: EasyModeState,
+    pub(super) settings: AppSettings,
+    pub(super) haptics_status: LiveHapticsStatus,
+    pub(super) a2t_config: AudioTriggerConfig,
+    pub(super) detents_config: TriggerDetentsConfig,
+    pub(super) reactive_config: ReactiveTriggerConfig,
+    pub(super) hardware_deck: HardwareDeckState,
+    pub(super) gyro_tare_bias_dps: [f64; 3],
+}
+
+pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot {
+    let dev_info = p.transport.device_info();
+    let profile_ids = p.profiles.iter().map(|pr| pr.id.clone()).collect();
+    let overlay_port = p.settings.overlay_port;
+    EngineSnapshot {
+        running: true,
+        connected: p.transport.is_connected(),
+        hid_open_blocked: p.transport.is_hid_open_blocked(),
+        board_revision: parse_board_revision_from_device(&dev_info),
+        ds5_dongle: p.transport.ds5_dongle_snapshot(),
+        edge_telemetry: decode_edge_telemetry(&InputState::default(), dev_info.pid),
+        device: dev_info,
+        input: InputState::default(),
+        jitter: p.transport.jitter_snapshot(),
+        active_source: p.initial_resolved.active_source,
+        active_label: p.initial_resolved.label.clone(),
+        active_layers: p.initial_resolved.active_layers.clone(),
+        left_trigger: p
+            .initial_resolved
+            .command
+            .left_trigger
+            .clone()
+            .unwrap_or_else(TriggerEffect::off),
+        right_trigger: p
+            .initial_resolved
+            .command
+            .right_trigger
+            .clone()
+            .unwrap_or_else(TriggerEffect::off),
+        motor_left: 0,
+        motor_right: 0,
+        r2_deferred: false,
+        l2_deferred: false,
+        selected_profile_id: p.selected_profile_id.to_string(),
+        profile_ids,
+        profiles: p.profiles,
+        auto_chains: p.auto_chains,
+        lightbar_rgb: p.led_base_rgb,
+        led_mode: DynamicLightbarMode::Static,
+        led_base_rgb: p.led_base_rgb,
+        tx_count: 0,
+        last_tx_hex: String::new(),
+        detected_game: None,
+        running_exes: Vec::new(),
+        yield_state: p.yield_state,
+        power_action: PowerAction::Normal,
+        easy_mode: p.easy_mode,
+        settings: p.settings,
+        haptics_status: p.haptics_status,
+        manual_audio_pid: None,
+        vcm_history: Vec::new(),
+        a2t_history: Vec::new(),
+        a2t_config: p.a2t_config,
+        a2t_ema_floor: 0.0,
+        a2t_fire_count: 0,
+        detents_config: p.detents_config,
+        reactive_config: p.reactive_config,
+        reactive_ads_active: false,
+        deck_shift_active: false,
+        health: HealthBench::default().summary(),
+        hardware_deck: p.hardware_deck,
+        active_slot: PadSlotId::P1,
+        pad_slots: MultiPadManager::default().statuses(),
+        overlay_running: false,
+        overlay_port,
+        dsu_running: false,
+        dsu_bound_port: 0,
+        dsu_clients: 0,
+        gyro_tare_active: false,
+        gyro_tare_progress: 0.0,
+        gyro_tare_bias_dps: p.gyro_tare_bias_dps,
+        dsx_running: false,
+        dsx_bound_port: 0,
+        dsx_packets_rx: 0,
+        dsx_packets_rejected: 0,
+        dsx_blocked_opcodes: 0,
+        dsx_rate_limited: 0,
+        wiretap: Vec::new(),
+        telemetry_source: None,
+        telemetry_frame: None,
+        telemetry_speed_kmh: 0.0,
+        telemetry_rpm: 0.0,
+        imu_euler_deg: [0.0; 3],
+        recording_active: false,
+        recording_events: 0,
+        replaying_active: false,
+        has_last_recording: false,
+        last_error: None,
+    }
+}

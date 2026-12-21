@@ -1,0 +1,26 @@
+[package]
+name = "ds5-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+ds5-protocol = { path = "../ds5-protocol" }
+ds5-safety = { path = "../ds5-safety" }
+ds5-transport = { path = "../ds5-transport" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+] }
