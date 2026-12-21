@@ -61,14 +61,20 @@ impl RotatingDiagLog {
     }
 
     fn rotate(&self) -> Result<(), String> {
+        refuse_symlink_or_reparse(&self.path).map_err(|e| e.to_string())?;
         for idx in (1..MAX_ROTATIONS).rev() {
             let src = self.rotated_path(idx);
             let dst = self.rotated_path(idx + 1);
+            if refuse_symlink_or_reparse(&src).is_err() || refuse_symlink_or_reparse(&dst).is_err()
+            {
+                return Err("refused symlink/reparse point during log rotation".to_string());
+            }
             if src.exists() {
                 let _ = rename_with_retry(&src, &dst, 8);
             }
         }
         let dst1 = self.rotated_path(1);
+        refuse_symlink_or_reparse(&dst1).map_err(|e| e.to_string())?;
         let _ = rename_with_retry(&self.path, &dst1, 8);
         Ok(())
     }

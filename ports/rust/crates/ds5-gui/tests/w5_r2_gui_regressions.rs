@@ -176,15 +176,16 @@ fn w5_r2_pro_tabs_fit_narrow_860x600_without_horizontal_overflow() -> TestResult
         StudioTab::Overview,
     );
     harness.run_steps(2);
-    if let Some(btn) = harness.query_by_label("Pause") {
-        btn.click();
-        harness.run_steps(2);
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            rt.handle().snapshot().yield_state.paused,
-            "Clicking Pro topbar Pause must pause engine"
-        );
-    }
+    let pause_btn = harness
+        .query_by_label("Pause")
+        .ok_or("Pro topbar Pause button must exist in Overview tab")?;
+    pause_btn.click();
+    harness.run_steps(2);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        rt.handle().snapshot().yield_state.paused,
+        "Clicking Pro topbar Pause must pause engine"
+    );
 
     rt.stop();
     Ok(())

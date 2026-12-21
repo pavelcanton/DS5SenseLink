@@ -20,8 +20,11 @@ const BAND_LABELS: [&str; 16] = [
 #[derive(Default)]
 pub(crate) struct AudioViewState {
     haptics_draft: HapticsConfig,
+    last_synced_haptics: HapticsConfig,
     a2t_draft: AudioTriggerConfig,
+    last_synced_a2t: AudioTriggerConfig,
     mic_draft: MicDspConfig,
+    last_synced_mic: MicDspConfig,
     mic_status_msg: String,
     loopback_mode: ProcessLoopbackMode,
     initialized: bool,
@@ -36,12 +39,23 @@ impl AudioViewState {
         snap: &EngineSnapshot,
         engine: &EngineHandle,
     ) {
-        if !self.initialized {
+        // W5-1-F02: resync drafts whenever EngineSnapshot changes externally (Easy Preset,
+        // Config Backup Import, CLI) so toggling one control never clobbers live DSP state,
+        // while avoiding lagged snapshot snapback during an active slider drag.
+        let dragging = ui.ctx().dragged_id().is_some();
+        if !self.initialized || (!dragging && snap.settings.haptics != self.last_synced_haptics) {
             self.haptics_draft = snap.settings.haptics.clone();
-            self.a2t_draft = snap.a2t_config.clone();
-            self.mic_draft = snap.mic_dsp_config.clone();
-            self.initialized = true;
+            self.last_synced_haptics = snap.settings.haptics.clone();
         }
+        if !self.initialized || (!dragging && snap.a2t_config != self.last_synced_a2t) {
+            self.a2t_draft = snap.a2t_config.clone();
+            self.last_synced_a2t = snap.a2t_config.clone();
+        }
+        if !self.initialized || (!dragging && snap.mic_dsp_config != self.last_synced_mic) {
+            self.mic_draft = snap.mic_dsp_config.clone();
+            self.last_synced_mic = snap.mic_dsp_config.clone();
+        }
+        self.initialized = true;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if ui.available_width() >= 980.0 {

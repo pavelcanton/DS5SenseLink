@@ -18,9 +18,12 @@ use crate::theme::{Palette, card_frame, inner_frame, pill_badge};
 pub(crate) struct ServicesViewState {
     dsx_port: u16,
     dsx_ttl_draft: f64,
+    last_synced_dsx_ttl: f64,
     dsx_test_json: String,
     overlay_port: u16,
+    last_synced_overlay_port: u16,
     overlay_theme: String,
+    last_synced_ui_theme: String,
     overlay_layout: String,
     show_triggers: bool,
     show_haptics: bool,
@@ -38,10 +41,13 @@ impl Default for ServicesViewState {
         Self {
             dsx_port: 6969,
             dsx_ttl_draft: 5.0,
+            last_synced_dsx_ttl: 5.0,
             dsx_test_json: r#"{"instructions":[{"type":1,"parameters":[0,2,2,0,0,0,0,0,0,0,0]}]}"#
                 .into(),
             overlay_port: 8765,
+            last_synced_overlay_port: 8765,
             overlay_theme: "dark".into(),
+            last_synced_ui_theme: "dark".into(),
             overlay_layout: "full".into(),
             show_triggers: true,
             show_haptics: true,
@@ -63,11 +69,41 @@ impl ServicesViewState {
         } else {
             "dark".to_string()
         };
+        let ttl = settings.dsx_ttl_seconds.clamp(0.0, 3600.0);
         Self {
-            dsx_ttl_draft: settings.dsx_ttl_seconds.clamp(1.0, 30.0),
+            dsx_ttl_draft: ttl,
+            last_synced_dsx_ttl: ttl,
             overlay_port: settings.overlay_port,
-            overlay_theme: theme,
+            last_synced_overlay_port: settings.overlay_port,
+            overlay_theme: theme.clone(),
+            last_synced_ui_theme: theme,
             ..Self::default()
+        }
+    }
+
+    /// W5-1-F03: keep `dsx_ttl_draft`, `overlay_port`, and `overlay_theme` in sync when
+    /// `EngineSnapshot` changes externally (e.g. `ctl backup import` or `UpdateSettings`).
+    fn sync_from_snapshot(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
+        if ctx.dragged_id().is_some() {
+            return;
+        }
+        let snap_ttl = snap.settings.dsx_ttl_seconds.clamp(0.0, 3600.0);
+        if (snap_ttl - self.last_synced_dsx_ttl).abs() > 1e-6 {
+            self.dsx_ttl_draft = snap_ttl;
+            self.last_synced_dsx_ttl = snap_ttl;
+        }
+        if snap.settings.overlay_port != self.last_synced_overlay_port {
+            self.overlay_port = snap.settings.overlay_port;
+            self.last_synced_overlay_port = snap.settings.overlay_port;
+        }
+        let snap_theme = if snap.settings.ui_theme.eq_ignore_ascii_case("light") {
+            "light"
+        } else {
+            "dark"
+        };
+        if snap_theme != self.last_synced_ui_theme {
+            self.overlay_theme = snap_theme.to_string();
+            self.last_synced_ui_theme = snap_theme.to_string();
         }
     }
 
@@ -79,6 +115,7 @@ impl ServicesViewState {
         snap: &EngineSnapshot,
         engine: &EngineHandle,
     ) {
+        self.sync_from_snapshot(ui.ctx(), snap);
         egui::ScrollArea::vertical().show(ui, |ui| {
             card_frame(palette).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -214,9 +251,11 @@ impl ServicesViewState {
         ui: &mut Ui,
         palette: &Palette,
         lang: Lang,
+        snap: &EngineSnapshot,
         engine: &EngineHandle,
         overlay: &OverlayServerHandle,
     ) {
+        self.sync_from_snapshot(ui.ctx(), snap);
         if let Some(ref rx) = self.overlay_job_rx
             && let Ok(msg) = rx.try_recv()
         {

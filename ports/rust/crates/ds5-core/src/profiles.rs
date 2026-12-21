@@ -107,6 +107,111 @@ pub fn sanitize_profile_id(id: &str) -> Result<String, CoreError> {
     Ok(clean.to_string())
 }
 
+fn transliterate_cyrillic(ch: char) -> Option<&'static str> {
+    match ch {
+        'а' | 'А' => Some("a"),
+        'б' | 'Б' => Some("b"),
+        'в' | 'В' => Some("v"),
+        'г' | 'Г' => Some("g"),
+        'д' | 'Д' => Some("d"),
+        'е' | 'Е' | 'ё' | 'Ё' => Some("e"),
+        'ж' | 'Ж' => Some("zh"),
+        'з' | 'З' => Some("z"),
+        'и' | 'И' | 'й' | 'Й' => Some("i"),
+        'к' | 'К' => Some("k"),
+        'л' | 'Л' => Some("l"),
+        'м' | 'М' => Some("m"),
+        'н' | 'Н' => Some("n"),
+        'о' | 'О' => Some("o"),
+        'п' | 'П' => Some("p"),
+        'р' | 'Р' => Some("r"),
+        'с' | 'С' => Some("s"),
+        'т' | 'Т' => Some("t"),
+        'у' | 'У' => Some("u"),
+        'ф' | 'Ф' => Some("f"),
+        'х' | 'Х' => Some("kh"),
+        'ц' | 'Ц' => Some("ts"),
+        'ч' | 'Ч' => Some("ch"),
+        'ш' | 'Ш' => Some("sh"),
+        'щ' | 'Щ' => Some("shch"),
+        'ъ' | 'Ъ' | 'ь' | 'Ь' => Some(""),
+        'ы' | 'Ы' => Some("y"),
+        'э' | 'Э' => Some("e"),
+        'ю' | 'Ю' => Some("yu"),
+        'я' | 'Я' => Some("ya"),
+        _ => None,
+    }
+}
+
+fn fnv1a_64_hex8(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", (hash ^ (hash >> 32)) as u32)
+}
+
+/// Derive a valid, NTFS-safe, collision-free ASCII `profile_id` (`<= 48` chars) from any
+/// human profile display name (ASCII, Russian Cyrillic, or arbitrary Unicode) (W5-3-F01).
+pub fn derive_unique_profile_slug(raw_name: &str, existing_ids: &[String]) -> String {
+    let trimmed = raw_name.trim();
+    let mut raw_slug = String::new();
+    let mut last_sep = true;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            raw_slug.push(ch.to_ascii_lowercase());
+            last_sep = false;
+        } else if let Some(lat) = transliterate_cyrillic(ch) {
+            if !lat.is_empty() {
+                raw_slug.push_str(lat);
+                last_sep = false;
+            }
+        } else if !last_sep {
+            raw_slug.push('_');
+            last_sep = true;
+        }
+    }
+    let cleaned = raw_slug.trim_matches(['_', '-']);
+    let hash8 = fnv1a_64_hex8(trimmed);
+    let mut base = if cleaned.is_empty() || is_windows_reserved_filename(cleaned) {
+        format!("profile_{hash8}")
+    } else {
+        cleaned.chars().take(38).collect::<String>()
+    };
+    while base.ends_with(['_', '-']) {
+        base.pop();
+    }
+    if base.is_empty() || is_windows_reserved_filename(&base) {
+        base = format!("profile_{hash8}");
+    }
+
+    let is_taken = |cand: &str| -> bool {
+        existing_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(cand))
+    };
+
+    if !is_taken(&base) {
+        return base;
+    }
+    let stem_short: String = base.chars().take(38).collect();
+    let hashed = format!("{stem_short}_{hash8}");
+    if !is_taken(&hashed) {
+        return hashed;
+    }
+    for n in 2u32..=9999 {
+        let suffix = format!("_{n}");
+        let max_stem = 48usize.saturating_sub(suffix.len());
+        let prefix: String = base.chars().take(max_stem).collect();
+        let cand = format!("{prefix}{suffix}");
+        if !is_taken(&cand) {
+            return cand;
+        }
+    }
+    format!("profile_{hash8}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerConfig {
     #[serde(default)]
@@ -260,12 +365,14 @@ impl ProfileConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
         sanitize_profile_id(&self.id)?;
         if self.name.trim().is_empty()
-            || self.name.len() > 80
+            || self.name.chars().count() > 80
             || self.name.chars().any(|c| c.is_control())
         {
             return Err(CoreError::InvalidInput("invalid profile name".into()));
         }
-        if self.description.len() > 240 || self.description.chars().any(|c| c.is_control()) {
+        if self.description.chars().count() > 240
+            || self.description.chars().any(|c| c.is_control())
+        {
             return Err(CoreError::InvalidInput(
                 "invalid profile description".into(),
             ));

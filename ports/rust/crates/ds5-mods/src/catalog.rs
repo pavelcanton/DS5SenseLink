@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use ds5_safety::paths::{is_windows_reserved_filename, rename_with_retry};
+use ds5_safety::paths::{is_windows_reserved_filename, remove_file_with_retry, rename_with_retry};
 use ds5_safety::reparse::{ensure_safe_dir_all, refuse_symlink_or_reparse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -201,6 +201,33 @@ impl CatalogManager {
         self.buyers_guide.clone()
     }
 
+    /// Safely remove persisted upstream-synced catalog files (`games_catalog.json` /
+    /// `mods_catalog.json` and stale `.tmp` files) while refusing symlinks/reparse points and
+    /// preserving user-authored `user_games.json` / `user_mods.json` (W5-1-F01).
+    pub fn reset_synced_catalogs(user_catalogs_dir: &Path) -> Result<usize, ModsError> {
+        if fs::symlink_metadata(user_catalogs_dir).is_err() {
+            return Ok(0);
+        }
+        refuse_symlink_or_reparse(user_catalogs_dir)?;
+        let mut removed = 0usize;
+        for fname in [
+            "games_catalog.json",
+            "mods_catalog.json",
+            "games_catalog.json.tmp",
+            "mods_catalog.json.tmp",
+        ] {
+            let p = user_catalogs_dir.join(fname);
+            if fs::symlink_metadata(&p).is_ok() {
+                refuse_symlink_or_reparse(&p)?;
+                remove_file_with_retry(&p, 6).map_err(|e| ModsError::Io(e.to_string()))?;
+                if fname.ends_with(".json") {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// Validate that a user-provided mod entry does not collide case-insensitively with any
     /// bundled/synced curated mod ID and does not forge `trust == "verified"` (SEC-001).
     pub fn validate_user_mod_entry(
@@ -244,6 +271,7 @@ pub fn resolve_mod_page_url(entry: &ModCatalogEntry) -> Option<String> {
         let trimmed = raw.trim();
         if let Ok(parsed) = url::Url::parse(trimmed)
             && parsed.scheme() == "https"
+            && parsed.port().is_none()
             && parsed.username().is_empty()
             && parsed.password().is_none()
             && let Some(host) = parsed.host_str()
@@ -256,6 +284,18 @@ pub fn resolve_mod_page_url(entry: &ModCatalogEntry) -> Option<String> {
         }
     }
     resolve_repo_page_url(entry.repo.as_deref()?)
+}
+
+fn is_safe_github_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('.')
+        && !seg.ends_with('.')
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Derive a safe HTTPS mod page URL from a raw repo string (`owner/repo`, `nexus:<game>/<id>`,
@@ -286,14 +326,8 @@ pub fn resolve_repo_page_url(raw_repo: &str) -> Option<String> {
     let owner = parts.next()?.trim();
     let name = parts.next()?.trim();
     if parts.next().is_none()
-        && !owner.is_empty()
-        && !name.is_empty()
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && is_safe_github_repo_segment(owner)
+        && is_safe_github_repo_segment(name)
     {
         return Some(format!("https://github.com/{owner}/{name}/releases"));
     }

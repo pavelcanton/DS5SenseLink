@@ -139,6 +139,35 @@ fn network_loopback_port_3240_and_ssrf_global_ip() -> TestResult {
     assert!(validate_https_allowlist_url(&over_2049, prefixes).is_err());
     assert!(validate_https_allowlist_url("https://1.1.1.1/a", &["https://1.1.1.1/"]).is_ok());
     assert!(validate_https_allowlist_url("https://127.0.0.1/a", &["https://127.0.0.1/"]).is_err());
+    // W5-4-F02: prefix without trailing slash must enforce authority/path boundary
+    assert!(
+        validate_https_allowlist_url(
+            "https://api.github.com.evil.example/repos/a/b",
+            &["https://api.github.com"]
+        )
+        .is_err()
+    );
+    assert!(
+        validate_https_allowlist_url(
+            "https://api.github.com:8443/repos/a/b",
+            &["https://api.github.com"]
+        )
+        .is_err()
+    );
+    assert!(
+        validate_https_allowlist_url(
+            "https://api.github.com/repos_evil/a/b",
+            &["https://api.github.com/repos"]
+        )
+        .is_err()
+    );
+    assert!(
+        validate_https_allowlist_url(
+            "https://api.github.com/repos/a/b",
+            &["https://api.github.com"]
+        )
+        .is_ok()
+    );
     Ok(())
 }
 

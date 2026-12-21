@@ -43,7 +43,7 @@ pub use health_bench::{
 pub use pnp_runtime::{WiretapEntry, coerce_mute_led};
 pub use profiles::{
     DeckAction, DeckOverrides, ProfileConfig, ProfileOrigin, ProfileStore, TriggerConfig,
-    sanitize_profile_id,
+    derive_unique_profile_slug, sanitize_profile_id,
 };
 pub use snapshot::{EngineCommand, EngineSnapshot};
 pub use trigger_fx::{

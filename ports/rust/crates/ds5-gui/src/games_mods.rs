@@ -254,18 +254,35 @@ impl GamesModsState {
                         if ui
                             .add_enabled(!busy, egui::Button::new("Reset Bundled"))
                             .clicked()
-                            && let Ok(mgr) = CatalogManager::load_bundled(None)
                         {
-                            self.games = mgr.games_snapshot();
-                            self.mods = mgr.mods_snapshot();
-                            let entries = self
-                                .games
-                                .iter()
-                                .cloned()
-                                .map(catalog_game_to_engine)
-                                .collect();
-                            let _ = engine.send(EngineCommand::ReloadGameCatalog { entries });
-                            self.status_msg = "Restored bundled Games & Mods catalogs".into();
+                            let reset_res = resolve_user_data_dir(false)
+                                .map_err(|e| e.to_string())
+                                .and_then(|dir| {
+                                    let cat_dir = dir.join("catalogs");
+                                    CatalogManager::reset_synced_catalogs(&cat_dir)
+                                        .map_err(|e| e.to_string())?;
+                                    CatalogManager::load_bundled(Some(&cat_dir))
+                                        .map_err(|e| e.to_string())
+                                });
+                            match reset_res {
+                                Ok(mgr) => {
+                                    self.games = mgr.games_snapshot();
+                                    self.mods = mgr.mods_snapshot();
+                                    let entries = self
+                                        .games
+                                        .iter()
+                                        .cloned()
+                                        .map(catalog_game_to_engine)
+                                        .collect();
+                                    let _ = engine.send(EngineCommand::ReloadGameCatalog { entries });
+                                    self.status_msg =
+                                        "Restored bundled Games & Mods catalogs".into();
+                                }
+                                Err(e) => {
+                                    self.status_msg =
+                                        format!("Catalog reset error: {}", scrub_pii(&e));
+                                }
+                            }
                         }
                     });
                 });
@@ -357,40 +374,45 @@ impl GamesModsState {
                     for prof in &snap.profiles {
                         let active = snap.selected_profile_id == prof.id;
                         inner_frame(palette).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&prof.name);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if prof.id != "default"
-                                            && ui.small_button("Delete").clicked()
-                                        {
-                                            let _ = engine.send(EngineCommand::DeleteProfile {
-                                                profile_id: prof.id.clone(),
-                                                reply: None,
-                                            });
-                                        }
-                                        if active {
-                                            pill_badge(
-                                                ui,
-                                                palette.ok.gamma_multiply(0.18),
-                                                palette.ok,
-                                                "ACTIVE",
-                                            );
-                                        } else if ui.small_button("Activate").clicked() {
-                                            let _ = engine.send(EngineCommand::SelectProfile {
-                                                profile_id: prof.id.clone(),
-                                                reply: None,
-                                            });
-                                        }
-                                    },
+                            // W5-3-F02: keep wrapped title and action controls on separate rows
+                            // so long RU/EN profile names (up to 80 chars) never collide with buttons.
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&prof.name).strong()).wrap(),
                                 );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if active {
+                                        pill_badge(
+                                            ui,
+                                            palette.ok.gamma_multiply(0.18),
+                                            palette.ok,
+                                            "ACTIVE",
+                                        );
+                                    } else if ui.small_button("Activate").clicked() {
+                                        let _ = engine.send(EngineCommand::SelectProfile {
+                                            profile_id: prof.id.clone(),
+                                            reply: None,
+                                        });
+                                    }
+                                    if prof.id != "default" && ui.small_button("Delete").clicked() {
+                                        let _ = engine.send(EngineCommand::DeleteProfile {
+                                            profile_id: prof.id.clone(),
+                                            reply: None,
+                                        });
+                                    }
+                                });
+                                if !prof.description.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&prof.description)
+                                                .color(palette.text_muted)
+                                                .size(11.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             });
-                            ui.label(
-                                RichText::new(&prof.description)
-                                    .color(palette.text_muted)
-                                    .size(11.0),
-                            );
                         });
                         ui.add_space(4.0);
                     }
@@ -413,16 +435,9 @@ impl GamesModsState {
                             .find(|p| p.id == snap.selected_profile_id)
                             .cloned()
                     {
-                        let slug: String = raw
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .collect();
+                        let existing_ids: Vec<String> =
+                            snap.profiles.iter().map(|p| p.id.clone()).collect();
+                        let slug = ds5_core::derive_unique_profile_slug(raw, &existing_ids);
                         base.id = slug.clone();
                         base.name = raw.to_string();
                         match engine.request(|reply| EngineCommand::SaveProfile {
@@ -433,7 +448,10 @@ impl GamesModsState {
                                 self.status_msg = format!("Saved profile '{slug}'");
                                 self.new_profile_name.clear();
                             }
-                            Err(e) => self.status_msg = format!("Save profile error: {e}"),
+                            Err(e) => {
+                                self.status_msg =
+                                    format!("Save profile error: {}", scrub_pii(&e.to_string()));
+                            }
                         }
                     }
                 }
@@ -487,29 +505,32 @@ impl GamesModsState {
                             || g.category.to_ascii_lowercase().contains(&q)
                     }) {
                         inner_frame(palette).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&g.title);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        pill_badge(
-                                            ui,
-                                            palette.accent_blue.gamma_multiply(0.16),
-                                            palette.accent_cyan,
-                                            &g.passthrough_mode,
-                                        );
-                                    },
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&g.title).strong()).wrap(),
                                 );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    pill_badge(
+                                        ui,
+                                        palette.accent_blue.gamma_multiply(0.16),
+                                        palette.accent_cyan,
+                                        &g.passthrough_mode,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} · profile: {}",
+                                                g.exe_names.join(", "),
+                                                g.profile_id
+                                            ))
+                                            .color(palette.text_muted)
+                                            .size(10.5),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                             });
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · profile: {}",
-                                    g.exe_names.join(", "),
-                                    g.profile_id
-                                ))
-                                .color(palette.text_muted)
-                                .size(10.5),
-                            );
                         });
                         ui.add_space(4.0);
                     }
@@ -579,45 +600,48 @@ impl GamesModsState {
                             || m.id.to_ascii_lowercase().contains(&q)
                     }) {
                         inner_frame(palette).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(&m.name);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if m.pinned_sha256.is_some() && !m.requires_manual_exec {
-                                            if ui
-                                                .add_enabled(!busy, egui::Button::new("Download").small())
-                                                .clicked()
-                                            {
-                                                download_entry = Some(m.clone());
-                                            }
-                                            pill_badge(
-                                                ui,
-                                                palette.ok.gamma_multiply(0.18),
-                                                palette.ok,
-                                                "SHA-256 OK",
-                                            );
-                                        } else {
-                                            pill_badge(
-                                                ui,
-                                                palette.warn.gamma_multiply(0.18),
-                                                palette.warn,
-                                                "Manual",
-                                            );
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&m.name).strong()).wrap(),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if m.pinned_sha256.is_some() && !m.requires_manual_exec {
+                                        pill_badge(
+                                            ui,
+                                            palette.ok.gamma_multiply(0.18),
+                                            palette.ok,
+                                            "SHA-256 OK",
+                                        );
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("Download").small())
+                                            .clicked()
+                                        {
+                                            download_entry = Some(m.clone());
                                         }
-                                    },
+                                    } else {
+                                        pill_badge(
+                                            ui,
+                                            palette.warn.gamma_multiply(0.18),
+                                            palette.warn,
+                                            "Manual",
+                                        );
+                                    }
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} · {} · games: {}",
+                                            m.version,
+                                            m.bridge_mode,
+                                            m.games.join(", ")
+                                        ))
+                                        .color(palette.text_muted)
+                                        .size(10.5),
+                                    )
+                                    .wrap(),
                                 );
                             });
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} · games: {}",
-                                    m.version,
-                                    m.bridge_mode,
-                                    m.games.join(", ")
-                                ))
-                                .color(palette.text_muted)
-                                .size(10.5),
-                            );
                         });
                         ui.add_space(4.0);
                     }

@@ -139,7 +139,7 @@ pub(crate) fn apply_backup_profiles(
             parsed_profiles.iter().map(|p| p.id.as_str()).collect();
         for existing_id in profiles.disk_profile_ids() {
             if !incoming_ids.contains(existing_id.as_str()) {
-                let _ = profiles.delete(&existing_id);
+                profiles.delete(&existing_id)?;
             }
         }
     }

@@ -604,6 +604,33 @@ impl EngineActor {
         }
     }
 
+    /// Synchronize all runtime subsystem side effects from `self.settings` (single source of truth
+    /// shared by `UpdateSettings`, `apply_config_backup_tx`, and rollback — prevents config drift).
+    fn apply_settings_side_effects(&mut self) {
+        self.power.set_config(
+            self.settings.power_guardian_enabled,
+            self.settings.power_idle_dim_s,
+            self.settings.power_idle_disarm_s,
+        );
+        self.yield_ctrl
+            .set_direct_hid_yield_games(self.settings.direct_hid_yield_games.clone());
+        let _ = self.haptics.update_config(self.settings.haptics.clone());
+        let _ = self
+            .dsx_server
+            .set_ttl_seconds(self.settings.dsx_ttl_seconds);
+        self.dsu_server.set_filter_config(ImuFilterConfig {
+            drift_calibration: self.settings.dsu_drift_calibration,
+            one_euro_filter: self.settings.dsu_one_euro_filter,
+            activation_gate: self.settings.dsu_gyro_activation_gate,
+            gyro_deadzone_dps: self.settings.dsu_gyro_deadzone_dps,
+            // Per-slot tare bias is already stored inside DsuServer slot 0 (never double-subtract!).
+            gyro_tare_bias_dps: [0.0; 3],
+        });
+        self.overlay_port = self.settings.overlay_port;
+        self.mic_dsp_telemetry =
+            evaluate_mic_dsp_config(&self.settings.mic_dsp).unwrap_or_default();
+    }
+
     fn apply_config_backup_tx(
         &mut self,
         json: &str,
@@ -633,18 +660,10 @@ impl EngineActor {
         let apply_res = (|| -> Result<(), CoreError> {
             self.haptics
                 .update_config(backup.settings.haptics.clone())?;
-            self.yield_ctrl
-                .set_direct_hid_yield_games(backup.settings.direct_hid_yield_games.clone());
             self.dsx_server
                 .set_ttl_seconds(backup.settings.dsx_ttl_seconds)?;
-            self.dsu_server.set_filter_config(ImuFilterConfig {
-                drift_calibration: backup.settings.dsu_drift_calibration,
-                one_euro_filter: backup.settings.dsu_one_euro_filter,
-                activation_gate: backup.settings.dsu_gyro_activation_gate,
-                gyro_deadzone_dps: backup.settings.dsu_gyro_deadzone_dps,
-                gyro_tare_bias_dps: [0.0; 3],
-            });
             self.settings = backup.settings;
+            self.apply_settings_side_effects();
             self.persist_settings_strict()?;
 
             let easy_out = self.easy.set_state(backup.easy_mode)?;
@@ -676,21 +695,8 @@ impl EngineActor {
         })();
 
         if let Err(err) = apply_res {
-            let _ = self.haptics.update_config(prev_settings.haptics.clone());
-            self.yield_ctrl
-                .set_direct_hid_yield_games(prev_settings.direct_hid_yield_games.clone());
-            let _ = self
-                .dsx_server
-                .set_ttl_seconds(prev_settings.dsx_ttl_seconds);
-            self.dsu_server.set_filter_config(ImuFilterConfig {
-                drift_calibration: prev_settings.dsu_drift_calibration,
-                one_euro_filter: prev_settings.dsu_one_euro_filter,
-                activation_gate: prev_settings.dsu_gyro_activation_gate,
-                gyro_deadzone_dps: prev_settings.dsu_gyro_deadzone_dps,
-                // Per-slot tare bias is already stored inside DsuServer slot 0 (never double-subtract!).
-                gyro_tare_bias_dps: [0.0; 3],
-            });
             self.settings = prev_settings;
+            self.apply_settings_side_effects();
             let settings_ok = self.persist_settings_strict().is_ok();
             let easy_ok = match self.easy.set_state(prev_easy) {
                 Ok(prev_out) if prev_out.preset == EasyPresetId::Auto => {
@@ -702,10 +708,11 @@ impl EngineActor {
                 Err(_) => false,
             };
             let chains_ok = self.auto_chains.replace_all(prev_chains).is_ok();
-            restore_profiles_verbatim(&mut self.profiles, &prev_raw_profiles);
+            let profiles_ok = restore_profiles_verbatim(&mut self.profiles, &prev_raw_profiles);
             if settings_ok
                 && easy_ok
                 && chains_ok
+                && profiles_ok
                 && let Some(ref dir) = self.data_dir
             {
                 clear_backup_journal(dir);
@@ -948,6 +955,9 @@ impl EngineActor {
                             let _ = self.haptics.update_config(prev);
                         })
                     });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -962,6 +972,9 @@ impl EngineActor {
                     self.mic_dsp_telemetry = telem;
                     Ok(telem)
                 });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -988,15 +1001,20 @@ impl EngineActor {
             }
             EngineCommand::UpdateAudioTriggerConfig { config, reply } => {
                 let res = self.a2t.set_config(config);
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::UpdateDetentsConfig { config } => {
                 self.detents.reconfigure(config);
+                self.tick(true);
             }
             EngineCommand::UpdateReactiveConfig { config } => {
                 self.reactive.reconfigure(config);
+                self.tick(true);
             }
             EngineCommand::SetLedMode { mode, rgb } => {
                 self.led_fx.set_mode(mode, rgb);
@@ -1226,6 +1244,7 @@ impl EngineActor {
                 {
                     self.settings.dsx_ttl_seconds = ttl_seconds;
                     self.persist_settings();
+                    self.tick(true);
                 }
             }
             EngineCommand::SendDsxTestPacket { packet_json, reply } => {
@@ -1332,27 +1351,12 @@ impl EngineActor {
                         self.settings = prev;
                         return Err(err);
                     }
-                    self.power.set_config(
-                        self.settings.power_guardian_enabled,
-                        self.settings.power_idle_dim_s,
-                        self.settings.power_idle_disarm_s,
-                    );
-                    self.yield_ctrl
-                        .set_direct_hid_yield_games(self.settings.direct_hid_yield_games.clone());
-                    let _ = self.haptics.update_config(self.settings.haptics.clone());
-                    let _ = self
-                        .dsx_server
-                        .set_ttl_seconds(self.settings.dsx_ttl_seconds);
-                    self.dsu_server.set_filter_config(ImuFilterConfig {
-                        drift_calibration: self.settings.dsu_drift_calibration,
-                        one_euro_filter: self.settings.dsu_one_euro_filter,
-                        activation_gate: self.settings.dsu_gyro_activation_gate,
-                        gyro_deadzone_dps: self.settings.dsu_gyro_deadzone_dps,
-                        gyro_tare_bias_dps: [0.0; 3],
-                    });
-                    self.overlay_port = self.settings.overlay_port;
+                    self.apply_settings_side_effects();
                     Ok(())
                 });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }

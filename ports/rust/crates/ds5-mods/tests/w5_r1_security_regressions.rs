@@ -128,3 +128,69 @@ fn w5_r1_scanners_reject_unc_and_device_paths_before_fs_probe() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn w5_4_f01_mod_page_and_repo_urls_reject_non_443_ports_and_dot_segments() -> TestResult {
+    use ds5_mods::catalog::{resolve_mod_page_url, resolve_repo_page_url};
+
+    let mut bad_port_3240 = sample_entry(
+        "bad_port_3240",
+        "custom",
+        None,
+        Some("https://github.com:3240/owner/repo"),
+    );
+    bad_port_3240.repo = None;
+    assert!(
+        resolve_mod_page_url(&bad_port_3240).is_none(),
+        "resolve_mod_page_url must reject explicit port 3240"
+    );
+
+    let mut bad_port_8443 = sample_entry(
+        "bad_port_8443",
+        "custom",
+        None,
+        Some("https://github.com:8443/owner/repo"),
+    );
+    bad_port_8443.repo = None;
+    assert!(
+        resolve_mod_page_url(&bad_port_8443).is_none(),
+        "resolve_mod_page_url must reject explicit non-443 port"
+    );
+
+    for bad_repo in ["../evil", "owner/..", "./repo", "owner/.", ".hidden/repo", "owner/repo."] {
+        assert!(
+            resolve_repo_page_url(bad_repo).is_none(),
+            "resolve_repo_page_url must reject dot-segment repo '{bad_repo}'"
+        );
+    }
+    assert_eq!(
+        resolve_repo_page_url("owner/repo.rs").as_deref(),
+        Some("https://github.com/owner/repo.rs/releases")
+    );
+    Ok(())
+}
+
+#[test]
+fn w5_1_f01_reset_synced_catalogs_deletes_synced_files_and_preserves_user_overlays() -> TestResult {
+    use ds5_mods::catalog::CatalogManager;
+
+    let tmp = tempfile::tempdir()?;
+    let cat_dir = tmp.path().join("catalogs");
+    std::fs::create_dir_all(&cat_dir)?;
+    std::fs::write(cat_dir.join("games_catalog.json"), "[]")?;
+    std::fs::write(cat_dir.join("mods_catalog.json"), "[]")?;
+    std::fs::write(cat_dir.join("games_catalog.json.tmp"), "[]")?;
+    std::fs::write(cat_dir.join("mods_catalog.json.tmp"), "[]")?;
+    std::fs::write(cat_dir.join("user_games.json"), "[]")?;
+    std::fs::write(cat_dir.join("user_mods.json"), "[]")?;
+
+    let removed = CatalogManager::reset_synced_catalogs(&cat_dir)?;
+    assert_eq!(removed, 2);
+    assert!(!cat_dir.join("games_catalog.json").exists());
+    assert!(!cat_dir.join("mods_catalog.json").exists());
+    assert!(!cat_dir.join("games_catalog.json.tmp").exists());
+    assert!(!cat_dir.join("mods_catalog.json.tmp").exists());
+    assert!(cat_dir.join("user_games.json").is_file());
+    assert!(cat_dir.join("user_mods.json").is_file());
+    Ok(())
+}

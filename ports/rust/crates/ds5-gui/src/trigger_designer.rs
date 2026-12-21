@@ -27,7 +27,9 @@ pub(crate) struct TriggerDesignerState {
     rec_name: String,
     rec_json_buf: String,
     detents_draft: TriggerDetentsConfig,
+    last_synced_detents: TriggerDetentsConfig,
     reactive_draft: ReactiveTriggerConfig,
+    last_synced_reactive: ReactiveTriggerConfig,
     fx_initialized: bool,
     ab_left: String,
     ab_right: String,
@@ -48,7 +50,9 @@ impl Default for TriggerDesignerState {
             rec_name: "lab_session".into(),
             rec_json_buf: String::new(),
             detents_draft: TriggerDetentsConfig::default(),
+            last_synced_detents: TriggerDetentsConfig::default(),
             reactive_draft: ReactiveTriggerConfig::default(),
+            last_synced_reactive: ReactiveTriggerConfig::default(),
             fx_initialized: false,
             ab_left: "off".into(),
             ab_right: "heavy_rifle".into(),
@@ -100,11 +104,16 @@ impl TriggerDesignerState {
         snap: &EngineSnapshot,
         engine: &EngineHandle,
     ) {
-        if !self.fx_initialized {
+        let dragging = ui.ctx().dragged_id().is_some();
+        if !self.fx_initialized || (!dragging && snap.detents_config != self.last_synced_detents) {
             self.detents_draft = snap.detents_config.clone();
-            self.reactive_draft = snap.reactive_config.clone();
-            self.fx_initialized = true;
+            self.last_synced_detents = snap.detents_config.clone();
         }
+        if !self.fx_initialized || (!dragging && snap.reactive_config != self.last_synced_reactive) {
+            self.reactive_draft = snap.reactive_config.clone();
+            self.last_synced_reactive = snap.reactive_config.clone();
+        }
+        self.fx_initialized = true;
         egui::ScrollArea::vertical().show(ui, |ui| {
             let wide = ui.available_width() >= 980.0;
             if wide {

@@ -211,6 +211,9 @@ impl StudioApp {
     ) {
         self.theme = theme;
         self.theme.apply(ctx);
+        if self.lang != lang {
+            self.status_toast = None;
+        }
         self.lang = lang;
         self.ui_mode = ui_mode;
         self.active_tab = tab;
@@ -295,6 +298,7 @@ impl StudioApp {
                         // Instant RU / EN toggle
                         if ui.small_button(self.lang.code().to_uppercase()).clicked() {
                             self.lang = self.lang.toggle();
+                            self.status_toast = None;
                             let mut next = snap.settings.clone();
                             next.language = self.lang.code().to_string();
                             let _ = self.engine.send(EngineCommand::UpdateSettings {
@@ -603,6 +607,7 @@ impl StudioApp {
                                 ui,
                                 &palette,
                                 self.lang,
+                                &snap,
                                 &self.engine,
                                 &self.overlay,
                             );
@@ -736,16 +741,16 @@ fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
         || prev.active_source != next.active_source
         || prev.active_label != next.active_label
         || prev.selected_profile_id != next.selected_profile_id
-        || prev.profiles.len() != next.profiles.len()
+        || prev.profiles != next.profiles
         || prev.lightbar_rgb != next.lightbar_rgb
         || prev.led_mode != next.led_mode
         || prev.easy_mode != next.easy_mode
-        || prev.settings.ui_mode != next.settings.ui_mode
-        || prev.settings.ui_theme != next.settings.ui_theme
-        || prev.settings.language != next.settings.language
-        || prev.settings.couch_control_enabled != next.settings.couch_control_enabled
+        || prev.settings != next.settings
         || prev.haptics_status.running != next.haptics_status.running
         || prev.haptics_status.frames_processed != next.haptics_status.frames_processed
+        || prev.a2t_config != next.a2t_config
+        || prev.detents_config != next.detents_config
+        || prev.reactive_config != next.reactive_config
         || prev.mic_dsp_config != next.mic_dsp_config
         || prev.mic_dsp_telemetry != next.mic_dsp_telemetry
         || prev.dsu_running != next.dsu_running

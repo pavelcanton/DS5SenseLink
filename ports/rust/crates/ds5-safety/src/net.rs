@@ -183,7 +183,18 @@ pub fn validate_https_allowlist_url(
     {
         return Err(SafetyError::NonGlobalIp(host.to_string()));
     }
-    if !allowed_prefixes.iter().any(|pref| url.starts_with(pref)) {
+    let allowed = allowed_prefixes.iter().any(|pref| {
+        if let Some(rest) = url.strip_prefix(pref) {
+            pref.ends_with('/')
+                || rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#')
+        } else {
+            false
+        }
+    });
+    if !allowed {
         return Err(SafetyError::UnsafeUrl(
             "URL host/prefix is not allowlisted".into(),
         ));
