@@ -463,7 +463,13 @@ impl ModInstaller {
     /// Uninstall with optional `force` override when post-update file drift is detected (BUG-012).
     pub fn uninstall_tx_with_options(&self, tx_id: &str, force: bool) -> Result<(), ModsError> {
         let _guard = self.tx_lock.lock().unwrap_or_else(|p| p.into_inner());
-        if tx_id.is_empty() || tx_id.contains('/') || tx_id.contains('\\') || tx_id.contains("..") {
+        if tx_id.is_empty()
+            || tx_id == "."
+            || tx_id.contains('/')
+            || tx_id.contains('\\')
+            || tx_id.contains(':')
+            || tx_id.contains("..")
+        {
             return Err(ModsError::ModHub("invalid tx_id".into()));
         }
         let tx_dir = self.backups_root.join(tx_id);
@@ -736,7 +742,7 @@ fn rollback_files(
             if let Some(parent) = target.parent() {
                 ensure_safe_dir_all(parent)?;
             }
-            fs::copy(&bak, &target).map_err(|e| ModsError::Io(e.to_string()))?;
+            copy_file_atomic_fsync(&bak, &target)?;
         }
     }
     Ok(())

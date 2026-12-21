@@ -231,6 +231,13 @@ pub fn validate_user_data_dir(path: &Path) -> Result<PathBuf, SafetyError> {
             "protected OS directory refused".into(),
         ));
     }
+    if is_protected_user_dot_dir_except_app(path)
+        || is_protected_user_dot_dir_except_app(&long_path)
+    {
+        return Err(SafetyError::UnsafePath(
+            "sensitive user dot-directory refused".into(),
+        ));
+    }
     if is_symlink_or_reparse_point(path)
         || has_reparse_component(path)
         || is_symlink_or_reparse_point(&long_path)
@@ -270,7 +277,7 @@ pub fn resolve_user_data_dir(create: bool) -> Result<PathBuf, SafetyError> {
     Ok(validated)
 }
 
-fn is_user_dot_segments(segs: &[String]) -> bool {
+fn is_user_dot_segments(segs: &[String], allow_app_dot_dir: bool) -> bool {
     for var in ["USERPROFILE", "HOME"] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
@@ -288,6 +295,9 @@ fn is_user_dot_segments(segs: &[String]) -> bool {
                     && segs.starts_with(&home_segs)
                     && segs[home_segs.len()].starts_with('.')
                 {
+                    if allow_app_dot_dir && segs[home_segs.len()] == ".dualsense_bridge" {
+                        continue;
+                    }
                     return true;
                 }
             }
@@ -296,15 +306,23 @@ fn is_user_dot_segments(segs: &[String]) -> bool {
     false
 }
 
+fn is_protected_user_dot_dir_except_app(path: &Path) -> bool {
+    if is_user_dot_segments(&normalized_lower_segments(path), true) {
+        return true;
+    }
+    let long_path = resolve_longest_long_path(path);
+    long_path != path && is_user_dot_segments(&normalized_lower_segments(&long_path), true)
+}
+
 /// Returns `true` if `path` resides inside any top-level dot-directory directly under
 /// `%USERPROFILE%` or `%HOME%` (e.g. `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`,
 /// `.config`, `.gemini`, `.cargo`), including via Windows 8.3 short aliases — SEC-006.
 pub fn is_protected_user_dot_dir(path: &Path) -> bool {
-    if is_user_dot_segments(&normalized_lower_segments(path)) {
+    if is_user_dot_segments(&normalized_lower_segments(path), false) {
         return true;
     }
     let long_path = resolve_longest_long_path(path);
-    long_path != path && is_user_dot_segments(&normalized_lower_segments(&long_path))
+    long_path != path && is_user_dot_segments(&normalized_lower_segments(&long_path), false)
 }
 
 fn default_local_app_data_dir() -> Result<PathBuf, SafetyError> {

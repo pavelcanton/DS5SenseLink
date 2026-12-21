@@ -317,7 +317,7 @@ impl StudioApp {
                                 reply: None,
                             });
                         }
-                        // Pro-only Panic Reset in topbar (QW-UI-03: Simple mode has its single Panic CTA in Hero)
+                        // Pro-only Panic Reset + Pause/Resume in topbar (QW-UI-03: Simple mode keeps single Panic CTA in Hero)
                         if self.ui_mode == UiMode::Pro {
                             let panic_btn = egui::Button::new(
                                 RichText::new(Tr::PanicReset.get(self.lang))
@@ -330,6 +330,16 @@ impl StudioApp {
                                 let _ = self
                                     .engine
                                     .send(EngineCommand::DisarmTriggers { reply: None });
+                            }
+                            let pause_lbl = if snap.yield_state.paused {
+                                Tr::Resume.get(self.lang)
+                            } else {
+                                Tr::Pause.get(self.lang)
+                            };
+                            if ui.small_button(pause_lbl).clicked() {
+                                let _ = self.engine.send(EngineCommand::SetManualPause {
+                                    paused: !snap.yield_state.paused,
+                                });
                             }
                         }
                         // Segmented Simple / Pro pill toggle (WCAG >= 4.5:1 instant swap, UX-007)
@@ -373,33 +383,28 @@ impl StudioApp {
                     });
                 }
 
-                // Pro Mode 9-tab horizontal scroll strip matching docs/screenshots (UX-008)
+                // Pro Mode 9-tab bar: single row at >=1100px, wraps cleanly on narrow 860/960px viewports (W5-3-F03)
                 if self.ui_mode == UiMode::Pro {
                     ui.add_space(5.0);
-                    egui::ScrollArea::horizontal()
-                        .id_salt("pro_tabs_strip")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for (tab, tr_key) in [
-                                    (StudioTab::Overview, Tr::TabOverview),
-                                    (StudioTab::Triggers, Tr::TabTriggers),
-                                    (StudioTab::Audio, Tr::TabAudio),
-                                    (StudioTab::Telemetry, Tr::TabTelemetry),
-                                    (StudioTab::GamesProfiles, Tr::TabGamesProfiles),
-                                    (StudioTab::ModHub, Tr::TabModHub),
-                                    (StudioTab::Dsx, Tr::TabDsx),
-                                    (StudioTab::OverlayGuide, Tr::TabOverlayGuide),
-                                    (StudioTab::DoctorHealth, Tr::TabDoctorHealth),
-                                ] {
-                                    let active = self.active_tab == tab;
-                                    let btn =
-                                        mode_segment_btn(palette, active, tr_key.get(self.lang));
-                                    if ui.add(btn).clicked() {
-                                        self.active_tab = tab;
-                                    }
-                                }
-                            });
-                        });
+                    ui.horizontal_wrapped(|ui| {
+                        for (tab, tr_key) in [
+                            (StudioTab::Overview, Tr::TabOverview),
+                            (StudioTab::Triggers, Tr::TabTriggers),
+                            (StudioTab::Audio, Tr::TabAudio),
+                            (StudioTab::Telemetry, Tr::TabTelemetry),
+                            (StudioTab::GamesProfiles, Tr::TabGamesProfiles),
+                            (StudioTab::ModHub, Tr::TabModHub),
+                            (StudioTab::Dsx, Tr::TabDsx),
+                            (StudioTab::OverlayGuide, Tr::TabOverlayGuide),
+                            (StudioTab::DoctorHealth, Tr::TabDoctorHealth),
+                        ] {
+                            let active = self.active_tab == tab;
+                            let btn = mode_segment_btn(palette, active, tr_key.get(self.lang));
+                            if ui.add(btn).clicked() {
+                                self.active_tab = tab;
+                            }
+                        }
+                    });
                 }
             });
     }
@@ -709,15 +714,16 @@ fn draw_pro_status_pills(
             snap.active_source.as_str()
         ),
     );
+    let bat_val = if snap.connected {
+        format!("{}%", snap.input.battery_percent)
+    } else {
+        "—".to_string()
+    };
     theme::pill_badge(
         ui,
         palette.bg_elevated,
         palette.text_primary,
-        &format!(
-            "{}: {}%",
-            Tr::Battery.get(lang),
-            snap.input.battery_percent
-        ),
+        &format!("{}: {}", Tr::Battery.get(lang), bat_val),
     );
 }
 
@@ -740,6 +746,8 @@ fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
         || prev.settings.couch_control_enabled != next.settings.couch_control_enabled
         || prev.haptics_status.running != next.haptics_status.running
         || prev.haptics_status.frames_processed != next.haptics_status.frames_processed
+        || prev.mic_dsp_config != next.mic_dsp_config
+        || prev.mic_dsp_telemetry != next.mic_dsp_telemetry
         || prev.dsu_running != next.dsu_running
         || prev.dsu_clients != next.dsu_clients
         || prev.dsx_running != next.dsx_running

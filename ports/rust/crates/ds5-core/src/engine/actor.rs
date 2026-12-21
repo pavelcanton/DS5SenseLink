@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ds5_audio::live_worker::{MockCaptureSource, MockUsbSink};
 use ds5_audio::{
-    AudioEndpointController, BtHapticsSink, LiveHapticsWorker, LiveSinkMode,
+    AudioEndpointController, BtHapticsSink, LiveHapticsWorker, LiveSinkMode, MicDspTelemetry,
     MockAudioEndpointController, ProcessLoopbackMode,
 };
 use ds5_mods::{DsxUdpServer, decode_dsx_packet};
@@ -19,7 +19,7 @@ use ds5_protocol::calibration::{ImuCalibration, calibrate_input_state, parse_fea
 use ds5_protocol::constants::AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS;
 use ds5_protocol::hardware::decode_edge_telemetry;
 use ds5_protocol::reports::{InputState, OutputCommand};
-use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
+use ds5_protocol::triggers::TriggerEffect;
 use ds5_safety::pii::scrub_pii;
 use ds5_telemetry::{
     DSU_DEFAULT_PORT, DsuServer, ImuFilterConfig, MahonyAhrs, TelemetryFrame, TelemetryManager,
@@ -53,8 +53,9 @@ use crate::engine::gyro_tare::{GyroTareCollector, TareStepOutcome, device_tare_k
 use crate::engine::helpers::{
     InitSnapshotParts, PowerLedContext, TransportBtSink, apply_power_and_led_overrides,
     build_disarm_output_command, build_dsx_callbacks, build_initial_snapshot,
-    build_telemetry_callback, decode_recipe_to_output, format_tx_hex, input_meaningfully_changed,
-    load_or_quarantine_settings, sweep_startup_tmp_files,
+    build_telemetry_callback, decode_recipe_to_output, evaluate_mic_dsp_config, format_tx_hex,
+    input_meaningfully_changed, load_or_quarantine_settings, push_tx_wiretap,
+    sweep_startup_tmp_files,
 };
 use crate::error::CoreError;
 use crate::hardware_deck::{DeckOverrideEvaluator, DeckOverrideOutcome, HardwareDeck};
@@ -100,6 +101,7 @@ pub(super) struct EngineActor {
     couch: CouchControlTracker,
     wiretap: WiretapBuffer,
     haptics: LiveHapticsWorker,
+    mic_dsp_telemetry: MicDspTelemetry,
     manual_audio_pid: Option<u32>,
     manual_audio_mode: ProcessLoopbackMode,
     vcm_history: VecDeque<f32>,
@@ -294,6 +296,7 @@ impl EngineActor {
             hardware_deck: hardware_deck.state().clone(),
             gyro_tare_bias_dps: gyro_tare.active_bias(),
         });
+        let mic_dsp_telemetry = evaluate_mic_dsp_config(&settings.mic_dsp).unwrap_or_default();
         let (snap_tx, snap_rx) = watch::channel(Arc::new(init_snap));
         let overlay_port = settings.overlay_port;
 
@@ -317,6 +320,7 @@ impl EngineActor {
             couch: CouchControlTracker::default(),
             wiretap: WiretapBuffer::default(),
             haptics,
+            mic_dsp_telemetry,
             manual_audio_pid: None,
             manual_audio_mode: ProcessLoopbackMode::IncludeTree,
             vcm_history: VecDeque::with_capacity(HISTORY_CAP),
@@ -944,6 +948,20 @@ impl EngineActor {
                             let _ = self.haptics.update_config(prev);
                         })
                     });
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
+            }
+            EngineCommand::UpdateMicDspConfig { config, reply } => {
+                let prev = self.settings.mic_dsp.clone();
+                let res = evaluate_mic_dsp_config(&config).and_then(|telem| {
+                    self.settings.mic_dsp = config;
+                    self.persist_settings_strict().inspect_err(|_| {
+                        self.settings.mic_dsp = prev;
+                    })?;
+                    self.mic_dsp_telemetry = telem;
+                    Ok(telem)
+                });
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -1771,34 +1789,7 @@ impl EngineActor {
                     self.last_tx_hex = format_tx_hex(&raw);
                     self.recorder.capture(&resolved.command, now);
                     if self.last_sent_cmd.as_ref() != Some(&resolved.command) {
-                        self.wiretap.push(
-                            self.now_ms(),
-                            "hid_tx",
-                            &format!(
-                                "TX #{} [{} / {}]",
-                                self.tx_count,
-                                resolved.active_source.as_str(),
-                                resolved.label
-                            ),
-                            &format!(
-                                "L2={:?} R2={:?} Rumble=({},{}) Len={}B",
-                                resolved
-                                    .command
-                                    .left_trigger
-                                    .as_ref()
-                                    .map(|t| t.mode)
-                                    .unwrap_or(TriggerMode::Off),
-                                resolved
-                                    .command
-                                    .right_trigger
-                                    .as_ref()
-                                    .map(|t| t.mode)
-                                    .unwrap_or(TriggerMode::Off),
-                                resolved.command.motor_left,
-                                resolved.command.motor_right,
-                                raw.len()
-                            ),
-                        );
+                        push_tx_wiretap(&self.wiretap, self.now_ms(), self.tx_count, &resolved, raw.len());
                     }
                     self.last_sent_cmd = Some(resolved.command.clone());
                     self.last_error = None;
@@ -1901,6 +1892,8 @@ impl EngineActor {
             easy_mode: self.easy.snapshot(),
             settings: self.settings.clone(),
             haptics_status,
+            mic_dsp_config: self.settings.mic_dsp.clone(),
+            mic_dsp_telemetry: self.mic_dsp_telemetry,
             manual_audio_pid: self.manual_audio_pid,
             vcm_history: self.vcm_history.iter().copied().collect(),
             a2t_history: self.a2t_history.iter().copied().collect(),

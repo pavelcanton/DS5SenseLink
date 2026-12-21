@@ -498,7 +498,7 @@ pub fn parse_ac_physics(data: &[u8], source: TelemetrySource) -> Option<Telemetr
         speed_kmh: round1(speed_kmh),
         rpm,
         max_rpm,
-        gear: gear_raw - 1,
+        gear: gear_raw.saturating_sub(1),
         throttle: clamp_unit(gas),
         brake: clamp_unit(brake),
         brake_pressure,

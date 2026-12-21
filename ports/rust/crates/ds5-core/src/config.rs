@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ds5_audio::HapticsConfig;
+use ds5_audio::{HapticsConfig, MicDspConfig};
 use ds5_safety::net::validate_port;
 use ds5_safety::paths::{read_file_with_retry, rename_with_retry, write_unique_corrupt_backup};
 use ds5_safety::pii::scrub_json_value;
@@ -253,6 +253,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub haptics: HapticsConfig,
     #[serde(default)]
+    pub mic_dsp: MicDspConfig,
+    #[serde(default)]
     pub dsu_enabled: bool,
     #[serde(default)]
     pub dsu_drift_calibration: bool,
@@ -321,6 +323,7 @@ impl Default for AppSettings {
             overlay_enabled: false,
             overlay_port: default_overlay_port(),
             haptics: HapticsConfig::default(),
+            mic_dsp: MicDspConfig::default(),
             dsu_enabled: false,
             dsu_drift_calibration: false,
             dsu_one_euro_filter: false,
@@ -356,6 +359,7 @@ impl AppSettings {
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_port(self.overlay_port, true)?;
         self.haptics.validate()?;
+        self.mic_dsp.validate()?;
         // BUG-026: permit sticky 0.0 or finite [0.001, 86400.0]; reject NaN/Inf/negative.
         if !self.dsx_ttl_seconds.is_finite()
             || (self.dsx_ttl_seconds != 0.0 && !(0.001..=86_400.0).contains(&self.dsx_ttl_seconds))
@@ -493,7 +497,7 @@ impl AppSettings {
             .max(1);
 
         let mut preserved_future_sections = BTreeMap::new();
-        for future_key in ["dsu_gyro_activation_gate", "haptics", "led_effects"] {
+        for future_key in ["dsu_gyro_activation_gate", "haptics", "mic_dsp", "led_effects"] {
             if let Some(val) = obj.get(future_key).cloned() {
                 let mut probe = serde_json::Map::new();
                 probe.insert(future_key.to_string(), val.clone());
@@ -655,6 +659,9 @@ impl ConfigBackup {
         let mut changed_settings = Vec::new();
         if self.settings.haptics != current_settings.haptics {
             changed_settings.push("haptics".to_string());
+        }
+        if self.settings.mic_dsp != current_settings.mic_dsp {
+            changed_settings.push("mic_dsp".to_string());
         }
         if self.settings.overlay_port != current_settings.overlay_port
             || self.settings.overlay_enabled != current_settings.overlay_enabled

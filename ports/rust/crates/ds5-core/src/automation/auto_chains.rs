@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use crate::config::{
-    AutoChainRule, MAX_CONFIG_BYTES, atomic_write_json_file, read_bounded_json_file,
+    AutoChainRule, MAX_CONFIG_BYTES, atomic_write_json_file, quarantine_corrupt_file,
+    read_bounded_json_file,
 };
 use crate::error::CoreError;
 
@@ -14,11 +15,23 @@ pub struct AutoChainStore {
 
 impl AutoChainStore {
     pub fn load_or_empty(path: Option<PathBuf>) -> Self {
-        let rules = path
-            .as_ref()
-            .and_then(|p| read_bounded_json_file(p, MAX_CONFIG_BYTES).ok())
-            .and_then(|txt| serde_json::from_str::<Vec<AutoChainRule>>(&txt).ok())
-            .unwrap_or_default();
+        let rules = match path.as_ref() {
+            Some(p) if p.exists() => match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
+                Ok(txt) => match serde_json::from_str::<Vec<AutoChainRule>>(&txt) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        quarantine_corrupt_file(p);
+                        Vec::new()
+                    }
+                },
+                Err(CoreError::InvalidInput(_)) => {
+                    quarantine_corrupt_file(p);
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
         Self { path, rules }
     }
 

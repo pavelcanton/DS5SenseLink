@@ -76,30 +76,41 @@ pub(crate) fn recover_backup_journal_on_startup(
         clear_backup_journal(data_dir);
         return false;
     };
-    let _ = atomic_write_json_file(settings_path, &journal.settings_json);
-    let _ = atomic_write_json_file(easy_path, &journal.easy_mode_json);
-    if let Ok(chains_json) = serde_json::to_string_pretty(&journal.auto_chains) {
-        let _ = atomic_write_json_file(chains_path, &chains_json);
+    let settings_ok = atomic_write_json_file(settings_path, &journal.settings_json).is_ok();
+    let easy_ok = atomic_write_json_file(easy_path, &journal.easy_mode_json).is_ok();
+    let chains_ok = serde_json::to_string_pretty(&journal.auto_chains)
+        .ok()
+        .is_some_and(|chains_json| atomic_write_json_file(chains_path, &chains_json).is_ok());
+    let profiles_ok = restore_profiles_verbatim(profiles, &journal.raw_profiles);
+    // W5-2-F02: preserve journal on disk when WinError 32 or any restore write fails
+    // so the next startup cleanly retries and finishes transaction recovery.
+    if settings_ok && easy_ok && chains_ok && profiles_ok {
+        clear_backup_journal(data_dir);
+        true
+    } else {
+        false
     }
-    restore_profiles_verbatim(profiles, &journal.raw_profiles);
-    clear_backup_journal(data_dir);
-    true
 }
 
 /// Restore disk profiles verbatim from a raw JSON snapshot, preserving all unknown keys (BUG-030).
+/// Returns `true` only when every profile deletion and write succeeds.
 pub(crate) fn restore_profiles_verbatim(
     profiles: &mut ProfileStore,
     snapshot: &BTreeMap<String, String>,
-) {
+) -> bool {
+    let mut all_ok = true;
     let current_ids = profiles.disk_profile_ids();
     for id in current_ids {
-        if !snapshot.contains_key(&id) {
-            let _ = profiles.delete(&id);
+        if !snapshot.contains_key(&id) && profiles.delete(&id).is_err() {
+            all_ok = false;
         }
     }
     for (id, raw_json) in snapshot {
-        let _ = profiles.save_raw_json(id, raw_json);
+        if profiles.save_raw_json(id, raw_json).is_err() {
+            all_ok = false;
+        }
     }
+    all_ok
 }
 
 /// Validate every profile inside an incoming `ConfigBackup` before mutating any store.

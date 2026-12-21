@@ -412,9 +412,9 @@ mod win32_sta {
                             }
                         }
                         CMD_EXIT => {
-                            ctx.overlay.stop();
                             ctx.shutdown_request.store(true, Ordering::SeqCst);
                             ctx.engine.shutdown();
+                            ctx.overlay.stop();
                             // SAFETY: Ending STA message loop on Exit (WAIVER-006).
                             unsafe { PostQuitMessage(0) };
                         }

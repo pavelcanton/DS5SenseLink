@@ -43,131 +43,28 @@ impl TelemetryViewState {
         engine: &EngineHandle,
     ) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.columns(2, |cols| {
-                // Left: Racing Receivers + Live RPM/Brake gauges
-                card_frame(palette).show(&mut cols[0], |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(Tr::TelemetryTitle.get(lang))
-                                .size(14.0)
-                                .strong(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let active = snap.telemetry_source.is_some();
-                            pill_badge(
-                                ui,
-                                if active {
-                                    palette.ok.gamma_multiply(0.18)
-                                } else {
-                                    palette.bg_elevated
-                                },
-                                if active {
-                                    palette.ok
-                                } else {
-                                    palette.text_muted
-                                },
-                                snap.telemetry_source.as_deref().unwrap_or("IDLE"),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for src in [
-                            TelemetrySource::Forza,
-                            TelemetrySource::F1,
-                            TelemetrySource::AcAcc,
-                            TelemetrySource::AcEvo,
-                            TelemetrySource::Beamng,
-                            TelemetrySource::Codemasters,
-                            TelemetrySource::Scs,
-                        ] {
-                            let active = snap.telemetry_source.as_deref() == Some(src.as_str());
-                            if ui.selectable_label(active, src.as_str()).clicked() {
-                                if active {
-                                    let _ = engine.send(EngineCommand::StopTelemetry);
-                                } else {
-                                    match engine.request(|reply| EngineCommand::StartTelemetry {
-                                        source: src,
-                                        port_override: None,
-                                        reply: Some(reply),
-                                    }) {
-                                        Ok(()) => {
-                                            self.status_msg =
-                                                format!("Telemetry '{}' started", src.as_str())
-                                        }
-                                        Err(e) => self.status_msg = format!("Telemetry error: {e}"),
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                    let rpm_frac = (snap.telemetry_rpm / 8500.0).clamp(0.0, 1.0);
-                    ui.label(format!(
-                        "Speed: {:.0} km/h | RPM: {:.0} / 8500",
-                        snap.telemetry_speed_kmh, snap.telemetry_rpm
-                    ));
-                    ui.add(
-                        ProgressBar::new(rpm_frac)
-                            .desired_height(8.0)
-                            .fill(palette.accent_blue),
-                    );
+            if ui.available_width() >= 980.0 {
+                ui.columns(2, |cols| {
+                    self.draw_receivers_card(&mut cols[0], palette, lang, snap, engine);
+                    self.draw_simulator_card(&mut cols[1], palette, lang, engine);
                 });
-
-                // Right: Live Telemetry Simulator (active + paused frame testing BUG-015)
-                card_frame(palette).show(&mut cols[1], |ui| {
-                    ui.label(
-                        RichText::new(Tr::TelemetrySimTitle.get(lang))
-                            .size(14.0)
-                            .strong(),
-                    );
-                    ui.add(egui::Slider::new(&mut self.sim_speed, 0.0..=360.0).text("km/h"));
-                    ui.add(egui::Slider::new(&mut self.sim_rpm, 800.0..=9500.0).text("RPM"));
-                    ui.add(egui::Slider::new(&mut self.sim_brake, 0.0..=1.0).text("Brake"));
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.sim_abs, "ABS (L2)");
-                        ui.checkbox(&mut self.sim_tc, "TC Slip (R2)");
-                    });
-                    ui.horizontal(|ui| {
-                        let send_btn = egui::Button::new(
-                            RichText::new("Send Telemetry Frame")
-                                .color(palette.text_on_accent)
-                                .strong(),
-                        )
-                        .fill(palette.accent_blue);
-                        if ui.add(send_btn).clicked() {
-                            let mut frame = TelemetryFrame::inactive(TelemetrySource::Forza, "sim");
-                            frame.is_race_on = true;
-                            frame.speed_kmh = self.sim_speed;
-                            frame.rpm = self.sim_rpm;
-                            frame.max_rpm = 8500.0;
-                            frame.gear = 4;
-                            frame.brake = self.sim_brake;
-                            frame.abs_active = self.sim_abs;
-                            frame.tc_active = self.sim_tc;
-                            let _ = engine.send(EngineCommand::InjectTelemetryFrame { frame });
-                        }
-                        if ui.button("Pause Frame (Auto-Expire)").clicked() {
-                            let frame = TelemetryFrame::inactive(TelemetrySource::Forza, "sim");
-                            let _ = engine.send(EngineCommand::InjectTelemetryFrame { frame });
-                        }
-                    });
-                });
-            });
+            } else {
+                self.draw_receivers_card(ui, palette, lang, snap, engine);
+                ui.add_space(8.0);
+                self.draw_simulator_card(ui, palette, lang, engine);
+            }
 
             ui.add_space(8.0);
             // Bottom full-width card: CemuHook / DSU :26760 + QW-FEAT-03 Gyro Tare & Activation Gate
             card_frame(palette).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(Tr::DsuTitle.get(lang)).size(14.5).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(
-                            ui,
-                            palette.accent_blue.gamma_multiply(0.18),
-                            palette.accent_cyan,
-                            "127.0.0.1 · Zero-NVS",
-                        );
-                    });
+                    pill_badge(
+                        ui,
+                        palette.accent_blue.gamma_multiply(0.18),
+                        palette.accent_cyan,
+                        "127.0.0.1 · Zero-NVS",
+                    );
                 });
                 ui.add_space(4.0);
 
@@ -234,7 +131,7 @@ impl TelemetryViewState {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let dz_lbl = ui.label(Tr::GyroDeadzoneLabel.get(lang));
                     imu_changed |= ui
                         .add(egui::Slider::new(&mut cfg.gyro_deadzone_dps, 0.0..=15.0))
@@ -280,6 +177,130 @@ impl TelemetryViewState {
                 if !self.status_msg.is_empty() {
                     ui.add_space(4.0);
                     ui.colored_label(palette.accent_cyan, &self.status_msg);
+                }
+            });
+        });
+    }
+
+    fn draw_receivers_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
+    ) {
+        // Left: Racing Receivers + Live RPM/Brake gauges
+        card_frame(palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(Tr::TelemetryTitle.get(lang))
+                        .size(14.0)
+                        .strong(),
+                );
+                let active = snap.telemetry_source.is_some();
+                pill_badge(
+                    ui,
+                    if active {
+                        palette.ok.gamma_multiply(0.18)
+                    } else {
+                        palette.bg_elevated
+                    },
+                    if active {
+                        palette.ok
+                    } else {
+                        palette.text_muted
+                    },
+                    snap.telemetry_source.as_deref().unwrap_or("IDLE"),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for src in [
+                    TelemetrySource::Forza,
+                    TelemetrySource::F1,
+                    TelemetrySource::AcAcc,
+                    TelemetrySource::AcEvo,
+                    TelemetrySource::Beamng,
+                    TelemetrySource::Codemasters,
+                    TelemetrySource::Scs,
+                ] {
+                    let active = snap.telemetry_source.as_deref() == Some(src.as_str());
+                    if ui.selectable_label(active, src.as_str()).clicked() {
+                        if active {
+                            let _ = engine.send(EngineCommand::StopTelemetry);
+                        } else {
+                            match engine.request(|reply| EngineCommand::StartTelemetry {
+                                source: src,
+                                port_override: None,
+                                reply: Some(reply),
+                            }) {
+                                Ok(()) => {
+                                    self.status_msg = format!("Telemetry '{}' started", src.as_str())
+                                }
+                                Err(e) => self.status_msg = format!("Telemetry error: {e}"),
+                            }
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let rpm_frac = (snap.telemetry_rpm / 8500.0).clamp(0.0, 1.0);
+            ui.label(format!(
+                "Speed: {:.0} km/h | RPM: {:.0} / 8500",
+                snap.telemetry_speed_kmh, snap.telemetry_rpm
+            ));
+            ui.add(
+                ProgressBar::new(rpm_frac)
+                    .desired_height(8.0)
+                    .fill(palette.accent_blue),
+            );
+        });
+    }
+
+    fn draw_simulator_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        engine: &EngineHandle,
+    ) {
+        // Right: Live Telemetry Simulator (active + paused frame testing BUG-015)
+        card_frame(palette).show(ui, |ui| {
+            ui.label(
+                RichText::new(Tr::TelemetrySimTitle.get(lang))
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.add(egui::Slider::new(&mut self.sim_speed, 0.0..=360.0).text("km/h"));
+            ui.add(egui::Slider::new(&mut self.sim_rpm, 800.0..=9500.0).text("RPM"));
+            ui.add(egui::Slider::new(&mut self.sim_brake, 0.0..=1.0).text("Brake"));
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.sim_abs, "ABS (L2)");
+                ui.checkbox(&mut self.sim_tc, "TC Slip (R2)");
+            });
+            ui.horizontal_wrapped(|ui| {
+                let send_btn = egui::Button::new(
+                    RichText::new("Send Telemetry Frame")
+                        .color(palette.text_on_accent)
+                        .strong(),
+                )
+                .fill(palette.accent_blue);
+                if ui.add(send_btn).clicked() {
+                    let mut frame = TelemetryFrame::inactive(TelemetrySource::Forza, "sim");
+                    frame.is_race_on = true;
+                    frame.speed_kmh = self.sim_speed;
+                    frame.rpm = self.sim_rpm;
+                    frame.max_rpm = 8500.0;
+                    frame.gear = 4;
+                    frame.brake = self.sim_brake;
+                    frame.abs_active = self.sim_abs;
+                    frame.tc_active = self.sim_tc;
+                    let _ = engine.send(EngineCommand::InjectTelemetryFrame { frame });
+                }
+                if ui.button("Pause Frame (Auto-Expire)").clicked() {
+                    let frame = TelemetryFrame::inactive(TelemetrySource::Forza, "sim");
+                    let _ = engine.send(EngineCommand::InjectTelemetryFrame { frame });
                 }
             });
         });

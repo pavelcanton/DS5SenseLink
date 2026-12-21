@@ -106,415 +106,453 @@ impl TriggerDesignerState {
             self.fx_initialized = true;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.columns(2, |cols| {
-                // Top-Left: Nielk1 Trigger Controls + Opcode Firewall pill
-                card_frame(palette).show(&mut cols[0], |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(Tr::TriggerDesignerTitle.get(lang))
-                                .size(14.0)
-                                .strong(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            pill_badge(
-                                ui,
-                                palette.ok.gamma_multiply(0.18),
-                                palette.ok,
-                                Tr::FirewallBadge.get(lang),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.mode, TriggerMode::Off, "0x05 Off");
-                        ui.selectable_value(&mut self.mode, TriggerMode::Feedback, "0x21 Feedback");
-                        ui.selectable_value(&mut self.mode, TriggerMode::Weapon, "0x25 Weapon");
-                        ui.selectable_value(
-                            &mut self.mode,
-                            TriggerMode::Vibration,
-                            "0x26 Vibration",
-                        );
-                    });
-
-                    if matches!(self.mode, TriggerMode::Weapon) {
-                        ui.add(egui::Slider::new(&mut self.start_pos, 2..=7).text("Start (2..7)"));
-                        ui.add(egui::Slider::new(&mut self.end_pos, 3..=8).text("End (3..8)"));
-                        ui.add(
-                            egui::Slider::new(&mut self.strength, 1..=8).text("Strength (1..8)"),
-                        );
-                    } else if matches!(self.mode, TriggerMode::Vibration) {
-                        ui.add(
-                            egui::Slider::new(&mut self.frequency, 1..=255).text("Frequency (Hz)"),
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(Tr::ApplyL2.get(lang)).clicked() {
-                            let eff = self.build_effect();
-                            let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                side: TriggerSide::Left,
-                                effect: eff,
-                                label: "curve_designer".into(),
-                                ttl_s: None,
-                                reply: None,
-                            });
-                            self.status_msg = "Applied curve to L2".into();
-                        }
-                        if ui.button(Tr::ApplyR2.get(lang)).clicked() {
-                            let eff = self.build_effect();
-                            let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                side: TriggerSide::Right,
-                                effect: eff,
-                                label: "curve_designer".into(),
-                                ttl_s: None,
-                                reply: None,
-                            });
-                            self.status_msg = "Applied curve to R2".into();
-                        }
-                        if ui.button(Tr::ApplyBoth.get(lang)).clicked() {
-                            let eff = self.build_effect();
-                            let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                side: TriggerSide::Left,
-                                effect: eff.clone(),
-                                label: "curve_designer".into(),
-                                ttl_s: None,
-                                reply: None,
-                            });
-                            let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                side: TriggerSide::Right,
-                                effect: eff,
-                                label: "curve_designer".into(),
-                                ttl_s: None,
-                                reply: None,
-                            });
-                            self.status_msg = "Applied curve to L2 + R2".into();
-                        }
-                        if ui.button(Tr::Disarm.get(lang)).clicked() {
-                            let _ = engine.send(EngineCommand::DisarmTriggers { reply: None });
-                            self.status_msg = "Triggers disarmed (0x05)".into();
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for &name in trigger_preset_names() {
-                            if ui.small_button(name).clicked()
-                                && let Some(eff) = trigger_preset(name)
-                            {
-                                self.mode = eff.mode;
-                                if let Some(z) = eff.zones {
-                                    self.zones = z;
-                                }
-                                self.start_pos = eff.position;
-                                self.end_pos = eff.end_position;
-                                self.strength = eff.strength;
-                                self.frequency = eff.frequency;
-                                let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                    side: TriggerSide::Right,
-                                    effect: eff,
-                                    label: name.into(),
-                                    ttl_s: None,
-                                    reply: None,
-                                });
-                                self.status_msg = format!("Preset '{name}' -> R2");
-                            }
-                        }
-                    });
+            let wide = ui.available_width() >= 980.0;
+            if wide {
+                ui.columns(2, |cols| {
+                    self.draw_designer_card(&mut cols[0], palette, lang, engine);
+                    self.draw_recorder_card(&mut cols[1], palette, lang, snap, engine);
                 });
-
-                // Top-Right: egui_plot 10-Zone Force Curve + Session Recorder
-                card_frame(palette).show(&mut cols[1], |ui| {
-                    ui.label(
-                        RichText::new(Tr::RecorderTitle.get(lang))
-                            .size(14.0)
-                            .strong(),
-                    );
-                    let r2_pts: PlotPoints<'_> = self
-                        .zones
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &f)| [i as f64, f64::from(f)])
-                        .collect();
-                    let l2_pos = (f64::from(snap.input.l2) / 255.0) * 9.0;
-                    let r2_pos = (f64::from(snap.input.r2) / 255.0) * 9.0;
-                    Plot::new("trigger_force_curve_plot")
-                        .height(145.0)
-                        .include_x(0.0)
-                        .include_x(9.0)
-                        .include_y(0.0)
-                        .include_y(8.5)
-                        .allow_drag(false)
-                        .allow_zoom(false)
-                        .allow_scroll(false)
-                        .show(ui, |plot_ui| {
-                            plot_ui.line(
-                                Line::new("R2 Force", r2_pts)
-                                    .color(palette.ds_r2_fill)
-                                    .width(2.2),
-                            );
-                            plot_ui.vline(VLine::new("L2", l2_pos).color(palette.ds_l2_fill));
-                            plot_ui.vline(VLine::new("R2", r2_pos).color(palette.ds_r2_fill));
-                        });
-
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let rec_name_lbl = ui.label("Session:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.rec_name)
-                                .hint_text("Recording name"),
-                        )
-                        .labelled_by(rec_name_lbl.id);
-                        if !snap.recording_active {
-                            if ui.button(Tr::RecordStart.get(lang)).clicked() {
-                                let _ = engine.send(EngineCommand::StartRecording {
-                                    name: self.rec_name.clone(),
-                                });
-                            }
-                        } else if ui.button(Tr::RecordStop.get(lang)).clicked()
-                            && let Ok(rec) = engine
-                                .query(|reply| EngineCommand::StopRecording { reply: Some(reply) })
-                            && let Ok(js) = serde_json::to_string(&rec)
-                        {
-                            self.rec_json_buf = js;
-                            self.status_msg = format!(
-                                "Recorded {} event(s) to JSON buffer",
-                                rec.events.len()
-                            );
-                        }
-                        if ui
-                            .add_enabled(
-                                snap.has_last_recording,
-                                egui::Button::new(Tr::RecordPlay.get(lang)),
-                            )
-                            .clicked()
-                        {
-                            let _ = engine.send(EngineCommand::StartReplay { recording: None });
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let rec_js_lbl = ui.label("Session JSON:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.rec_json_buf)
-                                .hint_text("Recording JSON (export/import)"),
-                        )
-                        .labelled_by(rec_js_lbl.id);
-                        if ui
-                            .add_enabled(
-                                !self.rec_json_buf.trim().is_empty(),
-                                egui::Button::new("Copy JSON").small(),
-                            )
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(self.rec_json_buf.clone());
-                            self.status_msg = "Recording JSON copied".into();
-                        }
-                        if ui.small_button("Import & Replay").clicked() {
-                            match serde_json::from_str::<TriggerRecording>(self.rec_json_buf.trim())
-                            {
-                                Ok(rec) => {
-                                    let cnt = rec.events.len();
-                                    let _ = engine.send(EngineCommand::StartReplay {
-                                        recording: Some(rec),
-                                    });
-                                    self.status_msg =
-                                        format!("Imported & replaying {cnt} event(s)");
-                                }
-                                Err(e) => {
-                                    self.status_msg = format!("Invalid recording JSON: {e}");
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+            } else {
+                self.draw_designer_card(ui, palette, lang, engine);
+                ui.add_space(8.0);
+                self.draw_recorder_card(ui, palette, lang, snap, engine);
+            }
 
             ui.add_space(8.0);
-            ui.columns(2, |cols| {
-                // Bottom-Left: Interactive Draggable 10-Zone Bar Editor
-                card_frame(palette).show(&mut cols[0], |ui| {
-                    self.draw_interactive_bars(ui, palette, snap.input.l2, snap.input.r2);
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Wall").clicked() {
-                            self.zones = [0, 0, 8, 8, 8, 8, 8, 8, 8, 8];
-                        }
-                        if ui.small_button("FPS").clicked() {
-                            self.zones = [0, 0, 6, 7, 7, 2, 1, 1, 1, 1];
-                        }
-                        if ui.small_button("Ramp").clicked() {
-                            self.zones = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8];
-                        }
-                        if ui.small_button("Clear (0)").clicked() {
-                            self.zones = [0; 10];
-                        }
-                    });
-                    ui.separator();
-                    let mut det_changed = false;
-                    ui.horizontal_wrapped(|ui| {
-                        det_changed |= ui
-                            .checkbox(&mut self.detents_draft.enabled, "Trigger Detents")
-                            .changed();
-                        det_changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.detents_draft.intensity, 0.05..=1.0)
-                                    .text("Detent Intensity"),
-                            )
-                            .changed();
-                    });
-                    if det_changed {
-                        let _ = engine.send(EngineCommand::UpdateDetentsConfig {
-                            config: self.detents_draft.clone(),
-                        });
-                    }
-                    let mut react_changed = false;
-                    ui.horizontal_wrapped(|ui| {
-                        react_changed |= ui
-                            .checkbox(&mut self.reactive_draft.enabled, "Reactive ADS (L2->R2)")
-                            .changed();
-                        react_changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.reactive_draft.ads_l2_threshold,
-                                    32..=240,
-                                )
-                                .text("L2 Thresh"),
-                            )
-                            .changed();
-                        react_changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.reactive_draft.r2_ads_strength, 1..=8)
-                                    .text("R2 ADS"),
-                            )
-                            .changed();
-                    });
-                    if react_changed {
-                        let _ = engine.send(EngineCommand::UpdateReactiveConfig {
-                            config: self.reactive_draft.clone(),
-                        });
-                    }
+            if wide {
+                ui.columns(2, |cols| {
+                    self.draw_zone_editor_card(&mut cols[0], palette, snap, engine);
+                    self.draw_ab_recipe_card(&mut cols[1], palette, lang, snap, engine);
                 });
+            } else {
+                self.draw_zone_editor_card(ui, palette, snap, engine);
+                ui.add_space(8.0);
+                self.draw_ab_recipe_card(ui, palette, lang, snap, engine);
+            }
+        });
+    }
 
-                // Bottom-Right: A/B Compare + DSB1/DSB2 + Edge/Touchpad Trigger Shift (QW-FEAT-02)
-                card_frame(palette).show(&mut cols[1], |ui| {
-                    ui.label(RichText::new(Tr::AbCompareTitle.get(lang)).strong());
-                    ui.horizontal_wrapped(|ui| {
-                        let ab_l2_lbl = ui.label("L2:");
-                        egui::ComboBox::from_id_salt("ab_l2")
-                            .selected_text(&self.ab_left)
-                            .show_ui(ui, |ui| {
-                                for &n in trigger_preset_names() {
-                                    ui.selectable_value(&mut self.ab_left, n.to_string(), n);
-                                }
-                            })
-                            .response
-                            .labelled_by(ab_l2_lbl.id);
-                        let ab_r2_lbl = ui.label("R2:");
-                        egui::ComboBox::from_id_salt("ab_r2")
-                            .selected_text(&self.ab_right)
-                            .show_ui(ui, |ui| {
-                                for &n in trigger_preset_names() {
-                                    ui.selectable_value(&mut self.ab_right, n.to_string(), n);
-                                }
-                            })
-                            .response
-                            .labelled_by(ab_r2_lbl.id);
-                        if ui.small_button("A/B").clicked() {
-                            if let Some(l) = trigger_preset(&self.ab_left) {
-                                let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                    side: TriggerSide::Left,
-                                    effect: l,
-                                    label: "ab_l".into(),
-                                    ttl_s: None,
-                                    reply: None,
-                                });
-                            }
-                            if let Some(r) = trigger_preset(&self.ab_right) {
-                                let _ = engine.send(EngineCommand::ApplyManualTrigger {
-                                    side: TriggerSide::Right,
-                                    effect: r,
-                                    label: "ab_r".into(),
-                                    ttl_s: None,
-                                    reply: None,
-                                });
-                            }
-                        }
-                    });
-
-                    ui.separator();
-                    let rec_lbl = ui.label(RichText::new(Tr::RecipeCodeLabel.get(lang)).strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.recipe_input)
-                                .hint_text("DSB2:..."),
-                        )
-                        .labelled_by(rec_lbl.id);
-                        if ui.small_button(Tr::ApplyRecipe.get(lang)).clicked() {
-                            match engine.request(|reply| EngineCommand::ApplyRecipeCode {
-                                code: self.recipe_input.trim().to_string(),
-                                reply: Some(reply),
-                            }) {
-                                Ok(()) => self.status_msg = "DSB recipe applied".into(),
-                                Err(e) => self.status_msg = format!("Recipe error: {e}"),
-                            }
-                        }
-                        if ui.small_button("Export").clicked() {
-                            let rec = DecodedRecipe {
-                                name: snap.selected_profile_id.clone(),
-                                left_trigger: snap.left_trigger.clone(),
-                                right_trigger: snap.right_trigger.clone(),
-                                lightbar_rgb: snap.lightbar_rgb,
-                                ..DecodedRecipe::default()
-                            };
-                            if let Ok(code) = encode_recipe(&rec) {
-                                self.recipe_input = code.clone();
-                                ui.ctx().copy_text(code);
-                                self.status_msg = "Exported DSB recipe to clipboard".into();
-                            }
-                        }
-                    });
-
-                    ui.separator();
-                    // QW-FEAT-02: Per-profile Edge paddle & touchpad trigger shift (Zero-SendInput)
-                    ui.label(RichText::new(Tr::DeckShiftTitle.get(lang)).strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.edge_shift_strength, 1..=8)
-                                .text("Shift Force"),
-                        );
-                        if ui.small_button("Bind Edge LB").clicked()
-                            && let Some(mut prof) = snap
-                                .profiles
-                                .iter()
-                                .find(|p| p.id == snap.selected_profile_id)
-                                .cloned()
-                        {
-                            let shift_eff = TriggerEffect {
-                                mode: TriggerMode::Feedback,
-                                position: 2,
-                                strength: self.edge_shift_strength,
-                                ..TriggerEffect::off()
-                            };
-                            prof.deck_overrides = Some(DeckOverrides {
-                                edge_left_paddle: DeckAction::TriggerShift {
-                                    left_trigger: Some(shift_eff.clone()),
-                                    right_trigger: Some(shift_eff),
-                                    label: "edge_lb_shift".into(),
-                                },
-                                ..DeckOverrides::default()
-                            });
-                            let _ = engine.send(EngineCommand::SaveProfile {
-                                profile: Box::new(prof),
-                                reply: None,
-                            });
-                            self.status_msg = "Saved release-gated Edge LB Trigger Shift".into();
-                        }
-                    });
-                    if !self.status_msg.is_empty() {
-                        ui.label(RichText::new(&self.status_msg).color(palette.accent_cyan));
-                    }
-                });
+    fn draw_designer_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        engine: &EngineHandle,
+    ) {
+        // Top-Left: Nielk1 Trigger Controls + Opcode Firewall pill
+        card_frame(palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(Tr::TriggerDesignerTitle.get(lang))
+                        .size(14.0)
+                        .strong(),
+                );
+                pill_badge(
+                    ui,
+                    palette.ok.gamma_multiply(0.18),
+                    palette.ok,
+                    Tr::FirewallBadge.get(lang),
+                );
             });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.mode, TriggerMode::Off, "0x05 Off");
+                ui.selectable_value(&mut self.mode, TriggerMode::Feedback, "0x21 Feedback");
+                ui.selectable_value(&mut self.mode, TriggerMode::Weapon, "0x25 Weapon");
+                ui.selectable_value(&mut self.mode, TriggerMode::Vibration, "0x26 Vibration");
+            });
+
+            if matches!(self.mode, TriggerMode::Weapon) {
+                ui.add(egui::Slider::new(&mut self.start_pos, 2..=7).text("Start (2..7)"));
+                ui.add(egui::Slider::new(&mut self.end_pos, 3..=8).text("End (3..8)"));
+                ui.add(egui::Slider::new(&mut self.strength, 1..=8).text("Strength (1..8)"));
+            } else if matches!(self.mode, TriggerMode::Vibration) {
+                ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text("Frequency (Hz)"));
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(Tr::ApplyL2.get(lang)).clicked() {
+                    let eff = self.build_effect();
+                    let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                        side: TriggerSide::Left,
+                        effect: eff,
+                        label: "curve_designer".into(),
+                        ttl_s: None,
+                        reply: None,
+                    });
+                    self.status_msg = "Applied curve to L2".into();
+                }
+                if ui.button(Tr::ApplyR2.get(lang)).clicked() {
+                    let eff = self.build_effect();
+                    let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                        side: TriggerSide::Right,
+                        effect: eff,
+                        label: "curve_designer".into(),
+                        ttl_s: None,
+                        reply: None,
+                    });
+                    self.status_msg = "Applied curve to R2".into();
+                }
+                if ui.button(Tr::ApplyBoth.get(lang)).clicked() {
+                    let eff = self.build_effect();
+                    let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                        side: TriggerSide::Left,
+                        effect: eff.clone(),
+                        label: "curve_designer".into(),
+                        ttl_s: None,
+                        reply: None,
+                    });
+                    let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                        side: TriggerSide::Right,
+                        effect: eff,
+                        label: "curve_designer".into(),
+                        ttl_s: None,
+                        reply: None,
+                    });
+                    self.status_msg = "Applied curve to L2 + R2".into();
+                }
+                if ui.button(Tr::Disarm.get(lang)).clicked() {
+                    let _ = engine.send(EngineCommand::DisarmTriggers { reply: None });
+                    self.status_msg = "Triggers disarmed (0x05)".into();
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for &name in trigger_preset_names() {
+                    if ui.small_button(name).clicked()
+                        && let Some(eff) = trigger_preset(name)
+                    {
+                        self.mode = eff.mode;
+                        if let Some(z) = eff.zones {
+                            self.zones = z;
+                        }
+                        self.start_pos = eff.position;
+                        self.end_pos = eff.end_position;
+                        self.strength = eff.strength;
+                        self.frequency = eff.frequency;
+                        let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                            side: TriggerSide::Right,
+                            effect: eff,
+                            label: name.into(),
+                            ttl_s: None,
+                            reply: None,
+                        });
+                        self.status_msg = format!("Preset '{name}' -> R2");
+                    }
+                }
+            });
+        });
+    }
+
+    fn draw_recorder_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
+    ) {
+        // Top-Right: egui_plot 10-Zone Force Curve + Session Recorder
+        card_frame(palette).show(ui, |ui| {
+            ui.label(
+                RichText::new(Tr::RecorderTitle.get(lang))
+                    .size(14.0)
+                    .strong(),
+            );
+            let r2_pts: PlotPoints<'_> = self
+                .zones
+                .iter()
+                .enumerate()
+                .map(|(i, &f)| [i as f64, f64::from(f)])
+                .collect();
+            let l2_pos = (f64::from(snap.input.l2) / 255.0) * 9.0;
+            let r2_pos = (f64::from(snap.input.r2) / 255.0) * 9.0;
+            Plot::new("trigger_force_curve_plot")
+                .height(145.0)
+                .include_x(0.0)
+                .include_x(9.0)
+                .include_y(0.0)
+                .include_y(8.5)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .show(ui, |plot_ui| {
+                    plot_ui.line(
+                        Line::new("R2 Force", r2_pts)
+                            .color(palette.ds_r2_fill)
+                            .width(2.2),
+                    );
+                    plot_ui.vline(VLine::new("L2", l2_pos).color(palette.ds_l2_fill));
+                    plot_ui.vline(VLine::new("R2", r2_pos).color(palette.ds_r2_fill));
+                });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let rec_name_lbl = ui.label("Session:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rec_name)
+                        .desired_width(150.0)
+                        .hint_text("Recording name"),
+                )
+                .labelled_by(rec_name_lbl.id);
+                if !snap.recording_active {
+                    if ui.button(Tr::RecordStart.get(lang)).clicked() {
+                        let _ = engine.send(EngineCommand::StartRecording {
+                            name: self.rec_name.clone(),
+                        });
+                    }
+                } else if ui.button(Tr::RecordStop.get(lang)).clicked()
+                    && let Ok(rec) =
+                        engine.query(|reply| EngineCommand::StopRecording { reply: Some(reply) })
+                    && let Ok(js) = serde_json::to_string(&rec)
+                {
+                    self.rec_json_buf = js;
+                    self.status_msg = format!("Recorded {} event(s) to JSON buffer", rec.events.len());
+                }
+                if ui
+                    .add_enabled(
+                        snap.has_last_recording,
+                        egui::Button::new(Tr::RecordPlay.get(lang)),
+                    )
+                    .clicked()
+                {
+                    let _ = engine.send(EngineCommand::StartReplay { recording: None });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let rec_js_lbl = ui.label("Session JSON:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rec_json_buf)
+                        .desired_width(160.0)
+                        .hint_text("Recording JSON (export/import)"),
+                )
+                .labelled_by(rec_js_lbl.id);
+                if ui
+                    .add_enabled(
+                        !self.rec_json_buf.trim().is_empty(),
+                        egui::Button::new("Copy JSON").small(),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.rec_json_buf.clone());
+                    self.status_msg = "Recording JSON copied".into();
+                }
+                if ui.small_button("Import & Replay").clicked() {
+                    match serde_json::from_str::<TriggerRecording>(self.rec_json_buf.trim()) {
+                        Ok(rec) => {
+                            let cnt = rec.events.len();
+                            let _ = engine.send(EngineCommand::StartReplay {
+                                recording: Some(rec),
+                            });
+                            self.status_msg = format!("Imported & replaying {cnt} event(s)");
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Invalid recording JSON: {e}");
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn draw_zone_editor_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
+    ) {
+        // Bottom-Left: Interactive Draggable 10-Zone Bar Editor
+        card_frame(palette).show(ui, |ui| {
+            self.draw_interactive_bars(ui, palette, snap.input.l2, snap.input.r2);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Wall").clicked() {
+                    self.zones = [0, 0, 8, 8, 8, 8, 8, 8, 8, 8];
+                }
+                if ui.small_button("FPS").clicked() {
+                    self.zones = [0, 0, 6, 7, 7, 2, 1, 1, 1, 1];
+                }
+                if ui.small_button("Ramp").clicked() {
+                    self.zones = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8];
+                }
+                if ui.small_button("Clear (0)").clicked() {
+                    self.zones = [0; 10];
+                }
+            });
+            ui.separator();
+            let mut det_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                det_changed |= ui
+                    .checkbox(&mut self.detents_draft.enabled, "Trigger Detents")
+                    .changed();
+                det_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.detents_draft.intensity, 0.05..=1.0)
+                            .text("Detent Intensity"),
+                    )
+                    .changed();
+            });
+            if det_changed {
+                let _ = engine.send(EngineCommand::UpdateDetentsConfig {
+                    config: self.detents_draft.clone(),
+                });
+            }
+            let mut react_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                react_changed |= ui
+                    .checkbox(&mut self.reactive_draft.enabled, "Reactive ADS (L2->R2)")
+                    .changed();
+                react_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.reactive_draft.ads_l2_threshold, 32..=240)
+                            .text("L2 Thresh"),
+                    )
+                    .changed();
+                react_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.reactive_draft.r2_ads_strength, 1..=8)
+                            .text("R2 ADS"),
+                    )
+                    .changed();
+            });
+            if react_changed {
+                let _ = engine.send(EngineCommand::UpdateReactiveConfig {
+                    config: self.reactive_draft.clone(),
+                });
+            }
+        });
+    }
+
+    fn draw_ab_recipe_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
+    ) {
+        // Bottom-Right: A/B Compare + DSB1/DSB2 + Edge/Touchpad Trigger Shift (QW-FEAT-02)
+        card_frame(palette).show(ui, |ui| {
+            ui.label(RichText::new(Tr::AbCompareTitle.get(lang)).strong());
+            ui.horizontal_wrapped(|ui| {
+                let ab_l2_lbl = ui.label("L2:");
+                egui::ComboBox::from_id_salt("ab_l2")
+                    .selected_text(&self.ab_left)
+                    .show_ui(ui, |ui| {
+                        for &n in trigger_preset_names() {
+                            ui.selectable_value(&mut self.ab_left, n.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(ab_l2_lbl.id);
+                let ab_r2_lbl = ui.label("R2:");
+                egui::ComboBox::from_id_salt("ab_r2")
+                    .selected_text(&self.ab_right)
+                    .show_ui(ui, |ui| {
+                        for &n in trigger_preset_names() {
+                            ui.selectable_value(&mut self.ab_right, n.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(ab_r2_lbl.id);
+                if ui.small_button("A/B").clicked() {
+                    if let Some(l) = trigger_preset(&self.ab_left) {
+                        let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                            side: TriggerSide::Left,
+                            effect: l,
+                            label: "ab_l".into(),
+                            ttl_s: None,
+                            reply: None,
+                        });
+                    }
+                    if let Some(r) = trigger_preset(&self.ab_right) {
+                        let _ = engine.send(EngineCommand::ApplyManualTrigger {
+                            side: TriggerSide::Right,
+                            effect: r,
+                            label: "ab_r".into(),
+                            ttl_s: None,
+                            reply: None,
+                        });
+                    }
+                }
+            });
+
+            ui.separator();
+            let rec_lbl = ui.label(RichText::new(Tr::RecipeCodeLabel.get(lang)).strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recipe_input)
+                        .desired_width(180.0)
+                        .hint_text("DSB2:..."),
+                )
+                .labelled_by(rec_lbl.id);
+                if ui.small_button(Tr::ApplyRecipe.get(lang)).clicked() {
+                    match engine.request(|reply| EngineCommand::ApplyRecipeCode {
+                        code: self.recipe_input.trim().to_string(),
+                        reply: Some(reply),
+                    }) {
+                        Ok(()) => self.status_msg = "DSB recipe applied".into(),
+                        Err(e) => self.status_msg = format!("Recipe error: {e}"),
+                    }
+                }
+                if ui.small_button("Export").clicked() {
+                    let rec = DecodedRecipe {
+                        name: snap.selected_profile_id.clone(),
+                        left_trigger: snap.left_trigger.clone(),
+                        right_trigger: snap.right_trigger.clone(),
+                        lightbar_rgb: snap.lightbar_rgb,
+                        ..DecodedRecipe::default()
+                    };
+                    if let Ok(code) = encode_recipe(&rec) {
+                        self.recipe_input = code.clone();
+                        ui.ctx().copy_text(code);
+                        self.status_msg = "Exported DSB recipe to clipboard".into();
+                    }
+                }
+            });
+
+            ui.separator();
+            // QW-FEAT-02: Per-profile Edge paddle & touchpad trigger shift (Zero-SendInput)
+            ui.label(RichText::new(Tr::DeckShiftTitle.get(lang)).strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Slider::new(&mut self.edge_shift_strength, 1..=8).text("Shift Force"));
+                if ui.small_button("Bind Edge LB").clicked()
+                    && let Some(mut prof) = snap
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == snap.selected_profile_id)
+                        .cloned()
+                {
+                    let shift_eff = TriggerEffect {
+                        mode: TriggerMode::Feedback,
+                        position: 2,
+                        strength: self.edge_shift_strength,
+                        ..TriggerEffect::off()
+                    };
+                    prof.deck_overrides = Some(DeckOverrides {
+                        edge_left_paddle: DeckAction::TriggerShift {
+                            left_trigger: Some(shift_eff.clone()),
+                            right_trigger: Some(shift_eff),
+                            label: "edge_lb_shift".into(),
+                        },
+                        ..DeckOverrides::default()
+                    });
+                    let _ = engine.send(EngineCommand::SaveProfile {
+                        profile: Box::new(prof),
+                        reply: None,
+                    });
+                    self.status_msg = "Saved release-gated Edge LB Trigger Shift".into();
+                }
+            });
+            if !self.status_msg.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&self.status_msg).color(palette.accent_cyan))
+                        .wrap(),
+                );
+            }
         });
     }
 
@@ -525,7 +563,7 @@ impl TriggerDesignerState {
         l2_travel: u8,
         r2_travel: u8,
     ) {
-        let width = ui.available_width().clamp(280.0, 560.0);
+        let width = ui.available_width().clamp(220.0, 560.0);
         let height = 132.0_f32;
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());

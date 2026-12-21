@@ -220,6 +220,7 @@ impl SimpleViewState {
                 &snap.input,
                 snap.lightbar_rgb,
                 &snap.jitter,
+                snap.connected,
                 210.0,
             );
             ui.add_space(6.0);

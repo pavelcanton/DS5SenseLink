@@ -206,6 +206,7 @@ fn resolve_download_url(
         .release_api_url
         .as_deref()
         .ok_or_else(|| ModsError::ModHub(format!("mod '{}' has no release_api_url", entry.id)))?;
+    validate_allowlisted_https_url(api_url)?;
     if api_url.ends_with(".zip") {
         return Ok(api_url.to_string());
     }

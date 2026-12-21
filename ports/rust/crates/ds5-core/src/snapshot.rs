@@ -1,6 +1,9 @@
 //! Immutable EngineSnapshot and EngineCommand types exchanged with UI, overlay, and IPC.
 
-use ds5_audio::{HapticsConfig, LiveHapticsStatus, LiveSinkMode, ProcessLoopbackMode};
+use ds5_audio::{
+    HapticsConfig, LiveHapticsStatus, LiveSinkMode, MicDspConfig, MicDspTelemetry,
+    ProcessLoopbackMode,
+};
 use ds5_protocol::hardware::{BoardRevisionInfo, Ds5DongleSnapshot, EdgeTelemetryState};
 use ds5_protocol::reports::{InputState, OutputCommand};
 use ds5_protocol::triggers::{TriggerEffect, TriggerSide};
@@ -64,6 +67,8 @@ pub struct EngineSnapshot {
     pub easy_mode: EasyModeState,
     pub settings: AppSettings,
     pub haptics_status: LiveHapticsStatus,
+    pub mic_dsp_config: MicDspConfig,
+    pub mic_dsp_telemetry: MicDspTelemetry,
     pub manual_audio_pid: Option<u32>,
     pub vcm_history: Vec<f32>,
     pub a2t_history: Vec<f32>,
@@ -186,6 +191,10 @@ pub enum EngineCommand {
     UpdateHapticsConfig {
         config: Box<HapticsConfig>,
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    UpdateMicDspConfig {
+        config: MicDspConfig,
+        reply: Option<oneshot::Sender<Result<MicDspTelemetry, CoreError>>>,
     },
     StartHaptics {
         mode: LiveSinkMode,

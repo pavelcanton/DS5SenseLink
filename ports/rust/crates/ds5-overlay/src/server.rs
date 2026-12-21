@@ -331,15 +331,32 @@ impl OverlayServerHandle {
 
                     let _ = ready_tx.send(Ok(actual_port));
 
-                    let _ = axum::serve(listener, app)
-                        .with_graceful_shutdown(async move {
-                            while !*shutdown_rx.borrow() {
-                                if shutdown_rx.changed().await.is_err() {
-                                    break;
+                    let mut srv_shutdown_rx = shutdown_rx.clone();
+                    let mut srv_handle = tokio::spawn(async move {
+                        let _ = axum::serve(listener, app)
+                            .with_graceful_shutdown(async move {
+                                while !*srv_shutdown_rx.borrow() {
+                                    if srv_shutdown_rx.changed().await.is_err() {
+                                        break;
+                                    }
                                 }
-                            }
-                        })
-                        .await;
+                            })
+                            .await;
+                    });
+
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    // Bounded graceful drain (W5-2-F01): forcibly drop half-open slowloris TCP sockets
+                    // so `overlay.stop()` and `ctl shutdown` never hang past 1.2s.
+                    if tokio::time::timeout(Duration::from_millis(1200), &mut srv_handle)
+                        .await
+                        .is_err()
+                    {
+                        srv_handle.abort();
+                    }
                 });
             })
             .map_err(|e| OverlayError::Runtime(format!("spawn overlay thread: {e}")))?;
@@ -401,9 +418,11 @@ fn is_loopback_origin(origin: &str, expected_port: u16) -> bool {
         return if after_v6.is_empty() {
             expected_port == 80
         } else {
-            after_v6
-                .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().ok() == Some(expected_port))
+            after_v6.strip_prefix(':').is_some_and(|p| {
+                !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().ok() == Some(expected_port)
+            })
         };
     }
     let (host, port_opt) = match rest.split_once(':') {
@@ -414,7 +433,11 @@ fn is_loopback_origin(origin: &str, expected_port: u16) -> bool {
         return false;
     }
     match port_opt {
-        Some(p) => p.parse::<u16>().ok() == Some(expected_port),
+        Some(p) => {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().ok() == Some(expected_port)
+        }
         None => expected_port == 80,
     }
 }

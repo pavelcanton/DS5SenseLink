@@ -65,14 +65,12 @@ impl ProOverviewState {
         card_frame(palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(Tr::TabOverview.get(lang)).size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pill_badge(
-                        ui,
-                        palette.bg_elevated,
-                        palette.accent_cyan,
-                        &snap.device.product_name,
-                    );
-                });
+                pill_badge(
+                    ui,
+                    palette.bg_elevated,
+                    palette.accent_cyan,
+                    &snap.device.product_name,
+                );
             });
             ui.add_space(6.0);
 
@@ -82,6 +80,7 @@ impl ProOverviewState {
                 &snap.input,
                 snap.lightbar_rgb,
                 &snap.jitter,
+                snap.connected,
                 215.0,
             );
 
@@ -121,7 +120,7 @@ impl ProOverviewState {
             }
 
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
                 draw_gyro_tilt_horizon(ui, palette, snap.imu_euler_deg);
                 ui.add_space(6.0);
                 inner_frame(palette).show(ui, |ui| {
@@ -161,29 +160,27 @@ impl ProOverviewState {
                     .size(14.5)
                     .strong(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("USB").clicked() {
-                        let _ = engine.send(EngineCommand::ReconnectHardware {
-                            prefer_mock: false,
-                            wire_mode: ConnectionMode::Usb,
-                            reply: None,
-                        });
-                    }
-                    if ui.small_button("Mock BT").clicked() {
-                        let _ = engine.send(EngineCommand::ReconnectHardware {
-                            prefer_mock: true,
-                            wire_mode: ConnectionMode::Bluetooth,
-                            reply: None,
-                        });
-                    }
-                    if ui.small_button("Mock USB").clicked() {
-                        let _ = engine.send(EngineCommand::ReconnectHardware {
-                            prefer_mock: true,
-                            wire_mode: ConnectionMode::Usb,
-                            reply: None,
-                        });
-                    }
-                });
+                if ui.small_button("USB").clicked() {
+                    let _ = engine.send(EngineCommand::ReconnectHardware {
+                        prefer_mock: false,
+                        wire_mode: ConnectionMode::Usb,
+                        reply: None,
+                    });
+                }
+                if ui.small_button("Mock BT").clicked() {
+                    let _ = engine.send(EngineCommand::ReconnectHardware {
+                        prefer_mock: true,
+                        wire_mode: ConnectionMode::Bluetooth,
+                        reply: None,
+                    });
+                }
+                if ui.small_button("Mock USB").clicked() {
+                    let _ = engine.send(EngineCommand::ReconnectHardware {
+                        prefer_mock: true,
+                        wire_mode: ConnectionMode::Usb,
+                        reply: None,
+                    });
+                }
             });
             ui.add_space(6.0);
 
@@ -349,6 +346,8 @@ impl ProOverviewState {
             // Mock Input Simulator
             if snap.device.connection_mode == ConnectionMode::Mock {
                 ui.separator();
+                self.mock_l2 = snap.input.l2;
+                self.mock_r2 = snap.input.r2;
                 let mut changed = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Mock:");
@@ -376,6 +375,6 @@ impl ProOverviewState {
 fn metric_tile(ui: &mut Ui, palette: &Palette, label: &str, value: &str) {
     inner_frame(palette).show(ui, |ui| {
         ui.label(RichText::new(label).color(palette.text_muted).size(10.5));
-        ui.label(RichText::new(value).strong().size(13.0));
+        ui.add(egui::Label::new(RichText::new(value).strong().size(13.0)).truncate());
     });
 }

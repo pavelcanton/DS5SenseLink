@@ -761,22 +761,24 @@ impl GamesModsState {
                 let mut rollback_tx: Option<String> = None;
                 for (tx_id, m, backup_intact) in &self.installed_mods {
                     inner_frame(palette).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(&m.mod_id);
-                            ui.label(format!("{} -> {}", m.version, m.game_leaf));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let btn = egui::Button::new(if *backup_intact {
-                                        Tr::RollbackMod.get(lang)
-                                    } else {
-                                        Tr::BackupCorruptBlocked.get(lang)
-                                    });
-                                    if ui.add_enabled(*backup_intact && !busy, btn).clicked() {
-                                        rollback_tx = Some(tx_id.clone());
-                                    }
-                                },
-                            );
+                        // W5-3-F02: keep metadata and rollback/corrupt-backup CTA on separate rows
+                        // so long RU disabled labels never overlap mod/game text at any width.
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&m.mod_id);
+                                ui.label(format!("{} -> {}", m.version, m.game_leaf));
+                            });
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let btn = egui::Button::new(if *backup_intact {
+                                    Tr::RollbackMod.get(lang)
+                                } else {
+                                    Tr::BackupCorruptBlocked.get(lang)
+                                });
+                                if ui.add_enabled(*backup_intact && !busy, btn).clicked() {
+                                    rollback_tx = Some(tx_id.clone());
+                                }
+                            });
                         });
                     });
                     ui.add_space(4.0);

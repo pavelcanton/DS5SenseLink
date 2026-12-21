@@ -4,13 +4,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ds5_audio::{AudioError, BtHapticsSink, LiveHapticsStatus};
+use ds5_audio::{
+    AudioError, BtHapticsSink, LiveHapticsStatus, MicDspConfig, MicDspProcessor, MicDspTelemetry,
+};
 use ds5_mods::DsxServerCallbacks;
 use ds5_protocol::constants::{LedBrightness, MuteLedMode};
 use ds5_protocol::hardware::decode_edge_telemetry;
 use ds5_protocol::recipes::decode_recipe;
 use ds5_protocol::reports::{InputState, OutputCommand};
-use ds5_protocol::triggers::TriggerEffect;
+use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
 use ds5_telemetry::{TelemetryFrame, telemetry_to_output_command};
 use ds5_transport::{ConnectionMode, ControllerTransport};
 use tokio::sync::{mpsc, watch};
@@ -138,6 +140,58 @@ pub(super) fn format_tx_hex(raw: &[u8]) -> String {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Validates `config`, constructs `MicDspProcessor`, and executes `process_in_place` on a
+/// deterministic 50 ms 440 Hz reference speech frame so `EngineSnapshot::mic_dsp_telemetry`
+/// always reflects live DSP gate/HPF/boost metrics (W5-1-F01).
+pub(super) fn evaluate_mic_dsp_config(config: &MicDspConfig) -> Result<MicDspTelemetry, CoreError> {
+    let mut proc = MicDspProcessor::new(config.clone())?;
+    let sr = f64::from(config.sample_rate.max(8_000));
+    let n = ((sr * 0.05).round() as usize).clamp(128, 4_800);
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = (i as f64) / sr;
+        // 440 Hz speech-band probe @ -24 dBFS (~0.063 linear)
+        samples.push((0.063 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32);
+    }
+    Ok(proc.process_in_place(&mut samples))
+}
+
+pub(super) fn push_tx_wiretap(
+    tap: &WiretapBuffer,
+    now_ms: u64,
+    tx_count: u64,
+    resolved: &ResolvedArbitration,
+    raw_len: usize,
+) {
+    tap.push(
+        now_ms,
+        "hid_tx",
+        &format!(
+            "TX #{tx_count} [{} / {}]",
+            resolved.active_source.as_str(),
+            resolved.label
+        ),
+        &format!(
+            "L2={:?} R2={:?} Rumble=({},{}) Len={}B",
+            resolved
+                .command
+                .left_trigger
+                .as_ref()
+                .map(|t| t.mode)
+                .unwrap_or(TriggerMode::Off),
+            resolved
+                .command
+                .right_trigger
+                .as_ref()
+                .map(|t| t.mode)
+                .unwrap_or(TriggerMode::Off),
+            resolved.command.motor_left,
+            resolved.command.motor_right,
+            raw_len
+        ),
+    );
 }
 
 pub(super) fn build_dsx_callbacks(
@@ -286,6 +340,8 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
     let dev_info = p.transport.device_info();
     let profile_ids = p.profiles.iter().map(|pr| pr.id.clone()).collect();
     let overlay_port = p.settings.overlay_port;
+    let mic_dsp_config = p.settings.mic_dsp.clone();
+    let mic_dsp_telemetry = evaluate_mic_dsp_config(&mic_dsp_config).unwrap_or_default();
     EngineSnapshot {
         running: true,
         connected: p.transport.is_connected(),
@@ -331,6 +387,8 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
         easy_mode: p.easy_mode,
         settings: p.settings,
         haptics_status: p.haptics_status,
+        mic_dsp_config,
+        mic_dsp_telemetry,
         manual_audio_pid: None,
         vcm_history: Vec::new(),
         a2t_history: Vec::new(),

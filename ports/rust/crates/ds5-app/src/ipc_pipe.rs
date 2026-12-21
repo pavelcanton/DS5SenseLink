@@ -609,9 +609,9 @@ fn dispatch_ipc_request(
             }
         }
         "stop" | "shutdown" => {
-            overlay.stop();
             shutdown_request.store(true, Ordering::SeqCst);
             engine.shutdown();
+            overlay.stop();
             IpcResponse::ok_val("Shutdown initiated", json!({"stopping": true}))
         }
         other => IpcResponse::err(format!("Unknown IPC op: {other}")),

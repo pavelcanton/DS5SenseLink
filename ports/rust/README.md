@@ -11,7 +11,7 @@ Pure-native Windows DualSense & DualSense Edge Studio (`ports/rust/`) with zero 
     - `https://raw.githubusercontent.com/...` — Catalog Sync when explicitly triggered by the user (`sync-catalogs`).
     - `https://api.github.com/...`, `https://github.com/...`, `https://objects.githubusercontent.com/...`, `https://release-assets.githubusercontent.com/...`, `https://codeload.github.com/...` — Pinned SHA-256 Mod Hub release downloads when explicitly requested by the user.
     - NexusMods mods are **never** downloaded automatically (`nexus:<game>/<id>` URL validator only; users download archives manually in their own browser and install verified local `.zip` files via Mod Hub).
-    - DS5Dongle is strictly read-only (`0xF7`/`0xF8` probe only; `0xF0–0xF6` flash writes blocked) and `steam://` URIs are never auto-launched.
+    - DS5Dongle is strictly read-only (`0xF7`/`0xF8`/`0xF9` probe only; `0xF6`/`0xFA`/`0xFB` flash writes blocked) and `steam://` URIs are never auto-launched.
 - **Opt-In OBS Studio Overlay (`LEGAL-004` Streamer Privacy Caveat):**
   - The local loopback HTTP/WebSocket `/overlay` server (`127.0.0.1`) is **OFF by default** (0 open TCP sockets at idle) and port `3240` is hard-blocked.
   - Passing `?show_exe=1` (or `ctl overlay-url --show-exe`) intentionally displays the active foreground game executable name on the OBS browser source overlay. Streamers who do not want running `.exe` names shown on stream should omit `show_exe=1` (default OFF).

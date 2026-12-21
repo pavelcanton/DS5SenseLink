@@ -24,19 +24,25 @@ pub(crate) fn draw_dualsense_widget(
     input: &InputState,
     lightbar_rgb: [u8; 3],
     jitter: &JitterSnapshot,
+    connected: bool,
     compact_height: f32,
 ) {
-    let desired = Vec2::new(ui.available_width().max(260.0), compact_height);
+    let bat_txt = if connected {
+        format!("{}%", input.battery_percent)
+    } else {
+        "—".to_string()
+    };
+    let desired = Vec2::new(ui.available_width().max(240.0), compact_height);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Image,
             true,
             format!(
-                "DualSense controller live telemetry: L2 {}%, R2 {}%, Battery {}%",
+                "DualSense controller live telemetry: L2 {}%, R2 {}%, Battery {}",
                 (f32::from(input.l2) / 2.55).round() as u8,
                 (f32::from(input.r2) / 2.55).round() as u8,
-                input.battery_percent
+                bat_txt
             ),
         )
     });
@@ -347,15 +353,15 @@ pub(crate) fn draw_dualsense_widget(
     // Compact bottom telemetry caption
     let telem = if jitter.sample_count > 0 {
         format!(
-            "{:.0} Hz · p99 {} us · Bat {}%",
-            jitter.polling_hz, jitter.p99_us, input.battery_percent
+            "{:.0} Hz · p99 {} us · Bat {}",
+            jitter.polling_hz, jitter.p99_us, bat_txt
         )
     } else {
         format!(
-            "L2: {}% · R2: {}% · Bat: {}%",
+            "L2: {}% · R2: {}% · Bat: {}",
             (f32::from(input.l2) / 2.55).round() as u8,
             (f32::from(input.r2) / 2.55).round() as u8,
-            input.battery_percent
+            bat_txt
         )
     };
     p.text(
