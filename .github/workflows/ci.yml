@@ -29,6 +29,7 @@ jobs:
       - name: Set up Python 3.13.18 (CVE-2026-115557 patched via uv)
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           python-version: "3.13.18"
           require-checksums: true
           enable-cache: false

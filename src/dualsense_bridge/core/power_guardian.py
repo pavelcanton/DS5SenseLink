@@ -380,9 +380,13 @@ class Win32BtDisconnectOps:
     """Default Win32 Bluetooth ACL disconnect ops via IOCTL_BTH_DISCONNECT_DEVICE only."""
     def __init__(
         self, *, bthprops: Any, kernel32: Any,
-        get_last_error: Callable[[], int] = ctypes.get_last_error,
+        get_last_error: Callable[[], int] | None = None,
     ) -> None:
-        self._bthprops, self._kernel32, self._get_last_error = bthprops, kernel32, get_last_error
+        self._bthprops, self._kernel32 = bthprops, kernel32
+        self._get_last_error: Callable[[], int] = (
+            get_last_error if get_last_error is not None
+            else getattr(ctypes, "get_last_error", lambda: 0)
+        )
     @classmethod
     def from_system(cls) -> Win32BtDisconnectOps:
         bth, k32 = _load_win32_bt_libs()

@@ -271,7 +271,7 @@ _CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE = 0
 _CM_NOTIFY_ACTION_ARRIVAL = 0
 _CM_NOTIFY_ACTION_REMOVAL = 1
 _CM_TAG_HID, _CM_TAG_AUDIO = 1, 2
-_CM_CB_PROTO = ctypes.WINFUNCTYPE(
+_CM_CB_PROTO: Any = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
     wintypes.DWORD,
     ctypes.c_void_p,
     ctypes.c_void_p,

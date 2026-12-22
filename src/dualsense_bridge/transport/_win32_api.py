@@ -153,6 +153,10 @@ class _Overlapped(ctypes.Structure):
     ]
 
 
+def _no_win32_last_error() -> int:
+    return 0
+
+
 @dataclass(frozen=True, slots=True)
 class _Win32HidLibs:
     """Bound Win32 DLL handles (injectable for deterministic tests)."""
@@ -160,7 +164,7 @@ class _Win32HidLibs:
     setupapi: Any
     hid: Any
     kernel32: Any
-    get_last_error: Callable[[], int] = ctypes.get_last_error
+    get_last_error: Callable[[], int] = getattr(ctypes, "get_last_error", _no_win32_last_error)
 
 
 def _bind_setupapi() -> ctypes.WinDLL:

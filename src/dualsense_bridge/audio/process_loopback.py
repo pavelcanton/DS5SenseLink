@@ -47,7 +47,8 @@ _SUPPORTED_HANDLER_IIDS = frozenset({
 _EXCLUDED_PROCESS_NAMES: frozenset[str] = frozenset({"system", "system idle process"})
 _MAX_TOOLHELP_ITERATIONS: int = 32_768
 
-_byref, _P, _WFN = ctypes.byref, ctypes.POINTER, ctypes.WINFUNCTYPE
+_byref, _P = ctypes.byref, ctypes.POINTER
+_WFN: Any = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
 _LONG, _INT, _VOIDP, _I64 = ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64
 _DWORD, _UINT, _ULONG, _WORD = wintypes.DWORD, wintypes.UINT, wintypes.ULONG, wintypes.WORD
 _LPCWSTR = wintypes.LPCWSTR
