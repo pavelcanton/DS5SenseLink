@@ -16,8 +16,8 @@ import tempfile
 import time
 import uuid
 import zipfile
-from collections.abc import Collection, Iterator, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from typing import BinaryIO, TypeVar, cast
 
 from dualsense_bridge.mods._fs_safe import (
@@ -29,6 +29,10 @@ from dualsense_bridge.mods._fs_safe import (
     atomic_write_json,
     read_bounded_json_file,
     scrub_windows_paths,
+)
+from dualsense_bridge.mods._installer_integrity import (
+    cleanup_obsolete_prior_created,
+    compute_installed_file_hashes,
 )
 from dualsense_bridge.mods._installer_overlap import (
     allocate_install_seq,
@@ -120,11 +124,13 @@ class InstalledModRecord:
     version: str = ""
     game_id: str = ""
     install_seq: int = 0
+    file_hashes: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
         data["created_files"] = list(self.created_files)
         data["backed_up_files"] = list(self.backed_up_files)
+        data["file_hashes"] = dict(self.file_hashes)
         return data
 
     def to_public_dict(self) -> dict[str, object]:
@@ -711,21 +717,17 @@ def _snapshot_installed_mod_files(
 
 
 def _extract_members_atomic_impl(
-    zf: zipfile.ZipFile,
-    members: list[tuple[zipfile.ZipInfo, pathlib.Path]],
-    target_root: pathlib.Path,
-    backup_files_dir: pathlib.Path,
-    max_uncompressed_bytes: int,
-    created_dirs_out: list[pathlib.Path] | None = None,
-    rollback_state: list[bool] | None = None,
-    preserved_backups: Collection[str] = (),
+    zf: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, pathlib.Path]],
+    target_root: pathlib.Path, backup_files_dir: pathlib.Path, max_uncompressed_bytes: int,
+    created_dirs_out: list[pathlib.Path] | None = None, rollback_state: list[bool] | None = None,
+    preserved_backups: Collection[str] = (), prior_created_files: Collection[str] = (),
 ) -> tuple[list[str], list[str]]:
     is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
     write_fn = _facade_hook("_write_member_bounded", _write_member_bounded)
-    created: list[str] = []
-    backed_up: list[str] = []
+    created, backed_up = list[str](), list[str]()
     created_dirs = created_dirs_out if created_dirs_out is not None else []
     preserved_set = {p.casefold() for p in preserved_backups}
+    prior_created_set = {p.casefold() for p in prior_created_files} - preserved_set
     remaining = max_uncompressed_bytes
     if is_sym(backup_files_dir):
         raise ValueError("Refusing symlink/junction backup files directory")
@@ -742,8 +744,11 @@ def _extract_members_atomic_impl(
                     f"File/directory collision: target is a directory: {rel.as_posix()!r}"
                 )
             rel_posix = rel.as_posix()
-            if rel_posix.casefold() in preserved_set:
+            rel_fold = rel_posix.casefold()
+            if rel_fold in preserved_set:
                 backed_up.append(rel_posix)
+            elif rel_fold in prior_created_set:
+                created.append(rel_posix)
             elif dest.exists():
                 _backup_existing_target(dest, backup_root, rel)
                 backed_up.append(rel_posix)
@@ -913,34 +918,21 @@ def _handoff_overlapping_uninstall_locked(
 
 
 def _write_install_manifest_impl(
-    safe_id: str,
-    target_root: pathlib.Path,
-    zip_sha: str,
-    created: list[str],
-    backed_up: list[str],
-    backup_dir: pathlib.Path,
-    manifest_path: pathlib.Path,
-    *,
-    version: str = "",
-    game_id: str = "",
-    install_seq: int | None = None,
+    safe_id: str, target_root: pathlib.Path, zip_sha: str,
+    created: list[str], backed_up: list[str], backup_dir: pathlib.Path,
+    manifest_path: pathlib.Path, *, version: str = "", game_id: str = "",
+    install_seq: int | None = None, file_hashes: Mapping[str, str] | None = None,
 ) -> InstalledModRecord:
     backup_dir.mkdir(parents=True, exist_ok=True)
     seq = (
-        install_seq
-        if install_seq is not None
+        install_seq if install_seq is not None
         else allocate_install_seq(_list_installed_manifests_impl(backup_dir.parent))
     )
     record = InstalledModRecord(
-        mod_id=safe_id,
-        target_dir=str(target_root),
-        zip_sha256=zip_sha,
-        created_files=tuple(created),
-        backed_up_files=tuple(backed_up),
-        installed_at=round(time.time(), 3),
-        version=version,
-        game_id=game_id,
-        install_seq=seq,
+        mod_id=safe_id, target_dir=str(target_root), zip_sha256=zip_sha,
+        created_files=tuple(created), backed_up_files=tuple(backed_up),
+        installed_at=round(time.time(), 3), version=version, game_id=game_id,
+        install_seq=seq, file_hashes=dict(file_hashes) if file_hashes else {},
     )
     write_json = _facade_hook("atomic_write_json", atomic_write_json)
     write_json(manifest_path, record.to_dict())
@@ -952,22 +944,21 @@ def _run_install_transaction_impl(
     backup_dir: pathlib.Path, backup_files_dir: pathlib.Path, manifest_path: pathlib.Path,
     max_uncompressed_bytes: int, *, version: str = "", game_id: str = "",
     preserved_backups: dict[str, pathlib.Path] | None = None,
+    prior_created_files: dict[str, pathlib.Path] | None = None,
 ) -> InstalledModRecord:
     inspect_fn = _facade_hook("inspect_zip_members", inspect_zip_members)
-    created: list[str] = []
-    backed_up: list[str] = []
-    created_dirs: list[pathlib.Path] = []
-    rollback_ok = [True]
-    extracted = False
-    preserved = preserved_backups or {}
-    preserved_restored = not preserved
+    is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
+    created, backed_up, created_dirs = list[str](), list[str](), list[pathlib.Path]()
+    rollback_ok, extracted = [True], False
+    preserved, prior_created = preserved_backups or {}, prior_created_files or {}
+    preserved_restored, prior_cleaned = not preserved, not prior_created
     try:
         with zipfile.ZipFile(zip_source, "r") as zf:
             members = inspect_fn(zf, target_root, max_uncompressed_bytes=max_uncompressed_bytes)
             created, backed_up = _extract_members_atomic_impl(
                 zf, members, target_root, backup_files_dir, max_uncompressed_bytes,
                 created_dirs_out=created_dirs, rollback_state=rollback_ok,
-                preserved_backups=preserved.keys(),
+                preserved_backups=preserved.keys(), prior_created_files=prior_created.keys(),
             )
             extracted = True
         if preserved:
@@ -976,9 +967,16 @@ def _run_install_transaction_impl(
                 restore_fn=_atomic_restore_backup_file,
             )
             preserved_restored = True
+        if prior_created:
+            cleanup_obsolete_prior_created(
+                prior_created, keep_folds=(*created, *backed_up, *preserved.keys()),
+                target_root=target_root, is_sym=is_sym,
+            )
+            prior_cleaned = True
+        hashes = compute_installed_file_hashes(target_root, [*created, *backed_up])
         return _write_install_manifest_impl(
             safe_id, target_root, zip_sha, created, backed_up, backup_dir, manifest_path,
-            version=version, game_id=game_id,
+            version=version, game_id=game_id, file_hashes=hashes,
         )
     except BaseException:
         if extracted:
@@ -986,6 +984,6 @@ def _run_install_transaction_impl(
                 target_root, backup_files_dir, created, backed_up, created_dirs,
                 "Post-extract rollback", prune_parents=False,
             )
-        if rollback_ok[0] and preserved_restored:
+        if rollback_ok[0] and preserved_restored and prior_cleaned:
             _cleanup_backup_dir_quiet(backup_dir)
         raise

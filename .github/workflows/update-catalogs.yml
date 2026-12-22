@@ -14,7 +14,7 @@ concurrency:
 jobs:
   check-catalogs:
     name: Check Upstream GitHub Mod Releases
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
@@ -26,17 +26,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.13
+      - name: Set up Python 3.13.18
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.13.18" # CVE-2026-115557 patched CPython
 
-      - name: Install hash-verified runtime dependencies and package
+      - name: Install hash-verified runtime and catalog CI dependencies
         shell: bash
         run: |
+          set -euo pipefail
+          python -c "import sys; assert sys.version_info >= (3, 13, 18), sys.version"
           python -m pip install --require-hashes -r requirements.lock
-          python -m pip install --no-deps -e .
-          python -m pip install "pytest>=8.0.0" "pytest-cov>=5.0.0"
+          python -m pip install --require-hashes -r requirements-catalog-ci.lock
+          python -m pip install --no-build-isolation --no-deps -e .
 
       - name: Check upstream releases and validate catalogs
         id: check

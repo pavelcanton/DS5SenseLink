@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 import dualsense_bridge.telemetry.models as _tm
 import dualsense_bridge.telemetry.parsers as _tp
+from dualsense_bridge.core._runtime._fs_guard import CrossLoopAsyncGate
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.telemetry.models import (
     FORBIDDEN_TELEMETRY_PORT,
@@ -401,11 +402,12 @@ async def _await_task_shutdown(
         return
     if not task.done():
         task.cancel()
+    current = asyncio.current_task()
+    base_canc = current.cancelling() if current is not None else 0
     try:
         await task
     except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if not task.cancelled() or (current is not None and current.cancelling() > 0):
+        if not task.cancelled() or (current is not None and current.cancelling() > base_canc):
             raise
     except Exception as exc:
         logger.warning("Telemetry poll task ended with error during stop: %s", exc)
@@ -446,8 +448,7 @@ class TelemetryManager:
         self._shm_reader, self._shm_stale_timeout_s = shm_reader, stale
         self._use_persistent_shm = shm_reader is read_win32_shared_memory
         self._shm_views, self._f1_assembler = _make_shm_views(), F1TelemetryAssembler()
-        self._lifecycle_lock: asyncio.Lock | None = None
-        self._lifecycle_loop: asyncio.AbstractEventLoop | None = None
+        self._lifecycle_lock = CrossLoopAsyncGate()
         self._lifecycle_gen, self._running = 0, False
         self._state_lock, self._socket_op_lock = threading.Lock(), threading.Lock()
         self._poll_lock = threading.Lock()
@@ -472,12 +473,8 @@ class TelemetryManager:
             for view in list((getattr(self, "_shm_views", None) or {}).values()):
                 with _suppress(Exception):
                     view.close()
-    def _get_lifecycle_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        with self._state_lock:
-            if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
-                self._lifecycle_lock, self._lifecycle_loop = asyncio.Lock(), loop
-            return self._lifecycle_lock
+    def _get_lifecycle_lock(self) -> CrossLoopAsyncGate:
+        return self._lifecycle_lock
     @property
     def is_running(self) -> bool:
         with self._state_lock:
@@ -567,8 +564,10 @@ class TelemetryManager:
                 else self._poll_loop(1.0 / effective_hz)
             )
             task = asyncio.create_task(coro)
-            def _on_poll_done(_t: asyncio.Task[None]) -> None:
+            def _on_poll_done(t: asyncio.Task[None]) -> None:
                 try:
+                    if not t.cancelled() and (exc := t.exception()) is not None:
+                        logger.warning("Telemetry poll task failed: %s", exc)
                     self._cleanup_resources(expected_gen=my_gen)
                 finally:
                     done_evt.set()
@@ -674,9 +673,17 @@ class TelemetryManager:
         with self._state_lock:
             return self._running and self._lifecycle_gen == run_gen
     async def _run_poll_ticks(self, interval_s: float, run_gen: int | None = None) -> None:
+        loop = asyncio.get_running_loop()
         next_tick = time.perf_counter()
         while self._is_run_active(run_gen):
-            self._safe_poll_once()
+            tick_fut = loop.run_in_executor(None, self._safe_poll_once)
+            try:
+                await asyncio.shield(tick_fut)
+            except asyncio.CancelledError:
+                if not tick_fut.done():
+                    with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(asyncio.shield(tick_fut), timeout=1.0)
+                raise
             if not self._is_run_active(run_gen):
                 break
             next_tick += interval_s

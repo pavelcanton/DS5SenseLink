@@ -258,11 +258,13 @@ def _is_protected_env_root(resolved: pathlib.Path) -> bool:
             continue
         if resolved == exact or exact.is_relative_to(resolved):
             return True
-        if var == "USERPROFILE" and (
-            resolved.is_relative_to(exact / ".ssh")
-            or resolved.is_relative_to(exact / "AppData" / "LocalLow")
-        ):
-            return True
+        if var == "USERPROFILE":
+            if resolved.is_relative_to(exact):
+                rel_parts = resolved.relative_to(exact).parts
+                if rel_parts and rel_parts[0].startswith("."):
+                    return True
+            if resolved.is_relative_to(exact / "AppData" / "LocalLow"):
+                return True
         if var == "LOCALAPPDATA" and (
             any(resolved.is_relative_to(exact / sub) for sub in _LOCALAPPDATA_BLOCKED_SUBDIRS)
             or resolved.is_relative_to(exact.parent / "LocalLow")
@@ -746,13 +748,26 @@ class _DirScanCache:
     def __init__(self, budget: int) -> None:
         self.remaining = max(0, budget)
         self._cache: dict[pathlib.Path, tuple[list[pathlib.Path], list[pathlib.Path]]] = {}
+        self._safe_dirs: dict[pathlib.Path, bool] = {}
+
+    def mark_safe(self, cur: pathlib.Path) -> None:
+        self._safe_dirs[cur] = True
+
+    def is_safe_dir(self, cur: pathlib.Path) -> bool:
+        cached = self._safe_dirs.get(cur)
+        if cached is not None:
+            return cached
+        is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
+        safe = not is_sym(cur)
+        self._safe_dirs[cur] = safe
+        return safe
 
     def scan(self, cur: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
         cached = self._cache.get(cur)
         if cached is not None:
             return cached
         is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
-        if self.remaining <= 0 or is_sym(cur):
+        if self.remaining <= 0 or not self.is_safe_dir(cur):
             return [], []
         self.remaining -= 1
         files: list[pathlib.Path] = []
@@ -789,6 +804,9 @@ class _DirScanCache:
             elif is_d and not is_sym(child):
                 dirs.append(child)
         self._cache[cur] = (files, dirs)
+        self._safe_dirs[cur] = True
+        for child_dir in dirs:
+            self._safe_dirs[child_dir] = True
         return files, dirs
 
     def list_child_dirs(
@@ -847,7 +865,7 @@ class _DirScanCache:
     ) -> list[pathlib.Path]:
         buckets: list[list[pathlib.Path]] = []
         for base in base_dirs:
-            if is_symlink_or_reparse(base):
+            if not self.is_safe_dir(base):
                 continue
             pdirs = self.resolve_layout_dirs(base, prefix) if prefix else [base]
             cands: list[pathlib.Path] = []
@@ -928,6 +946,43 @@ def check_id_case_collision(
                 raise ValueError(
                     f"Case-colliding {kind} id {new_id!r} conflicts with existing {item.id!r}"
                 )
+
+
+def validate_user_mod_policy(
+    entry: Any,
+    protected_layers: Sequence[Sequence[Any]],
+    user_layer: Sequence[Any] = (),
+) -> None:
+    """Enforce SEC-001: forbid user_mods shadowing curated mods or claiming trust='verified'."""
+    entry_id = str(getattr(entry, "id", ""))
+    folded = entry_id.casefold()
+    for bucket in protected_layers:
+        for item in bucket:
+            if item.id.casefold() == folded:
+                raise ValueError(
+                    f"User mod id {entry_id!r} cannot shadow curated catalog mod {item.id!r}"
+                )
+    if getattr(entry, "trust", None) == "verified":
+        raise ValueError(
+            f"User mod {entry_id!r} cannot claim trust='verified'; "
+            "use 'community' or 'nexus_compliant'"
+        )
+    if user_layer:
+        check_id_case_collision(entry_id, (user_layer,), kind="mod")
+
+
+def sanitize_merged_user_mod(
+    entry: _T, protected_fold: frozenset[str]
+) -> _T | None:
+    """Drop user mods shadowing curated IDs and strip trust='verified' on disk load."""
+    entry_id = str(getattr(entry, "id", ""))
+    if entry_id.casefold() in protected_fold:
+        return None
+    if getattr(entry, "trust", None) == "verified":
+        copy_fn = getattr(entry, "model_copy", None)
+        if callable(copy_fn):
+            return cast(_T, copy_fn(update={"trust": "community"}))
+    return entry
 
 
 def replace_or_append_user(

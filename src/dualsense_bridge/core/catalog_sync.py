@@ -146,18 +146,15 @@ def validate_catalog_sync_url(url: str) -> str:
     if not parsed.path.endswith(".json") or not canon_path.endswith(".json"):
         raise ValueError("Catalog sync URL must target a .json file")
     return url
-slugify_user_id = _sp.slugify_user_id
-_resolve_user_entry_id = _sp.resolve_user_entry_id
-_check_id_case_collision = _sp.check_id_case_collision
-_replace_or_append_user = _sp.replace_or_append_user
+slugify_user_id, _resolve_user_entry_id = _sp.slugify_user_id, _sp.resolve_user_entry_id
+_check_id_case_collision, _validate_user_mod_policy = (
+    _sp.check_id_case_collision, _sp.validate_user_mod_policy)
+_replace_or_append_user, _sanitize_merged_user_mod = (
+    _sp.replace_or_append_user, _sp.sanitize_merged_user_mod)
 def _encode_bounded_catalog_json(payload: Any) -> str:
     return _fg.encode_bounded_json(
-        payload,
-        max_bytes=MAX_CATALOG_JSON_BYTES,
-        max_depth=_MAX_CATALOG_JSON_DEPTH,
-        label="Catalog JSON payload",
-        trailing_newline=True,
-    )
+        payload, max_bytes=MAX_CATALOG_JSON_BYTES, max_depth=_MAX_CATALOG_JSON_DEPTH,
+        label="Catalog JSON payload", trailing_newline=True)
 def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
     atomic_write_text(path, _encode_bounded_catalog_json(payload))
 _EntryT = TypeVar("_EntryT", GameCatalogEntry, ModCatalogEntry)
@@ -334,8 +331,7 @@ class CatalogManager:
         self._load_disk_overlays()
         self._rebuild_merged()
     def _load_sync_meta(self) -> int | None:
-        meta_raw = _read_local_json(self._dir / _SYNC_META_FILE)
-        if not isinstance(meta_raw, dict):
+        if not isinstance(meta_raw := _read_local_json(self._dir / _SYNC_META_FILE), dict):
             return None
         raw_ts = meta_raw.get("last_sync_ts")
         if not isinstance(raw_ts, bool) and isinstance(raw_ts, (int, float)):
@@ -380,8 +376,7 @@ class CatalogManager:
         bundled_fold = {g.id.casefold(): g for g in self._bundled_games}
         self._synced_games = tuple(_scrub_deprecated_game_mods(synced_g, bundled_fold))
         self._synced_mods = tuple(_filter_deprecated_synced_mods(synced_m))
-        guide_raw = _read_local_json(self._dir / _SYNCED_GUIDE_FILE)
-        if guide_raw is not None:
+        if (guide_raw := _read_local_json(self._dir / _SYNCED_GUIDE_FILE)) is not None:
             try:
                 self._synced_guide = _parse_buyers_guide(guide_raw)
             except ValueError as exc:
@@ -391,8 +386,7 @@ class CatalogManager:
     def _load_optional_list(
         self, filename: str, parser: Callable[..., list[_EntryT]]
     ) -> list[_EntryT]:
-        raw = _read_local_json(self._dir / filename)
-        if raw is None:
+        if (raw := _read_local_json(self._dir / filename)) is None:
             return []
         try:
             return parser(raw, require_non_empty=False)
@@ -400,9 +394,10 @@ class CatalogManager:
             logger.warning("Ignoring invalid %s: %s", filename, type(exc).__name__)
             return []
     def _merge_mods_layer(self) -> tuple[dict[str, ModCatalogEntry], dict[str, CatalogSource]]:
-        m_map: dict[str, ModCatalogEntry] = {}
-        m_src, m_fold = dict[str, CatalogSource](), dict[str, str]()
+        m_map, m_src, m_fold = (
+            dict[str, ModCatalogEntry](), dict[str, CatalogSource](), dict[str, str]())
         bundled_fold = {m.id.casefold(): m for m in self._bundled_mods}
+        prot_fold = frozenset(m.id.casefold() for m in (*self._bundled_mods, *self._synced_mods))
         ban = _DEPRECATED_SYNCED_MOD_IDS
         m_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
             ("bundled", self._bundled_mods), ("synced", self._synced_mods),
@@ -412,6 +407,11 @@ class CatalogManager:
                 folded = m.id.casefold()
                 if src_name == "synced" and folded in ban:
                     continue
+                if src_name == "user":
+                    if (cleaned_u := _sanitize_merged_user_mod(m, prot_fold)) is None:
+                        logger.warning("Ignoring user mod %r shadowing curated entry", m.id)
+                        continue
+                    m = cleaned_u
                 base = bundled_fold.get(folded) if src_name == "synced" else None
                 item = _merge_synced_mod_with_bundled(base, m) if base is not None else m
                 clean_req = tuple(r for r in item.requires if r.casefold() not in ban)
@@ -705,7 +705,8 @@ class CatalogManager:
                 existing_folded_ids=existing_ids, existing_user_labels=user_labels,
                 existing_user_ids_by_fold=user_ids_fold)
             entry = ModCatalogEntry.model_validate(data)
-            _check_id_case_collision(entry.id, buckets, kind="mod")
+            _validate_user_mod_policy(
+                entry, (self._bundled_mods, self._synced_mods), self._user_mods)
             updated = _replace_or_append_user(self._user_mods, entry, kind="mod")
             self._write_user_bucket(
                 _USER_MODS_FILE, self._user_mods_corrupt, updated, self._user_mod_extras)
@@ -720,8 +721,7 @@ class CatalogManager:
             if len(updated) == len(self._user_mods):
                 raise KeyError(f"Custom mod not found: {safe_id}")
             next_extras = {k: v for k, v in self._user_mod_extras.items() if k != safe_id}
-            self._write_user_bucket(
-                _USER_MODS_FILE, self._user_mods_corrupt, updated, next_extras)
+            self._write_user_bucket(_USER_MODS_FILE, self._user_mods_corrupt, updated, next_extras)
             self._user_mod_extras = next_extras
             self._user_mods_corrupt, self._user_mods = False, updated
             self._rebuild_merged()
@@ -746,8 +746,7 @@ class CatalogManager:
             g_cur = _replace_or_append_user(g_cur, e, kind="game")
         m_cur: list[ModCatalogEntry] = [] if replace else list(self._user_mods)
         for m in mods:
-            _check_id_case_collision(
-                m.id, (self._bundled_mods, self._synced_mods, m_cur), kind="mod")
+            _validate_user_mod_policy(m, (self._bundled_mods, self._synced_mods), m_cur)
             m_cur = _replace_or_append_user(m_cur, m, kind="mod")
         g_ext = {} if replace else dict(self._user_game_extras)
         m_ext = {} if replace else dict(self._user_mod_extras)

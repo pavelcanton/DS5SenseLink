@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
+/* DS5SenseLink v0.8.4 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
 "use strict";
 
 (function () {
@@ -711,11 +711,23 @@
     if (panicInFlight || !window.DSB || typeof window.DSB.apiJson !== "function") return false;
     panicInFlight = true;
     try {
-      await Promise.all([
-        window.DSB.apiJson("/api/triggers", "POST", { side: "left", trigger: { mode: "off" } }),
-        window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: { mode: "off" } }),
-        window.DSB.apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 }),
-      ]);
+      let handled = false;
+      try {
+        const res = await window.DSB.apiJson("/api/panic-reset", "POST", {});
+        if (res && typeof res === "object" && Object.keys(res).length > 0) {
+          handled = true;
+          if (res.state && typeof window.DSB.renderSnapshot === "function") window.DSB.renderSnapshot(res.state);
+        }
+      } catch (err) {
+        if (!err || Number(err.status) !== 404) throw err;
+      }
+      if (!handled) {
+        await Promise.all([
+          window.DSB.apiJson("/api/triggers", "POST", { side: "left", trigger: { mode: "off" } }),
+          window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: { mode: "off" } }),
+          window.DSB.apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 }),
+        ]);
+      }
       if (typeof window.DSB.showAlert === "function") window.DSB.showAlert("Экстренный сброс: курки (0x05) и вибрация отключены.");
       return true;
     } catch (err) {

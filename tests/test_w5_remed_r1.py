@@ -88,9 +88,11 @@ def test_w5r1_spec_excludes_pyexpat_and_bundles_libmpdec_notice() -> None:
     assert "pyexpat" in excludes
     assert "xml" in excludes
     assert "xmlrpc" in excludes
-    assert "libmpdec" in spec_text
-    assert "Stefan Krah" in spec_text
-    assert "BSD-2-Clause" in spec_text
+    assert "build_consolidated_license_texts" in spec_text
+    legal_text = (REPO_ROOT / "src" / "dualsense_bridge" / "legal.py").read_text(encoding="utf-8")
+    assert "libmpdec" in legal_text
+    assert "Stefan Krah" in legal_text
+    assert "BSD-2-Clause" in legal_text
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert '"3.13.18"' in ci_text

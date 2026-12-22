@@ -16,36 +16,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.core._runtime._fs_guard import (
-    atomic_write_text as _guard_atomic_write_text,
-)
-from dualsense_bridge.core._runtime._fs_guard import (
-    encode_bounded_json,
-    is_windows_reserved_name,
-    loads_strict_json,
-    lock_for_path,
-    merge_preserved_extra,
-    quarantine_corrupt_file,
-    read_bounded_regular_text,
-    refuse_symlink_or_reparse,
-    sanitize_json_extra_utf8,
-    split_known_and_extra_fields,
-    strip_extended_path_prefix,
-    sweep_orphan_tmp_files,
-    unlink_with_retry,
-)
-from dualsense_bridge.core._runtime._profile_overrides import (
-    HapticsDspOverrideModel as HapticsDspOverrideModel,
-)
-from dualsense_bridge.core._runtime._profile_overrides import (
-    ReactiveTriggersOverrideModel as ReactiveTriggersOverrideModel,
-)
-from dualsense_bridge.core._runtime._profile_overrides import (
-    TriggerDetentsOverrideModel as TriggerDetentsOverrideModel,
-)
-from dualsense_bridge.core._runtime._profile_overrides import (
-    validate_opt_led_mode,
-)
+from dualsense_bridge.core._runtime import _fs_guard as _fg
+from dualsense_bridge.core._runtime import _profile_overrides as _po
+from dualsense_bridge.core._runtime._backup_journal import recover_pending_backup_journal
 from dualsense_bridge.core.led_effects import DynamicLightbarMode
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -55,22 +28,29 @@ from dualsense_bridge.protocol.triggers import (
     UnsafeTriggerOpcodeError,
 )
 
+HapticsDspOverrideModel = _po.HapticsDspOverrideModel
+ReactiveTriggersOverrideModel = _po.ReactiveTriggersOverrideModel
+TriggerDetentsOverrideModel = _po.TriggerDetentsOverrideModel
+validate_opt_led_mode = _po.validate_opt_led_mode
+_guard_atomic_write_text = _fg.atomic_write_text
+atomic_write_bytes, encode_bounded_json = _fg.atomic_write_bytes, _fg.encode_bounded_json
+is_windows_reserved_name, loads_strict_json = _fg.is_windows_reserved_name, _fg.loads_strict_json
+lock_for_path, merge_preserved_extra = _fg.lock_for_path, _fg.merge_preserved_extra
+quarantine_corrupt_file = _fg.quarantine_corrupt_file
+read_bounded_regular_bytes = _fg.read_bounded_regular_bytes
+read_bounded_regular_text = _fg.read_bounded_regular_text
+refuse_symlink_or_reparse = _fg.refuse_symlink_or_reparse
+sanitize_json_extra_utf8 = _fg.sanitize_json_extra_utf8
+split_known_and_extra_fields = _fg.split_known_and_extra_fields
+strip_extended_path_prefix = _fg.strip_extended_path_prefix
+sweep_orphan_tmp_files, unlink_with_retry = _fg.sweep_orphan_tmp_files, _fg.unlink_with_retry
+
 PrioritySource = Literal[
-    "MOD_UDP",
-    "MANUAL_LAB",
-    "TELEMETRY",
-    "AUDIO_TRIGGER",
-    "GAME_PROFILE",
-    "DEFAULT",
+    "MOD_UDP", "MANUAL_LAB", "TELEMETRY", "AUDIO_TRIGGER", "GAME_PROFILE", "DEFAULT"
 ]
 ProfileOrigin = Literal["builtin", "builtin_override", "custom"]
 _PRIORITY_ORDER: tuple[PrioritySource, ...] = (
-    "MOD_UDP",
-    "MANUAL_LAB",
-    "TELEMETRY",
-    "AUDIO_TRIGGER",
-    "GAME_PROFILE",
-    "DEFAULT",
+    "MOD_UDP", "MANUAL_LAB", "TELEMETRY", "AUDIO_TRIGGER", "GAME_PROFILE", "DEFAULT"
 )
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 MAX_PROFILE_JSON_BYTES: int = 64 * 1024
@@ -84,30 +64,19 @@ _EXTRA_DISALLOWED_PROFILE_CPS: frozenset[int] = frozenset({0x061C, 0x200B, 0x200
 def _is_disallowed_profile_char(ch: str) -> bool:
     cp = ord(ch)
     return (
-        cp < 0x20
-        or cp == 0x7F
-        or 0x80 <= cp <= 0x9F
-        or 0xD800 <= cp <= 0xDFFF
-        or 0x2028 <= cp <= 0x202E
-        or 0x2066 <= cp <= 0x2069
-        or cp in _EXTRA_DISALLOWED_PROFILE_CPS
+        cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF
+        or 0x2028 <= cp <= 0x202E or 0x2066 <= cp <= 0x2069 or cp in _EXTRA_DISALLOWED_PROFILE_CPS
     )
-
-
 def _require_non_bool_int(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an int, got {type(value).__name__}")
     return value
-
-
 def _validate_arbiter_source(source: object) -> PrioritySource:
     if isinstance(source, str) and source in _PRIORITY_ORDER:
         for item in _PRIORITY_ORDER:
             if item == source:
                 return item
     raise ValueError(f"Invalid priority source: {source!r}")
-
-
 def _validate_arbiter_now(now: object) -> float:
     if now is None:
         return time.monotonic()
@@ -120,8 +89,6 @@ def _validate_arbiter_now(now: object) -> float:
     if not math.isfinite(val):
         raise ValueError(f"now must be finite, got {now!r}")
     return val
-
-
 def _validate_arbiter_ttl(ttl_seconds: object) -> float | None:
     if ttl_seconds is None:
         return None
@@ -134,11 +101,7 @@ def _validate_arbiter_ttl(ttl_seconds: object) -> float | None:
     if not math.isfinite(val) or val < 0.0:
         raise ValueError(f"ttl_seconds must be finite and >= 0, got {ttl_seconds!r}")
     return val
-
-
 _MAX_ARBITER_LABEL_LEN = 128
-
-
 def _validate_arbiter_label_req(label: object) -> str:
     if not isinstance(label, str):
         raise ValueError(f"label must be a string, got {type(label).__name__}")
@@ -147,12 +110,8 @@ def _validate_arbiter_label_req(label: object) -> str:
     if any(_is_disallowed_profile_char(ch) for ch in label):
         raise ValueError("label must not contain control, BiDi, or surrogate characters")
     return label
-
-
 def _validate_arbiter_label_opt(label: object) -> str | None:
     return None if label is None else _validate_arbiter_label_req(label)
-
-
 def sanitize_profile_id(profile_id: str) -> str:
     """Validate a profile identifier to prevent path traversal or Windows device-name collisions."""
     if not isinstance(profile_id, str):
@@ -211,17 +170,10 @@ class TriggerConfigModel(BaseModel):
     def to_effect(self) -> TriggerEffect:
         """Convert to immutable domain TriggerEffect (enforcing mode bounds & firewall)."""
         effect = TriggerEffect(
-            mode=self.mode,
-            position=self.position,
-            end_position=self.end_position,
-            strength=self.strength,
-            snap_force=self.snap_force,
-            frequency=self.frequency,
-            first_foot=self.first_foot,
-            second_foot=self.second_foot,
-            amplitude_a=self.amplitude_a,
-            amplitude_b=self.amplitude_b,
-            period=self.period,
+            mode=self.mode, position=self.position, end_position=self.end_position,
+            strength=self.strength, snap_force=self.snap_force, frequency=self.frequency,
+            first_foot=self.first_foot, second_foot=self.second_foot,
+            amplitude_a=self.amplitude_a, amplitude_b=self.amplitude_b, period=self.period,
             zones=tuple(self.zones) if self.zones is not None else None,
         )
         effect.encode()
@@ -230,17 +182,10 @@ class TriggerConfigModel(BaseModel):
     @classmethod
     def from_effect(cls, effect: TriggerEffect) -> TriggerConfigModel:
         return cls(
-            mode=effect.mode,
-            position=effect.position,
-            end_position=effect.end_position,
-            strength=effect.strength,
-            snap_force=effect.snap_force,
-            frequency=effect.frequency,
-            first_foot=effect.first_foot,
-            second_foot=effect.second_foot,
-            amplitude_a=effect.amplitude_a,
-            amplitude_b=effect.amplitude_b,
-            period=effect.period,
+            mode=effect.mode, position=effect.position, end_position=effect.end_position,
+            strength=effect.strength, snap_force=effect.snap_force, frequency=effect.frequency,
+            first_foot=effect.first_foot, second_foot=effect.second_foot,
+            amplitude_a=effect.amplitude_a, amplitude_b=effect.amplitude_b, period=effect.period,
             zones=tuple(effect.zones) if effect.zones is not None else None,
         )
 
@@ -275,26 +220,22 @@ class ProfileConfigModel(BaseModel):
     @classmethod
     def _validate_led_mode(cls, value: object) -> DynamicLightbarMode | None:
         return validate_opt_led_mode(value)
-
     @field_validator("id")
     @classmethod
     def _validate_id(cls, value: str) -> str:
         return sanitize_profile_id(value)
-
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
         if not value.strip() or any(_is_disallowed_profile_char(ch) for ch in value):
             raise ValueError("name must be non-empty without control or surrogate characters")
         return value
-
     @field_validator("description")
     @classmethod
     def _validate_description(cls, value: str) -> str:
         if any(_is_disallowed_profile_char(ch) for ch in value):
             raise ValueError("description must not contain control or surrogate characters")
         return value
-
     @field_validator("lightbar_rgb", mode="before")
     @classmethod
     def _validate_rgb(cls, value: object) -> tuple[int, int, int]:
@@ -306,25 +247,19 @@ class ProfileConfigModel(BaseModel):
         if any(not 0 <= c <= 255 for c in (c0, c1, c2)):
             raise ValueError("RGB channels must be in [0, 255]")
         return (c0, c1, c2)
-
     @field_validator("player_leds", "mute_led", mode="before")
     @classmethod
     def _validate_required_int(cls, value: object) -> int:
         return _require_non_bool_int("LED control field", value)
-
     @field_validator("preserve_audio_haptics", mode="before")
     @classmethod
     def _validate_strict_bool(cls, value: object) -> bool:
         if type(value) is not bool:
-            raise ValueError(
-                f"preserve_audio_haptics must be a bool, got {type(value).__name__}"
-            )
+            raise ValueError(f"preserve_audio_haptics must be a bool, got {type(value).__name__}")
         return value
-
     @field_validator(
         "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
-        "audio_control2", "led_brightness", "motor_power_reduction",
-        mode="before",
+        "audio_control2", "led_brightness", "motor_power_reduction", mode="before",
     )
     @classmethod
     def _validate_optional_hw_int(cls, value: object) -> object:
@@ -340,19 +275,14 @@ class ProfileConfigModel(BaseModel):
         return OutputCommand(
             left_trigger=self.left_trigger.to_effect(),
             right_trigger=self.right_trigger.to_effect(),
-            lightbar_rgb=self.lightbar_rgb,
-            player_leds=self.player_leds,
+            lightbar_rgb=self.lightbar_rgb, player_leds=self.player_leds,
             led_brightness=(
-                LedBrightness(self.led_brightness)
-                if self.led_brightness is not None
+                LedBrightness(self.led_brightness) if self.led_brightness is not None
                 else LedBrightness.HIGH
             ),
-            mute_led=MuteLedMode(self.mute_led),
-            speaker_volume=self.speaker_volume,
-            headphone_volume=self.headphone_volume,
-            mic_volume=self.mic_volume,
-            audio_control=self.audio_control,
-            audio_control2=self.audio_control2,
+            mute_led=MuteLedMode(self.mute_led), speaker_volume=self.speaker_volume,
+            headphone_volume=self.headphone_volume, mic_volume=self.mic_volume,
+            audio_control=self.audio_control, audio_control2=self.audio_control2,
             motor_power_reduction=self.motor_power_reduction,
             preserve_audio_haptics=self.preserve_audio_haptics,
         )
@@ -482,18 +412,14 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
 @dataclass(frozen=True, slots=True)
 class ArbitrationSlot:
     """Single source layer holding a candidate OutputCommand and optional expiry."""
-
     source: PrioritySource
     label: str
     command: OutputCommand
     expires_at: float | None = None
     explicit_led_brightness: bool | None = None
-
-
 @dataclass(frozen=True, slots=True)
 class ResolvedArbitration:
     """Winning output command selected by priority arbitration."""
-
     active_source: PrioritySource
     label: str
     command: OutputCommand
@@ -766,24 +692,16 @@ class CommandArbiter:
             merged = replace(merged, explicit_led_brightness=True)
         for slot in active[1:]:
             merged = merge_output_commands(
-                merged,
-                slot.command,
-                explicit_led_brightness=slot.explicit_led_brightness,
+                merged, slot.command, explicit_led_brightness=slot.explicit_led_brightness
             )
         top = active[-1]
         return ResolvedArbitration(
-            active_source=top.source,
-            label=top.label,
-            command=merged,
+            active_source=top.source, label=top.label, command=merged,
             active_layers=tuple(slot.source for slot in reversed(active)),
         )
-
-
 def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
     """Atomically write UTF-8 text via sibling temp file, fsync, and os.replace."""
     _guard_atomic_write_text(dest, content, replace_fn=os.replace)
-
-
 def _split_disk_profile(raw: Any) -> tuple[Any, dict[str, Any]]:
     if not isinstance(raw, dict):
         return raw, {}
@@ -802,6 +720,24 @@ def _serialize_bounded_profile(payload: Mapping[str, Any]) -> str:
     )
 def _norm_dir_key(path: pathlib.Path) -> str:
     return os.path.normcase(strip_extended_path_prefix(os.path.normpath(str(path))))
+def _validate_profile_raw_bytes(
+    expected_id: str, raw: bytes
+) -> tuple[ProfileConfigModel, dict[str, Any]]:
+    if not isinstance(raw, bytes) or len(raw) > MAX_PROFILE_JSON_BYTES:
+        raise ValueError(f"Profile payload exceeds {MAX_PROFILE_JSON_BYTES}-byte safety cap")
+    text = raw.decode("utf-8-sig")
+    known, extra = _split_disk_profile(loads_strict_json(text, max_depth=16))
+    profile = ProfileConfigModel.model_validate(known)
+    if profile.id != expected_id:
+        raise ValueError(f"Profile id {profile.id!r} != expected {expected_id!r}")
+    profile.to_output_command()
+    return profile, sanitize_json_extra_utf8(extra)
+def _is_valid_profile_raw_bytes(expected_id: str, raw: bytes) -> bool:
+    try:
+        _validate_profile_raw_bytes(sanitize_profile_id(expected_id), raw)
+        return True
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return False
 
 
 class ProfileStore:
@@ -815,34 +751,54 @@ class ProfileStore:
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
         self._disk_ids, self._corrupt_stems = set[str](), set[str]()
         self._disk_extras: dict[str, dict[str, Any]] = {}
+        self._deferred_paths: dict[str, pathlib.Path] = {}
+        recover_pending_backup_journal(
+            self._dir.parent, profile_validator=_is_valid_profile_raw_bytes
+        )
         with self._lock:
             sweep_orphan_tmp_files(self._dir)
             self._load_disk_profiles()
+    def _load_one_disk_profile_locked(self, path: pathlib.Path) -> None:
+        folded_stem = path.stem.casefold()
+        try:
+            raw_text = read_bounded_regular_text(path, max_bytes=MAX_PROFILE_JSON_BYTES)
+            known, extra = _split_disk_profile(loads_strict_json(raw_text, max_depth=16))
+            profile = ProfileConfigModel.model_validate(known)
+            if profile.id != path.stem:
+                raise ValueError(f"Profile id {profile.id!r} != stem {path.stem!r}")
+            folded = profile.id.casefold()
+            if any(k != profile.id and k.casefold() == folded for k in self._profiles):
+                raise ValueError(f"Case-colliding disk profile id: {profile.id!r}")
+            profile.to_output_command()
+            self._profiles[profile.id] = profile
+            self._disk_ids.add(profile.id)
+            self._deferred_paths.pop(folded_stem, None)
+            self._corrupt_stems.discard(folded_stem)
+            clean_extra = sanitize_json_extra_utf8(extra)
+            if clean_extra:
+                self._disk_extras[profile.id] = clean_extra
+        except FileNotFoundError:
+            self._deferred_paths.pop(folded_stem, None)
+        except OSError as exc:
+            self._deferred_paths[folded_stem] = path
+            logger.warning(
+                "Temporarily unreadable disk profile %s: %s", path.name, type(exc).__name__
+            )
+        except (ValueError, TypeError, RecursionError) as exc:
+            self._deferred_paths.pop(folded_stem, None)
+            self._corrupt_stems.add(folded_stem)
+            logger.warning("Skipping invalid disk profile %s: %s", path.name, type(exc).__name__)
+    def _retry_deferred_locked(self) -> None:
+        if not self._deferred_paths:
+            return
+        for path in list(self._deferred_paths.values()):
+            self._load_one_disk_profile_locked(path)
     def _load_disk_profiles(self) -> None:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         if not self._dir.exists():
             return
         for path in sorted(self._dir.glob("*.json")):
-            try:
-                raw_text = read_bounded_regular_text(path, max_bytes=MAX_PROFILE_JSON_BYTES)
-                known, extra = _split_disk_profile(loads_strict_json(raw_text, max_depth=16))
-                profile = ProfileConfigModel.model_validate(known)
-                if profile.id != path.stem:
-                    raise ValueError(f"Profile id {profile.id!r} != stem {path.stem!r}")
-                folded = profile.id.casefold()
-                if any(k != profile.id and k.casefold() == folded for k in self._profiles):
-                    raise ValueError(f"Case-colliding disk profile id: {profile.id!r}")
-                profile.to_output_command()
-                self._profiles[profile.id] = profile
-                self._disk_ids.add(profile.id)
-                clean_extra = sanitize_json_extra_utf8(extra)
-                if clean_extra:
-                    self._disk_extras[profile.id] = clean_extra
-            except (OSError, ValueError, TypeError, RecursionError) as exc:
-                self._corrupt_stems.add(path.stem.casefold())
-                logger.warning(
-                    "Skipping invalid disk profile %s: %s", path.name, type(exc).__name__
-                )
+            self._load_one_disk_profile_locked(path)
     def _safe_profile_path_locked(self, safe_id: str) -> pathlib.Path:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         candidate = self._dir / f"{safe_id}.json"
@@ -892,21 +848,61 @@ class ProfileStore:
         self._corrupt_stems.discard(folded)
     def list_profiles(self) -> list[ProfileConfigModel]:
         with self._lock:
+            self._retry_deferred_locked()
             return list(self._profiles.values())
     def get(self, profile_id: str) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile_id)
         with self._lock:
+            self._retry_deferred_locked()
             if safe_id not in self._profiles:
                 raise KeyError(f"Profile not found: {safe_id}")
             return self._profiles[safe_id]
     def profile_origin(self, profile_id: str) -> ProfileOrigin:
         safe_id = sanitize_profile_id(profile_id)
         with self._lock:
+            self._retry_deferred_locked()
             if safe_id not in self._profiles:
                 raise KeyError(f"Profile not found: {safe_id}")
             if safe_id not in BUILTIN_PROFILES:
                 return "custom"
             return "builtin_override" if safe_id in self._disk_ids else "builtin"
+    def snapshot_raw_files(self) -> dict[str, bytes]:
+        """Capture exact raw UTF-8 JSON bytes for every persisted disk profile."""
+        with self._lock:
+            self._retry_deferred_locked()
+            refuse_symlink_or_reparse(self._dir, label="profile directory")
+            out: dict[str, bytes] = {}
+            for pid in sorted(self._disk_ids):
+                target = self._safe_profile_path_locked(pid)
+                try:
+                    out[pid] = read_bounded_regular_bytes(target, max_bytes=MAX_PROFILE_JSON_BYTES)
+                except FileNotFoundError:
+                    continue
+            return out
+    def restore_raw_file(self, profile_id: str, raw: bytes) -> ProfileConfigModel:
+        """Strictly validate and restore a profile's exact raw bytes and _disk_extras."""
+        safe_id = sanitize_profile_id(profile_id)
+        profile, clean_extra = _validate_profile_raw_bytes(safe_id, raw)
+        with self._lock:
+            folded = safe_id.casefold()
+            if any(k != safe_id and k.casefold() == folded for k in self._profiles):
+                raise ValueError(f"Case-colliding profile id: {safe_id!r}")
+            refuse_symlink_or_reparse(self._dir, label="profile directory")
+            self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            resolved = self._safe_profile_path_locked(safe_id)
+            exact_target = self._dir / f"{safe_id}.json"
+            if resolved.exists() and resolved.name != exact_target.name:
+                unlink_with_retry(resolved, missing_ok=True)
+            atomic_write_bytes(exact_target, raw)
+            self._profiles[safe_id] = profile
+            self._disk_ids.add(safe_id)
+            self._deferred_paths.pop(folded, None)
+            self._corrupt_stems.discard(folded)
+            if clean_extra:
+                self._disk_extras[safe_id] = clean_extra
+            else:
+                self._disk_extras.pop(safe_id, None)
+            return profile
     def _save_locked(self, safe_id: str, profile: ProfileConfigModel) -> ProfileConfigModel:
         folded = safe_id.casefold()
         if any(k != safe_id and k.casefold() == folded for k in self._profiles):
@@ -915,7 +911,7 @@ class ProfileStore:
             profile.model_dump(mode="json"), self._disk_extras.get(safe_id))
         serialized = _serialize_bounded_profile(payload)
         refuse_symlink_or_reparse(self._dir, label="profile directory")
-        self._dir.mkdir(parents=True, exist_ok=True)
+        self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         resolved = self._safe_profile_path_locked(safe_id)
         exact_target = self._dir / f"{safe_id}.json"
         if resolved.exists():

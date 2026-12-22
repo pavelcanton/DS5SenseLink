@@ -641,8 +641,6 @@ def _dsx_trigger_side(trig_id: int) -> TriggerSide:
 @dataclass(slots=True)
 class _PendingPacketState:
     triggers: dict[TriggerSide, tuple[TriggerEffect, int, int]] = field(default_factory=dict)
-    thresholds: dict[TriggerSide, int] = field(default_factory=dict)
-    threshold_count: int = 0
     lightbar_rgb: tuple[int, int, int] | None = None
     player_leds: int | None = None
     mute_led: MuteLedMode | None = None
@@ -665,8 +663,6 @@ class _PendingPacketState:
 
     def reset(self) -> None:
         self.triggers.clear()
-        self.thresholds.clear()
-        self.threshold_count = 0
         self.clear_mod()
         self.haptics, self.haptics_count, self.audio_b64 = None, 0, None
 
@@ -680,17 +676,16 @@ def _stage_led_trigger_or_rumble(
         prev = state.triggers.get(side)
         state.triggers[side] = (effect, (prev[1] if prev else 0) + 1, int(itype))
         return
-    if itype == DsxInstructionType.TRIGGER_THRESHOLD:
-        side_t = _dsx_trigger_side(_as_int(p, 1, 2))
-        state.thresholds[side_t] = _clamp(_as_int(p, 2, 0), 0, 255)
-        state.threshold_count += 1
-        return
     if itype == DsxInstructionType.RGB_UPDATE:
-        state.lightbar_rgb = (
-            _clamp(_as_int(p, 1, 0), 0, 255),
-            _clamp(_as_int(p, 2, 0), 0, 255),
-            _clamp(_as_int(p, 3, 0), 0, 255),
-        )
+        r = _clamp(_as_int(p, 1, 0), 0, 255)
+        g = _clamp(_as_int(p, 2, 0), 0, 255)
+        b = _clamp(_as_int(p, 3, 0), 0, 255)
+        if len(p) > 4:
+            bright = _clamp(_as_int(p, 4, 255), 0, 255)
+            r = (r * bright + 127) // 255
+            g = (g * bright + 127) // 255
+            b = (b * bright + 127) // 255
+        state.lightbar_rgb = (r, g, b)
     elif itype == DsxInstructionType.PLAYER_LED:
         state.player_leds = sum((1 << bit) for bit in range(5) if _as_bool_flag(p, 1 + bit, False))
     elif itype == DsxInstructionType.MIC_LED:
@@ -739,10 +734,6 @@ def _flush_pending_controls(
             scrubbed = scrub_windows_paths(str(exc))
             _LOGGER.warning("HID error handling DSX instruction type %s: %s", last_type, scrubbed)
             errors.append(scrub_windows_paths(f"Instruction type {last_type} HID error: {exc}"))
-    if state.threshold_count > 0:
-        flushed += state.threshold_count
-        state.thresholds.clear()
-        state.threshold_count = 0
     if state.mod_count > 0:
         cmd = OutputCommand(
             lightbar_rgb=state.lightbar_rgb, player_leds=state.player_leds,
@@ -871,7 +862,6 @@ _COALESCED_CONTROL_TYPES = frozenset(
         DsxInstructionType.TRIGGER_UPDATE,
         DsxInstructionType.RGB_UPDATE,
         DsxInstructionType.PLAYER_LED,
-        DsxInstructionType.TRIGGER_THRESHOLD,
         DsxInstructionType.MIC_LED,
         DsxInstructionType.PLAYER_LED_NEW_REVISION,
         DsxInstructionType.RUMBLE_UPDATE,
@@ -894,6 +884,13 @@ def _apply_single_dsx_instruction(
     _validate_controller_index(
         p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
     )
+    if itype == DsxInstructionType.TRIGGER_THRESHOLD:
+        _dsx_trigger_side(_as_int(p, 1, 2))
+        _clamp(_as_int(p, 2, 0), 0, 255)
+        errors.append(
+            "Instruction type 4 (TRIGGER_THRESHOLD) is unsupported (no-op on native DualSense HID)"
+        )
+        return 0, False
     if itype in _COALESCED_CONTROL_TYPES:
         _stage_led_trigger_or_rumble(itype, p, state)
         return 0, False
@@ -908,7 +905,7 @@ def _apply_single_dsx_instruction(
         return 0, False
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
         superseded = (
-            state.mod_count + state.haptics_count + state.threshold_count
+            state.mod_count + state.haptics_count
             + sum(c for _, c, _ in state.triggers.values())
         )
         state.reset()

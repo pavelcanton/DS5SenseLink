@@ -110,8 +110,8 @@ def test_synthetic_usb_64b_and_bt_78b_crc32_frames_and_edge_pid() -> None:
     ("hw_hex", "expected_bdm", "expected_layout"),
     [
         ("0x00000300", "BDM-010", "full"),
-        ("0x00000400", "BDM-020", "full"),
-        ("0x00000500", "BDM-030", "full"),
+        ("0x00000400", "BDM-020", "mirrored"),
+        ("0x00000500", "BDM-030", "mirrored"),
         ("0x00000600", "BDM-040", "mirrored"),
         ("0x00000700", "BDM-050", "mirrored"),
         ("0x00000800", "BDM-050", "mirrored"),

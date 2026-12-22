@@ -487,12 +487,13 @@ async def cancel_loop_task(
                 with contextlib.suppress(RuntimeError):
                     task_loop.call_soon_threadsafe(task.cancel)
             return
+        cur = asyncio.current_task()
+        base_canc = cur.cancelling() if cur is not None else 0
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
-            cur = asyncio.current_task()
-            if cur is not None and cur.cancelling() > 0:
+            if not task.cancelled() or (cur is not None and cur.cancelling() > base_canc):
                 raise
 
 

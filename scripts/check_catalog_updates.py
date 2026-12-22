@@ -715,7 +715,9 @@ def _extract_github_owner_repo(url: str, *, expected_host: str, is_api: bool) ->
     return f"{owner}/{repo}".lower()
 
 
-def _validate_mods_catalog(mods_raw: Any) -> None:
+def _validate_mods_catalog(
+    mods_raw: Any, *, require_pinned_sha256: bool = False
+) -> None:
     if not isinstance(mods_raw, list) or not mods_raw:
         raise ValueError("mods_catalog.json must be a non-empty JSON array")
     seen_mods: set[str] = set()
@@ -725,6 +727,16 @@ def _validate_mods_catalog(mods_raw: Any) -> None:
         if mod_key in seen_mods:
             raise ValueError(f"Duplicate mod id in mods_catalog.json: {mod_entry.id!r}")
         seen_mods.add(mod_key)
+        if mod_entry.tier == "github_release":
+            if not isinstance(row, dict) or _parse_pinned_tag_url(row) is None:
+                raise ValueError(
+                    f"Bundled github_release mod {mod_entry.id!r} must pin an immutable "
+                    "/releases/tags/<tag> URL (floating /releases/latest is forbidden)"
+                )
+            if require_pinned_sha256 and not mod_entry.pinned_sha256:
+                raise ValueError(
+                    f"Bundled github_release mod {mod_entry.id!r} is missing pinned_sha256"
+                )
         if mod_entry.tier == "github_release" and mod_entry.repo:
             declared_repo = mod_entry.repo.strip().lower()
             api_repo = _extract_github_owner_repo(
@@ -809,13 +821,22 @@ def _validate_catalog_cross_refs(games_raw: Any, mods_raw: Any) -> None:
     _check_requires_acyclic(req_map)
 
 
-def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
+def validate_all_bundled_catalogs(
+    data_dir: pathlib.Path = DATA_DIR,
+    *,
+    require_pinned_sha256: bool | None = None,
+) -> None:
     """Validate games_catalog.json, mods_catalog.json, buyers_guide.json, and cross-refs."""
+    enforce_pins = (
+        data_dir.resolve() == DATA_DIR.resolve()
+        if require_pinned_sha256 is None
+        else bool(require_pinned_sha256)
+    )
     games_raw = _strict_json_loads((data_dir / "games_catalog.json").read_text(encoding="utf-8"))
     mods_raw = _strict_json_loads((data_dir / "mods_catalog.json").read_text(encoding="utf-8"))
     guide_raw = _strict_json_loads((data_dir / "buyers_guide.json").read_text(encoding="utf-8"))
     _validate_games_catalog(games_raw)
-    _validate_mods_catalog(mods_raw)
+    _validate_mods_catalog(mods_raw, require_pinned_sha256=enforce_pins)
     _validate_buyers_guide(guide_raw)
     _validate_catalog_cross_refs(games_raw, mods_raw)
 

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
+/* DS5SenseLink v0.8.4 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);

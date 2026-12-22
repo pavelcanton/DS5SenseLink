@@ -766,7 +766,9 @@ def test_w5b_playwright_overlay_perf_l10n_and_simple_canvas_gating_e2e(
                     };
                 }
             }""")
-            page.wait_for_timeout(380)
+            # PERF-001 coalesces idle WS frames to 1.0s heartbeat; wait >1.0s to verify
+            # Easy SVG receives heartbeat while hidden Pro canvases/SVG remain strictly 0.
+            page.wait_for_timeout(1150)
             simple_perf: dict[str, Any] = page.evaluate("""() => ({
                 mode: document.documentElement.dataset.uiMode,
                 draws: window.__canvasDraws || {},

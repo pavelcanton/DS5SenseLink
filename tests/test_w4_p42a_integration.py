@@ -357,14 +357,19 @@ def test_p42a_bug057_cross_loop_start_invalidation_and_stale_stop_no_deadlock_or
     t_start2 = threading.Thread(target=_start2, daemon=True)
     t_start2.start()
     assert gate_in.wait(timeout=3.0)
-    # Restore normal shutdown and trigger cross-loop stop() to advance _lifecycle_gen
+    # Restore normal shutdown; advance _lifecycle_gen while paused & queue cross-loop stop()
     monkeypatch.setattr(_rx, "_await_task_shutdown", orig_await)
-    asyncio.run(mgr1.stop())
+    with mgr1._state_lock:
+        mgr1._lifecycle_gen += 1
+    t_stop1 = threading.Thread(target=lambda: asyncio.run(mgr1.stop()), daemon=True)
+    t_stop1.start()
     gate_out.set()
     hold1.set()
     t_start2.join(timeout=3.0)
+    t_stop1.join(timeout=3.0)
     t_hold1.join(timeout=3.0)
     assert not t_start2.is_alive(), "start() self-deadlocked on _state_lock during invalidation!"
+    assert not t_stop1.is_alive()
     assert errs1 == []
     assert mgr1._state_lock.acquire(timeout=1.0)
     mgr1._state_lock.release()
@@ -406,9 +411,13 @@ def test_p42a_bug057_cross_loop_start_invalidation_and_stale_stop_no_deadlock_or
 
     t_newer = threading.Thread(target=lambda: asyncio.run(_newer_start()), daemon=True)
     t_newer.start()
-    assert live_ready.wait(timeout=3.0)
+    # Cross-loop gate serializes start() behind in-flight stop(); release stop then verify live
+    assert not live_ready.wait(timeout=0.08)
     stop_out.set()
+    assert live_ready.wait(timeout=3.0)
     t_stale_stop.join(timeout=3.0)
+    stale_gen = mgr2._lifecycle_gen - 1
+    mgr2._cleanup_resources(expected_gen=stale_gen)
     hold2.set()
     live_done.set()
     t_newer.join(timeout=3.0)

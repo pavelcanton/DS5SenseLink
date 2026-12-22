@@ -9,12 +9,12 @@
 *Adaptive triggers, live audio-to-haptics, automatic game profiles, racing telemetry, emulator gyro & Mod Hub for **Sony DualSense** and **DualSense Edge** on **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Release v0.8.3](https://img.shields.io/badge/Release-v0.8.3-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3)
+[![Release v0.8.4](https://img.shields.io/badge/Release-v0.8.4-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4)
 [![Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.8.3%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.8.4%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
 </div>
 
@@ -30,7 +30,7 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
 
 ## Quick Start (30 Seconds)
 
-1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) *(no Python or drivers required)*.
+1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4) *(no Python or drivers required)*.
 2. **Double-click to launch** — it sits quietly in the Windows System Tray (no black console window) and opens as a **standalone desktop app window** (via Edge/Chrome `--app=`, with 1-click toggle to your default browser in tray or settings).
 3. **Connect your DualSense** and pick a feel mode (**Auto**, **FPS**, **Race**, **Story**, or **Eco**) — everything else adapts automatically.
 
@@ -60,7 +60,7 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
   **System Doctor** catches common setup pitfalls (Steam Input conflicts, Windows audio hijacks, muted haptics endpoint, `DS5Dongle` status), while **Controller Health Lab** measures polling rate, stick drift, circularity, and snapback with **zero NVS/EEPROM writes**.
 
 - **Privacy & Anti-Cheat Safe by Design**  
-  No kernel drivers, no controller firmware/NVS writes, no `OpenProcess` calls on anti-cheat games, and hard blocking of dangerous factory trigger opcodes. Everything stays strictly local on `127.0.0.1`.
+  No kernel drivers, no controller firmware/NVS writes, no `OpenProcess` calls on anti-cheat games, and hard blocking of dangerous factory trigger opcodes. The bridge and Web UI run locally on `127.0.0.1` with **zero background telemetry**; outbound HTTPS requests happen only when explicitly triggered by the user against a strict host allowlist (`raw.githubusercontent.com` for Catalog Sync, GitHub Releases and optional `api.nexusmods.com` with a user-supplied API key for Mod Hub, plus external browser links such as the `DS5Dongle` web configurator `https://ds5-0.8.awalol.eu.org`). In the OBS overlay (`/overlay`), unrecognized foreground `.exe` names are hidden by default and only displayed when explicitly enabled via `?show_exe=1` *(keep disabled on public streams if you do not want non-game window executable names shown)*. See [SECURITY.md](SECURITY.md) for full details.
 
 ---
 
@@ -160,7 +160,7 @@ Detailed engineering docs, testing suites, coverage metrics, and the full CLI re
 - **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — byte-level USB/BT HID protocol reference
 - **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — layered architecture & roadmap
 - **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — DualSense PC ecosystem survey
-- **[CHANGELOG.md](CHANGELOG.md)** — full release history (`v0.2.0-beta` → `v0.8.3`)
+- **[CHANGELOG.md](CHANGELOG.md)** — full release history (`v0.2.0-beta` → `v0.8.4`)
 - **[SECURITY.md](SECURITY.md)** — security policy, Zero-Flash / anti-cheat guarantees & private vulnerability reporting
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — contributor workflow & MIT license hygiene
 

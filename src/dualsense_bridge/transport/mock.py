@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Final
 
-from dualsense_bridge.protocol._validation import require_int, snapshot_byte_buffer
+from dualsense_bridge.protocol._validation import require_bool, require_int, snapshot_byte_buffer
 from dualsense_bridge.protocol.calibration import build_feature_calibration_report
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
@@ -89,8 +89,10 @@ class MockDualSenseTransport:
         wire_mode: ConnectionMode = "usb",
         history_limit: int = 64,
         raw_imu_calibration: bytes | bytearray | memoryview | None | _UnsetType = _UNSET,
+        hid_open_blocked: bool = False,
     ) -> None:
         validated_mode = validate_wire_mode(wire_mode)
+        require_bool("hid_open_blocked", hid_open_blocked)
         if (
             isinstance(history_limit, bool)
             or not isinstance(history_limit, int)
@@ -111,7 +113,7 @@ class MockDualSenseTransport:
             serial="MOCK-DS5-0001",
         )
         self._connected = False
-        self._hid_open_blocked = False
+        self._hid_open_blocked: bool = hid_open_blocked
         self._lock = threading.Lock()
         self._seq = 0
         self._bt_seq = 1 if validated_mode == "bluetooth" else 0
@@ -174,6 +176,12 @@ class MockDualSenseTransport:
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    @property
+    def hid_open_blocked(self) -> bool:
+        """Return True when mock fallback was triggered by blocked physical HID access."""
+        with self._lock:
+            return self._hid_open_blocked
 
     @property
     def raw_imu_calibration(self) -> bytes | None:

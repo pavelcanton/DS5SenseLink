@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import pathlib
 import zipfile
 import zlib
@@ -35,9 +36,11 @@ from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
 from dualsense_bridge.web.http_utils import StrictBool
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 
+_LOGGER = logging.getLogger(__name__)
 _extract_leaf_label, validate_safe_game_dir = _mi._extract_leaf_label, _mi.validate_safe_game_dir
-APP_ENGINE_KEY = _rl.APP_ENGINE_KEY
-persist_direct_hid_yield_games = _ro.persist_direct_hid_yield_games
+APP_ENGINE_KEY, persist_direct_hid_yield_games = (
+    _rl.APP_ENGINE_KEY, _ro.persist_direct_hid_yield_games,
+)
 UnsupportedMediaTypeError = _hu.UnsupportedMediaTypeError
 error_json, error_response_for = _hu.error_json, _hu.error_response_for
 is_disallowed_text_char, parse_json_object = _hu.is_disallowed_text_char, _hu.parse_json_object
@@ -46,7 +49,6 @@ validate_catalog_id, validate_str_list = _hu.validate_catalog_id, _hu.validate_s
 validate_safe_optional_text, validate_safe_text = (
     _hu.validate_safe_optional_text, _hu.validate_safe_text,
 )
-
 APP_MOD_CATALOG_KEY: web.AppKey[ModCatalog] = web.AppKey("mod_catalog", ModCatalog)
 APP_MOD_DOWNLOADER_KEY: web.AppKey[ModDownloader] = web.AppKey("mod_downloader", ModDownloader)
 APP_MOD_INSTALLER_KEY: web.AppKey[ModInstaller] = web.AppKey("mod_installer", ModInstaller)
@@ -416,11 +418,13 @@ def seed_direct_hid_yield_games(app: web.Application) -> None:
     except (OSError, ValueError, RuntimeError):
         seeds = set()
     get_chains = getattr(engine, "get_auto_chains", None)
-    chains = get_chains() if callable(get_chains) else None
-    getter = getattr(chains, "get_persisted_direct_hid_yield_games", None)
-    if callable(getter):
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
+    try:
+        chains = get_chains() if callable(get_chains) else None
+        getter = getattr(chains, "get_persisted_direct_hid_yield_games", None)
+        if callable(getter):
             seeds.update(g.strip() for g in getter() if isinstance(g, str) and g.strip())
+    except (OSError, ValueError, RuntimeError) as exc:
+        _LOGGER.warning("Skipping persisted direct_hid_yield_games seed: %s", type(exc).__name__)
     toggle = getattr(engine, "toggle_direct_hid_yield_game", None)
     if not callable(toggle):
         return
@@ -455,11 +459,12 @@ def _clear_yield_after_uninstall(
     if not target_games or engine is None or catalog is None:
         return
     try:
-        remaining = _collect_installed_yield_games(installer, catalog)
+        rem = {g.strip().casefold() for g in _collect_installed_yield_games(installer, catalog)}
     except (OSError, ValueError, RuntimeError):
         return
+    to_clear = sorted(g for g in target_games if g.strip().casefold() not in rem)
     with contextlib.suppress(OSError, ValueError, RuntimeError):
-        _ro.clear_yield_games_atomic(engine, sorted(target_games - remaining))
+        _ro.clear_yield_games_atomic(engine, to_clear)
 
 
 async def _handle_mods_upload_zip(request: web.Request) -> web.Response:

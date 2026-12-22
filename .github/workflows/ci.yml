@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Windows Python 3.13 + Node 24
+    name: Windows Python 3.13.18 + Node 24
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -26,21 +26,36 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Set up Python 3.13.18 (CVE-2026-115557 patched via uv)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.13" # latest win32-x64 3.13.x in actions/python-versions (3.13.18 is Linux-only there so far)
+          python-version: "3.13.18"
+          require-checksums: true
+          enable-cache: false
+
+      - name: Create seeded Python 3.13.18 virtual environment
+        shell: pwsh
+        run: |
+          uv venv --seed --python 3.13.18 .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$PWD\.venv\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Set up Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
 
-      - name: Install hash-verified runtime dependencies and package
+      - name: Install hash-verified runtime, dev dependencies, and package
+        shell: pwsh
         run: |
+          python -c "import sys; assert sys.version_info >= (3, 13, 18), sys.version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install --require-hashes -r requirements.lock
-          python -m pip install --no-deps -e .
-          python -m pip install "pytest>=8.0.0" "pytest-cov>=5.0.0" "hypothesis>=6.100.0" "ruff>=0.8.0" "mypy>=1.10.0" "pillow>=10.0.0" "setuptools>=77.0.3" "pyinstaller>=6.12.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --require-hashes -r requirements-dev.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-build-isolation --no-deps -e .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify CLI version
         run: python run.py --version
@@ -94,10 +109,12 @@ jobs:
         with:
           python-version: "3.13.18" # CVE-2026-115557 patched CPython
 
-      - name: Install Semgrep and pip-audit
+      - name: Install hash-verified Semgrep and pip-audit
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install semgrep pip-audit
+          set -euo pipefail
+          python -c "import sys; assert sys.version_info >= (3, 13, 18), sys.version"
+          python -m pip install --require-hashes -r requirements-sast.lock
 
       - name: Run Semgrep SAST
         run: semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts dualsense_bridge.spec .github

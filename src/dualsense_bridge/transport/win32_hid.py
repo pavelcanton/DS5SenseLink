@@ -82,6 +82,7 @@ from dualsense_bridge.transport.base import DeviceInfo
 
 _HID_INPUT_RING_BUFFERS = 2
 _DS5_DONGLE_POLL_INTERVAL_S = 1.0
+_USB_EDGE_OUTPUT_REPORT_SIZE = 64  # Edge USB HID Report ID 0x02 (Report Count 63 + 1 ID byte)
 
 logger = logging.getLogger(__name__)
 
@@ -147,17 +148,21 @@ class Win32HidTransport:
         self._bt_seq = 0
         self._bt_audio_pkt = 0
         self._input_report_length, self._output_report_length, self._feature_report_length = (
-            self._default_report_lengths(device_info.connection_mode == "bluetooth")
+            self._default_report_lengths(
+                device_info.connection_mode == "bluetooth",
+                is_edge=device_info.is_edge,
+            )
         )
         self._raw_imu_calibration: bytes | None = None
         self._ds5_dongle: DS5DongleSnapshot = DS5DongleSnapshot()
         self._last_dongle_poll_ts: float = -1e9
 
     @staticmethod
-    def _default_report_lengths(is_bt: bool) -> tuple[int, int, int]:
+    def _default_report_lengths(is_bt: bool, is_edge: bool = False) -> tuple[int, int, int]:
+        usb_out_len = _USB_EDGE_OUTPUT_REPORT_SIZE if is_edge else USB_OUTPUT_REPORT_SIZE
         return (
             BT_INPUT_REPORT_SIZE if is_bt else USB_INPUT_REPORT_SIZE,
-            BT_OUTPUT_REPORT_SIZES[0x39] if is_bt else USB_OUTPUT_REPORT_SIZE,
+            BT_OUTPUT_REPORT_SIZES[0x39] if is_bt else usb_out_len,
             64,
         )
 
@@ -225,7 +230,9 @@ class Win32HidTransport:
     def _query_report_lengths(
         self, session: _HidSession, *, is_bt: bool
     ) -> tuple[int, int, int]:
-        in_len, out_len, feat_len = self._default_report_lengths(is_bt)
+        in_len, out_len, feat_len = self._default_report_lengths(
+            is_bt, is_edge=self._base_info.is_edge
+        )
         caps = _read_hid_caps(session.handle, session.hid)
         if caps is not None:
             if caps.InputReportByteLength > 0:

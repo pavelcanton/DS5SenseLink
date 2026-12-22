@@ -249,9 +249,8 @@ class BiquadFilter:
         rb0, rb1, rb2, ra1, ra2 = right._b0, right._b1, right._b2, right._a1, right._a2
         lz1, lz2, rz1, rz2 = left._z1, left._z2, right._z1, right._z2
         sb, df = _STATE_SAFE_BOUND, _DENORMAL_FLUSH
-        out: list[tuple[float, float]] = []
-        append_f = out.append
-        for rl, rr in frames:
+        out: list[tuple[float, float]] = [(0.0, 0.0)] * len(frames)
+        for idx, (rl, rr) in enumerate(frames):
             if not (-1.0 <= rl <= 1.0):
                 rl = _clamp_unit_sample(rl)
             if not (-1.0 <= rr <= 1.0):
@@ -276,7 +275,7 @@ class BiquadFilter:
                 rz1 = 0.0
             if -df < rz2 < df:
                 rz2 = 0.0
-            append_f((yl, yr))
+            out[idx] = (yl, yr)
         left._z1, left._z2, right._z1, right._z2 = lz1, lz2, rz1, rz2
         return out
 
@@ -401,7 +400,8 @@ class ClickProofMicDsp:
         peak: float,
         n: int,
     ) -> MicDspTelemetry:
-        self._hpf.set_state(z1, z2)
+        df = _DENORMAL_FLUSH
+        self._hpf.set_state(0.0 if -df < z1 < df else z1, 0.0 if -df < z2 < df else z2)
         self._delay_idx, self._hop_sq, self._hop_count = delay_idx, hop_sq, hop_count
         self._gate_open, self._current_gain, self._hold_remaining = gate_open, gain, hold_rem
         return MicDspTelemetry(
@@ -413,6 +413,44 @@ class ClickProofMicDsp:
         )
 
     def _process_enabled(self, samples: Sequence[float]) -> tuple[list[float], MicDspTelemetry]:
+        b0, b1, b2, a1, a2 = self._hpf.coefficients
+        z1, z2 = self._hpf.state
+        n = len(samples)
+        if n >= 16 and b1 == -2.0 * b0 and b2 == b0 and -1e50 < z1 < 1e50 and -1e50 < z2 < 1e50:
+            bounds = _unit_seq_bounds(samples)
+            if bounds is not None:
+                lo_in, hi_in = bounds
+                if lo_in == 0.0 and hi_in == 0.0 and z1 == 0.0 and z2 == 0.0:
+                    return self._process_enabled_fast(samples, [0.0] * n, 0.0, 0.0, 0.0)
+                if lo_in < -1e-28 or hi_in > 1e-28:
+                    in_sq = sum(map(operator.mul, samples, samples))
+                    filt, z1, z2 = _run_mic_hpf_butterworth(samples, b0, a1, a2, z1, z2)
+                    return self._process_enabled_fast(samples, filt, in_sq, z1, z2)
+        return self._process_enabled_general(samples)
+
+    def _process_enabled_fast(
+        self, samples: Sequence[float], filt: list[float], in_sq: float, z1: float, z2: float
+    ) -> tuple[list[float], MicDspTelemetry]:
+        n = len(samples)
+        delayed, delay_idx = _shift_delay_line(
+            self._delay_buf, self._delay_idx, self._lookahead_samples, filt
+        )
+        output, hop_sq, hop_count, gate_open, gain, hold_rem = _apply_mic_gate_hops(
+            filt, delayed, self._hop_samples, self._hop_sq, self._hop_count,
+            self._open_hop_sq, self._close_hop_sq, self._lookahead_samples,
+            self._gate_open, self._current_gain, self._hold_remaining,
+            self._closed_gain, self._open_step, self._close_step, self._boost_linear,
+        )
+        out_sq = sum(map(operator.mul, output, output))
+        lo, hi = min(output), max(output)
+        return output, self._commit_block_state(
+            z1, z2, delay_idx, hop_sq, hop_count, gate_open, gain, hold_rem,
+            in_sq, out_sq, hi if hi >= -lo else -lo, n,
+        )
+
+    def _process_enabled_general(
+        self, samples: Sequence[float]
+    ) -> tuple[list[float], MicDspTelemetry]:
         b0, b1, b2, a1, a2 = self._hpf.coefficients
         z1, z2 = self._hpf.state
         delay_buf, delay_idx, lookahead = self._delay_buf, self._delay_idx, self._lookahead_samples
@@ -443,24 +481,169 @@ class ClickProofMicDsp:
                     gate_open = hop_sq >= close_sq or hold_rem > 0
                 hop_sq, hop_count = 0.0, 0
             if lookahead > 0:
-                delayed = delay_buf[delay_idx]
-                delay_buf[delay_idx] = filtered
+                delayed, delay_buf[delay_idx] = delay_buf[delay_idx], filtered
                 delay_idx = 0 if delay_idx + 1 == lookahead else delay_idx + 1
             else:
                 delayed = filtered
-            if gate_open:
-                gain = 1.0 if (g := gain + open_step) > 1.0 else g
-            else:
-                gain = closed_gain if (g := gain - close_step) < closed_gain else g
+            g = gain + open_step if gate_open else gain - close_step
+            gain = (1.0 if g > 1.0 else g) if gate_open else (closed_gain if g < closed_gain else g)
             drive = delayed * gain * boost
             pre[idx] = 0.0 if -df < drive < df else drive
         output = list(map(math.tanh, pre))
-        out_sq = sum(map(operator.mul, output, output))
-        lo, hi = min(output), max(output)
+        out_sq, lo, hi = sum(map(operator.mul, output, output)), min(output), max(output)
         return output, self._commit_block_state(
             z1, z2, delay_idx, hop_sq, hop_count, gate_open, gain, hold_rem,
             in_sq, out_sq, hi if hi >= -lo else -lo, n,
         )
+
+
+def _unit_seq_bounds(seq: Sequence[float]) -> tuple[float, float] | None:
+    try:
+        if not math.isfinite(sum(seq)):
+            return None
+        lo, hi = min(seq), max(seq)
+    except (TypeError, OverflowError):
+        return None
+    return (lo, hi) if (lo >= -1.0 and hi <= 1.0) else None
+
+
+def _run_mic_hpf_chunk(
+    samples: Sequence[float], start: int, end: int, b0: float, a1: float, a2: float,
+    z1: float, z2: float, out: list[float],
+) -> tuple[float, float]:
+    ext = out.extend
+    full_end = start + ((end - start) & ~3)
+    if full_end > start:
+        s0, s1 = samples[start:full_end:4], samples[start + 1 : full_end : 4]
+        s2, s3 = samples[start + 2 : full_end : 4], samples[start + 3 : full_end : 4]
+        for x0, x1, x2, x3 in zip(s0, s1, s2, s3, strict=True):
+            bx = b0 * x0
+            y0 = bx + z1
+            z1, z2 = -bx - bx - a1 * y0 + z2, bx - a2 * y0
+            bx = b0 * x1
+            y1 = bx + z1
+            z1, z2 = -bx - bx - a1 * y1 + z2, bx - a2 * y1
+            bx = b0 * x2
+            y2 = bx + z1
+            z1, z2 = -bx - bx - a1 * y2 + z2, bx - a2 * y2
+            bx = b0 * x3
+            y3 = bx + z1
+            z1, z2 = -bx - bx - a1 * y3 + z2, bx - a2 * y3
+            ext((y0, y1, y2, y3))
+    for i in range(full_end, end):
+        bx = b0 * samples[i]
+        y = bx + z1
+        z1, z2 = -bx - bx - a1 * y + z2, bx - a2 * y
+        out.append(y)
+    return z1, z2
+
+
+def _run_mic_hpf_butterworth(
+    samples: Sequence[float], b0: float, a1: float, a2: float, z1: float, z2: float
+) -> tuple[list[float], float, float]:
+    n, df = len(samples), _DENORMAL_FLUSH
+    out: list[float] = []
+    if n <= 4096:
+        z1, z2 = _run_mic_hpf_chunk(samples, 0, n, b0, a1, a2, z1, z2, out)
+        return out, z1, z2
+    for pos in range(0, n, 2048):
+        z1, z2 = _run_mic_hpf_chunk(samples, pos, min(n, pos + 2048), b0, a1, a2, z1, z2, out)
+        if -df < z1 < df:
+            z1 = 0.0
+        if -df < z2 < df:
+            z2 = 0.0
+    return out, z1, z2
+
+
+def _shift_delay_line(
+    delay_buf: list[float], delay_idx: int, lookahead: int, filt: list[float]
+) -> tuple[list[float], int]:
+    if lookahead <= 0:
+        return filt, delay_idx
+    n = len(filt)
+    if n <= lookahead:
+        tail = lookahead - delay_idx
+        if n <= tail:
+            delayed = delay_buf[delay_idx : delay_idx + n]
+            delay_buf[delay_idx : delay_idx + n] = filt
+            nxt = delay_idx + n
+            return delayed, 0 if nxt == lookahead else nxt
+        rem = n - tail
+        delayed = delay_buf[delay_idx:] + delay_buf[:rem]
+        delay_buf[delay_idx:] = filt[:tail]
+        delay_buf[:rem] = filt[tail:]
+        return delayed, rem
+    delayed = delay_buf[delay_idx:] + delay_buf[:delay_idx] + filt[: n - lookahead]
+    delay_buf[:] = filt[n - lookahead :]
+    return delayed, 0
+
+
+def _apply_mic_gate_segment(
+    out: list[float], seg: list[float], gate_open: bool, gain: float,
+    closed_gain: float, open_step: float, close_step: float, boost: float,
+) -> float:
+    tanh, mul, rep, ext = math.tanh, operator.mul, itertools.repeat, out.extend
+    if gate_open:
+        if gain >= 1.0:
+            ext(map(tanh, map(mul, seg, rep(boost))))
+            return 1.0
+        k, sl = 0, len(seg)
+        while k < sl and gain < 1.0:
+            gain = 1.0 if (g := gain + open_step) > 1.0 else g
+            out.append(tanh(seg[k] * gain * boost))
+            k += 1
+        if k < sl:
+            ext(map(tanh, map(mul, seg[k:], rep(boost))))
+        return gain
+    if gain <= closed_gain:
+        ext(map(tanh, map(mul, seg, rep(closed_gain * boost))))
+        return closed_gain
+    k, sl = 0, len(seg)
+    while k < sl and gain > closed_gain:
+        gain = closed_gain if (g := gain - close_step) < closed_gain else g
+        out.append(tanh(seg[k] * gain * boost))
+        k += 1
+    if k < sl:
+        ext(map(tanh, map(mul, seg[k:], rep(closed_gain * boost))))
+    return gain
+
+
+def _apply_mic_gate_hops(
+    filt: list[float], delayed: list[float], hop_n: int, hop_sq: float, hop_count: int,
+    open_sq: float, close_sq: float, lookahead: int, gate_open: bool, gain: float,
+    hold_rem: int, closed_gain: float, open_step: float, close_step: float, boost: float,
+) -> tuple[list[float], float, int, bool, float, int]:
+    n, pos, mul, tanh = len(filt), 0, operator.mul, math.tanh
+    out: list[float] = []
+    while pos < n:
+        need = hop_n - hop_count
+        chunk_len = (n - pos) if (n - pos) < need else need
+        end = pos + chunk_len
+        f_seg = filt[pos:end]
+        hop_sq += sum(map(mul, f_seg, f_seg))
+        hop_count += chunk_len
+        hit_hop = hop_count >= hop_n
+        pre_end = end - 1 if hit_hop else end
+        if pre_end > pos:
+            gain = _apply_mic_gate_segment(
+                out, delayed[pos:pre_end], gate_open, gain,
+                closed_gain, open_step, close_step, boost,
+            )
+        hold_rem = hold_rem - chunk_len if hold_rem > chunk_len else 0
+        if hit_hop:
+            if not gate_open and hop_sq >= open_sq:
+                gate_open, hold_rem = True, lookahead
+            elif gate_open:
+                hold_rem = lookahead if hop_sq >= close_sq else hold_rem
+                gate_open = hop_sq >= close_sq or hold_rem > 0
+            hop_sq, hop_count = 0.0, 0
+            if gate_open:
+                gain = 1.0 if (g := gain + open_step) > 1.0 else g
+            else:
+                gain = closed_gain if (g := gain - close_step) < closed_gain else g
+            out.append(tanh(delayed[pre_end] * gain * boost))
+        pos = end
+    return out, hop_sq, hop_count, gate_open, gain, hold_rem
 
 
 def _all_unit_seq(seq: Sequence[float]) -> bool:
@@ -485,66 +668,246 @@ def _guard_biquad_ovf(
     return yl, lz1, lz2, yr, rz1, rz2, _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
 
 
-def _run_unit_std_lpf(
-    frames: Sequence[tuple[float, float]],
-    l_coeffs: tuple[float, float, float, float, float],
-    r_coeffs: tuple[float, float, float, float, float],
+def _is_sym_butterworth_lpf(
+    l_c: tuple[float, float, float, float, float],
+    r_c: tuple[float, float, float, float, float],
+) -> bool:
+    return l_c == r_c and l_c[1] == 2.0 * l_c[0] and l_c[2] == l_c[0]
+
+
+def _run_fused_4ch_std_pcm_unit(
+    frames: Sequence[tuple[float, float]], b0: float, a1: float, a2: float,
     lz1: float, lz2: float, rz1: float, rz2: float, hgain: float,
-) -> tuple[list[float], list[float], float, float, float, float]:
-    lb0, lb1, lb2, la1, la2 = l_coeffs
-    rb0, rb1, rb2, ra1, ra2 = r_coeffs
-    df = _DENORMAL_FLUSH
-    pre_l, pre_r = list[float](), list[float]()
-    app_l, app_r = pre_l.append, pre_r.append
-    for rl, rr in frames:
-        yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
-        lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
-        rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
-        vl, vr = yl * hgain, yr * hgain
-        app_l(0.0 if -df < vl < df else vl)
-        app_r(0.0 if -df < vr < df else vr)
-    return pre_l, pre_r, lz1, lz2, rz1, rz2
+) -> tuple[list[int], float, float, float, float]:
+    buf = [0] * (len(frames) * 4)
+    tanh, fround, clamp, bi = math.tanh, float.__round__, _clamp_unit_sample, 0
+    for sl, sr in frames:
+        if not (-1.0 <= sl <= 1.0):
+            sl = clamp(sl)
+        if not (-1.0 <= sr <= 1.0):
+            sr = clamp(sr)
+        bx = b0 * sl
+        yl = bx + lz1
+        lz1, lz2 = bx + bx - a1 * yl + lz2, bx - a2 * yl
+        bx = b0 * sr
+        yr = bx + rz1
+        rz1, rz2 = bx + bx - a1 * yr + rz2, bx - a2 * yr
+        buf[bi], buf[bi + 1] = fround(sl * 32767.0), fround(sr * 32767.0)
+        buf[bi + 2], buf[bi + 3] = (
+            fround(tanh(yl * hgain) * 32767.0), fround(tanh(yr * hgain) * 32767.0)
+        )
+        bi += 4
+    return buf, lz1, lz2, rz1, rz2
 
 
-def _run_unit_mixed_lpf(
+def _run_fused_4ch_std_fast(
     frames: Sequence[tuple[float, float]],
-    l_coeffs: tuple[float, float, float, float, float],
-    r_coeffs: tuple[float, float, float, float, float],
-    state: tuple[float, float, float, float, float, float],
-    env_cfg: tuple[bool, float, float, float, float, float],
-    osc: tuple[float, float, float, float, float, float, float, float, float, float] | None,
-) -> tuple[list[float], list[float], float, float, float, float, float, float]:
-    lb0, lb1, lb2, la1, la2 = l_coeffs
-    rb0, rb1, rb2, ra1, ra2 = r_coeffs
-    lz1, lz2, rz1, rz2, ef, es = state
-    is_duck, dk, boost, hgain, af, as_ = env_cfg
-    has_osc = osc is not None
-    ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
-    df, eg = _DENORMAL_FLUSH, hgain
-    pre_l, pre_r = list[float](), list[float]()
-    app_l, app_r = pre_l.append, pre_r.append
-    for rl, rr in frames:
-        if is_duck:
-            dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
-            rl, rr = dm + side, dm - side
-            a_l, a_r = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
-            en = a_l if a_l >= a_r else a_r
-            ef, es = ef + af * (en - ef), es + as_ * (en - es)
-            tr = (ef - es) * 4.0
-            eg = hgain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else hgain
-        yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
-        lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
-        rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
-        if has_osc:
-            hv, lt = sh * ah, slo * al
-            vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
-            sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
-            slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
+    coeffs: tuple[float, float, float, float, float],
+    lz1: float, lz2: float, rz1: float, rz2: float,
+    hgain: float, sp_gain: float, *, want_vcm: bool,
+) -> tuple[list[tuple[float, float]] | None, list[int], float, float, float, float]:
+    b0, _, _, a1, a2 = coeffs
+    if not want_vcm and sp_gain == 1.0:
+        buf, lz1, lz2, rz1, rz2 = _run_fused_4ch_std_pcm_unit(
+            frames, b0, a1, a2, lz1, lz2, rz1, rz2, hgain
+        )
+        return None, buf, lz1, lz2, rz1, rz2
+    n, df, s32 = len(frames), _DENORMAL_FLUSH, 32767.0
+    buf, vcm = [0] * (n * 4), ([(0.0, 0.0)] * n if want_vcm else None)
+    tanh, fround, clamp, sfz = math.tanh, float.__round__, _clamp_unit_sample, _safe_float_or_zero
+    sp_scale, has_sp, bi = sp_gain * s32, sp_gain > 0.0, 0
+    for sl, sr in frames:
+        if -1.0 <= sl <= 1.0:
+            ul = sl * sp_scale
         else:
-            vl, vr = yl * eg, yr * eg
-        app_l(0.0 if -df < vl < df else vl)
-        app_r(0.0 if -df < vr < df else vr)
-    return pre_l, pre_r, lz1, lz2, rz1, rz2, ef, es
+            ul, sl = clamp(sfz(sl) * sp_gain) * s32, clamp(sl)
+        if -1.0 <= sr <= 1.0:
+            ur = sr * sp_scale
+        else:
+            ur, sr = clamp(sfz(sr) * sp_gain) * s32, clamp(sr)
+        bx = b0 * sl
+        yl = bx + lz1
+        lz1, lz2 = bx + bx - a1 * yl + lz2, bx - a2 * yl
+        bx = b0 * sr
+        yr = bx + rz1
+        rz1, rz2 = bx + bx - a1 * yr + rz2, bx - a2 * yr
+        vl, vr = yl * hgain, yr * hgain
+        if vcm is not None:
+            vl, vr = tanh(0.0 if -df < vl < df else vl), tanh(0.0 if -df < vr < df else vr)
+            vcm[bi >> 2] = (vl, vr)
+        else:
+            vl, vr = tanh(vl), tanh(vr)
+        if has_sp:
+            buf[bi], buf[bi + 1] = fround(ul), fround(ur)
+        buf[bi + 2], buf[bi + 3] = fround(vl * s32), fround(vr * s32)
+        bi += 4
+    return vcm, buf, lz1, lz2, rz1, rz2
+
+
+def _run_fused_4ch_duck_osc_pcm_unit(
+    frames: Sequence[tuple[float, float]], b0: float, a1: float, a2: float,
+    state: tuple[float, float, float, float, float, float],
+    env_cfg: tuple[float, float, float, float, float],
+    osc: tuple[float, float, float, float, float, float, float, float, float, float],
+) -> tuple[list[int], float, float, float, float, float, float]:
+    lz1, lz2, rz1, rz2, ef, es = state
+    half_dk, boost, hgain, af, as_ = env_cfg
+    omaf, omas, b4, max_g = 1.0 - af, 1.0 - as_, hgain * boost * 4.0, hgain * (1.0 + boost * 2.0)
+    ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc
+    sh, ch, slo, cl = sh * ah, ch * ah, slo * al, cl * al
+    buf = [0] * (len(frames) * 4)
+    tanh, fround, clamp, bi = math.tanh, float.__round__, _clamp_unit_sample, 0
+    for sl, sr in frames:
+        if not (-1.0 <= sl <= 1.0):
+            sl = clamp(sl)
+        if not (-1.0 <= sr <= 1.0):
+            sr = clamp(sr)
+        rl, rr = sl - (d := half_dk * (sl + sr)), sr - d
+        en = -rl if rl < 0.0 else rl
+        ar = -rr if rr < 0.0 else rr
+        if ar > en:
+            en = ar
+        ef, es = ef * omaf + af * en, es * omas + as_ * en
+        diff = ef - es
+        eg = (max_g if diff > 0.5 else hgain + b4 * diff) if diff > 0.0 else hgain
+        bx = b0 * rl
+        yl = bx + lz1
+        lz1, lz2 = bx + bx - a1 * yl + lz2, bx - a2 * yl
+        bx = b0 * rr
+        yr = bx + rz1
+        rz1, rz2 = bx + bx - a1 * yr + rz2, bx - a2 * yr
+        vl, vr = yl * eg + sh * 0.9 + slo * 0.25, yr * eg + sh * 0.35 + slo * 0.9
+        sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
+        slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
+        buf[bi], buf[bi + 1] = fround(sl * 32767.0), fround(sr * 32767.0)
+        buf[bi + 2], buf[bi + 3] = fround(tanh(vl) * 32767.0), fround(tanh(vr) * 32767.0)
+        bi += 4
+    return buf, lz1, lz2, rz1, rz2, ef, es
+
+
+def _run_fused_4ch_duck_osc_fast(
+    frames: Sequence[tuple[float, float]], coeffs: tuple[float, float, float, float, float],
+    state: tuple[float, float, float, float, float, float],
+    env_cfg: tuple[float, float, float, float, float],
+    osc: tuple[float, float, float, float, float, float, float, float, float, float],
+    sp_gain: float, *, want_vcm: bool,
+) -> tuple[list[tuple[float, float]] | None, list[int], float, float, float, float, float, float]:
+    b0, _, _, a1, a2 = coeffs
+    if not want_vcm and sp_gain == 1.0:
+        buf, lz1, lz2, rz1, rz2, ef, es = _run_fused_4ch_duck_osc_pcm_unit(
+            frames, b0, a1, a2, state, env_cfg, osc
+        )
+        return None, buf, lz1, lz2, rz1, rz2, ef, es
+    in_l, in_r = zip(*frames, strict=True)
+    vl, vr, lz1, lz2, rz1, rz2, ef, es = _run_planar_duck_osc_fast(
+        in_l, in_r, coeffs, state, env_cfg, osc
+    )
+    vcm, buf = _pack_4ch_from_vcm_planar(frames, vl, vr, sp_gain, want_vcm=want_vcm)
+    return vcm, buf, lz1, lz2, rz1, rz2, ef, es
+
+
+def _pack_4ch_from_vcm_planar(
+    frames: Sequence[tuple[float, float]], vl: list[float], vr: list[float],
+    sp_gain: float, *, want_vcm: bool,
+) -> tuple[list[tuple[float, float]] | None, list[int]]:
+    n, fround, clamp, sfz = len(frames), float.__round__, _clamp_unit_sample, _safe_float_or_zero
+    buf = [0] * (n * 4)
+    if sp_gain > 0.0:
+        sp_scale, bi = sp_gain * 32767.0, 0
+        for sl, sr in frames:
+            buf[bi] = (
+                fround(sl * sp_scale) if -1.0 <= sl <= 1.0
+                else fround(clamp(sfz(sl) * sp_gain) * 32767.0)
+            )
+            buf[bi + 1] = (
+                fround(sr * sp_scale) if -1.0 <= sr <= 1.0
+                else fround(clamp(sfz(sr) * sp_gain) * 32767.0)
+            )
+            bi += 4
+    buf[2::4] = [fround(x * 32767.0) for x in vl]
+    buf[3::4] = [fround(x * 32767.0) for x in vr]
+    return (list(zip(vl, vr, strict=True)) if want_vcm else None), buf
+
+
+def _run_planar_duck_fast(
+    in_l: Sequence[float], in_r: Sequence[float],
+    coeffs: tuple[float, float, float, float, float],
+    state: tuple[float, float, float, float, float, float],
+    env_cfg: tuple[float, float, float, float, float],
+) -> tuple[list[float], list[float], float, float, float, float, float, float]:
+    b0, _, _, a1, a2 = coeffs
+    lz1, lz2, rz1, rz2, ef, es = state
+    half_dk, boost, hgain, af, as_ = env_cfg
+    omaf, omas, b4, max_g = 1.0 - af, 1.0 - as_, hgain * boost * 4.0, hgain * (1.0 + boost * 2.0)
+    n, df, clamp = len(in_l), _DENORMAL_FLUSH, _clamp_unit_sample
+    pre_l, pre_r = [0.0] * n, [0.0] * n
+    for i in range(n):
+        rl, rr = in_l[i], in_r[i]
+        if not (-1.0 <= rl <= 1.0):
+            rl = clamp(rl)
+        if not (-1.0 <= rr <= 1.0):
+            rr = clamp(rr)
+        rl, rr = rl - (d := half_dk * (rl + rr)), rr - d
+        en = -rl if rl < 0.0 else rl
+        ar = -rr if rr < 0.0 else rr
+        if ar > en:
+            en = ar
+        ef, es = ef * omaf + af * en, es * omas + as_ * en
+        diff = ef - es
+        eg = (max_g if diff > 0.5 else hgain + b4 * diff) if diff > 0.0 else hgain
+        bx = b0 * rl
+        yl = bx + lz1
+        lz1, lz2 = bx + bx - a1 * yl + lz2, bx - a2 * yl
+        bx = b0 * rr
+        yr = bx + rz1
+        rz1, rz2 = bx + bx - a1 * yr + rz2, bx - a2 * yr
+        vl, vr = yl * eg, yr * eg
+        pre_l[i] = 0.0 if -df < vl < df else vl
+        pre_r[i] = 0.0 if -df < vr < df else vr
+    return list(map(math.tanh, pre_l)), list(map(math.tanh, pre_r)), lz1, lz2, rz1, rz2, ef, es
+
+
+def _run_planar_duck_osc_fast(
+    in_l: Sequence[float], in_r: Sequence[float],
+    coeffs: tuple[float, float, float, float, float],
+    state: tuple[float, float, float, float, float, float],
+    env_cfg: tuple[float, float, float, float, float],
+    osc: tuple[float, float, float, float, float, float, float, float, float, float],
+) -> tuple[list[float], list[float], float, float, float, float, float, float]:
+    b0, _, _, a1, a2 = coeffs
+    lz1, lz2, rz1, rz2, ef, es = state
+    half_dk, boost, hgain, af, as_ = env_cfg
+    omaf, omas, b4, max_g = 1.0 - af, 1.0 - as_, hgain * boost * 4.0, hgain * (1.0 + boost * 2.0)
+    ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc
+    sh, ch, slo, cl = sh * ah, ch * ah, slo * al, cl * al
+    n, df, clamp = len(in_l), _DENORMAL_FLUSH, _clamp_unit_sample
+    pre_l, pre_r = [0.0] * n, [0.0] * n
+    for i in range(n):
+        rl, rr = in_l[i], in_r[i]
+        if not (-1.0 <= rl <= 1.0):
+            rl = clamp(rl)
+        if not (-1.0 <= rr <= 1.0):
+            rr = clamp(rr)
+        rl, rr = rl - (d := half_dk * (rl + rr)), rr - d
+        en = -rl if rl < 0.0 else rl
+        ar = -rr if rr < 0.0 else rr
+        if ar > en:
+            en = ar
+        ef, es = ef * omaf + af * en, es * omas + as_ * en
+        diff = ef - es
+        eg = (max_g if diff > 0.5 else hgain + b4 * diff) if diff > 0.0 else hgain
+        bx = b0 * rl
+        yl = bx + lz1
+        lz1, lz2 = bx + bx - a1 * yl + lz2, bx - a2 * yl
+        bx = b0 * rr
+        yr = bx + rz1
+        rz1, rz2 = bx + bx - a1 * yr + rz2, bx - a2 * yr
+        vl, vr = yl * eg + sh * 0.9 + slo * 0.25, yr * eg + sh * 0.35 + slo * 0.9
+        sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
+        slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
+        pre_l[i] = 0.0 if -df < vl < df else vl
+        pre_r[i] = 0.0 if -df < vr < df else vr
+    return list(map(math.tanh, pre_l)), list(map(math.tanh, pre_r)), lz1, lz2, rz1, rz2, ef, es
 
 
 def _finish_fused_4ch(
@@ -552,26 +915,20 @@ def _finish_fused_4ch(
     sp_l: Sequence[float] | None, sp_r: Sequence[float] | None, *, want_vcm: bool,
     sp_gain: float = 1.0,
 ) -> tuple[list[tuple[float, float]] | None, list[int]]:
-    vl = list(map(math.tanh, pre_l))
-    vr = list(map(math.tanh, pre_r))
-    n = len(vl)
-    fround, mul, rep = float.__round__, operator.mul, itertools.repeat(32767.0)
+    tanh, fround = math.tanh, float.__round__
     if sp_l is not None and sp_r is not None:
-        if sp_gain == 1.0:
-            flat = list(map(fround, map(mul, itertools.chain(sp_l, sp_r, vl, vr), rep)))
-            n2, n3 = n + n, n * 3
-            buf[0::4], buf[1::4] = flat[:n], flat[n:n2]
-            buf[2::4], buf[3::4] = flat[n2:n3], flat[n3:]
-        else:
-            sp_scaled = map(mul, itertools.chain(sp_l, sp_r), itertools.repeat(sp_gain))
-            sp_flat = list(map(fround, map(mul, sp_scaled, rep)))
-            vcm_flat = list(map(fround, map(mul, itertools.chain(vl, vr), rep)))
-            buf[0::4], buf[1::4] = sp_flat[:n], sp_flat[n:]
-            buf[2::4], buf[3::4] = vcm_flat[:n], vcm_flat[n:]
-    else:
-        flat = list(map(fround, map(mul, itertools.chain(vl, vr), rep)))
-        buf[2::4], buf[3::4] = flat[:n], flat[n:]
-    return (list(zip(vl, vr, strict=True)) if want_vcm else None), buf
+        sp_scale = sp_gain * 32767.0
+        buf[0::4] = [fround(x * sp_scale) for x in sp_l]
+        buf[1::4] = [fround(x * sp_scale) for x in sp_r]
+    if want_vcm:
+        vl = list(map(tanh, pre_l))
+        vr = list(map(tanh, pre_r))
+        buf[2::4] = [fround(x * 32767.0) for x in vl]
+        buf[3::4] = [fround(x * 32767.0) for x in vr]
+        return list(zip(vl, vr, strict=True)), buf
+    buf[2::4] = [fround(tanh(x) * 32767.0) for x in pre_l]
+    buf[3::4] = [fround(tanh(x) * 32767.0) for x in pre_r]
+    return None, buf
 
 
 def _safe_float_or_zero(value: float) -> float:

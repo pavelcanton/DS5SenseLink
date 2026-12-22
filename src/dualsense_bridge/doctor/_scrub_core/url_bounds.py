@@ -196,7 +196,11 @@ def _find_edq_url_close(text: str, url_start: int, url_end: int) -> int:
             continue
         if ch == '"' and bs % 4 == 1:
             nxt_i = _skip_obf_markers(text, i + 1, url_end)
-            if nxt_i >= url_end or _is_wrap_delim_at(text, nxt_i, url_end):
+            if (
+                nxt_i >= url_end
+                or _is_wrap_delim_at(text, nxt_i, url_end)
+                or (text[nxt_i] == ">" and is_quoted_html_attr_ctx(text, url_start))
+            ):
                 return i - 1
         bs = 0
     return _find_bare_csv_url_split(text, url_start, url_end)
@@ -353,6 +357,8 @@ def _find_sym_wrap_close(
             pos = i + 1
             continue
         nxt_i = _skip_obf_markers(text, i + 1, url_end)
+        if nxt_i < url_end and text[nxt_i] == ">" and is_quoted_html_attr_ctx(text, url_start):
+            return i
         if _is_wrap_delim_at(text, nxt_i, url_end) and (
             want_open != "'"
             or _is_sq_close_split(text, i, nxt_i, url_start, url_end, ctx, last_at)
@@ -455,6 +461,23 @@ def is_angle_url_ctx(text: str, pos: int) -> bool:
         elif ch == "<":
             return _HTML_ATTR_OPEN_RE.fullmatch(text, i, pos) is not None
     return False
+
+
+def is_quoted_html_attr_ctx(text: str, pos: int) -> bool:
+    """True when pos sits right after the opening quote of an HTML tag attribute."""
+    if (
+        pos >= 2
+        and text[pos - 1] in ('"', "'")
+        and text[pos - 2] == "="
+        and is_angle_url_ctx(text, pos - 1)
+    ):
+        return True
+    return (
+        pos >= 3
+        and text[pos - 2 : pos] == '\\"'
+        and text[pos - 3] == "="
+        and is_angle_url_ctx(text, pos - 2)
+    )
 
 
 _HTML_TAG_TOKEN_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]{0,63}/?>")
@@ -681,5 +704,6 @@ def split_html_url_creds(scheme: str, body: str, full: str, after_at: str = "") 
 
 __all__ = [
     "STRICT_HOST_RE", "angle_url_gt_cut", "find_html_url_boundary", "find_html_url_host_at",
-    "find_wrapped_url_close", "is_angle_url_ctx", "split_html_url_creds",
+    "find_wrapped_url_close", "is_angle_url_ctx", "is_quoted_html_attr_ctx",
+    "split_html_url_creds",
 ]

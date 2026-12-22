@@ -413,14 +413,15 @@ def list_running_process_candidates(
         low = raw_name.lower()
         if not low.endswith(".exe") or low in _SYSTEM_EXES_FILTER:
             continue
-        if not (is_safe_exe_basename(raw_name) and is_safe_exe_basename(low)):
-            continue
         rank = 0 if (fg_pid is not None and pid == fg_pid) else (1 if pid in windowed_pids else 2)
-        if low not in seen:
-            seen[low] = _title_hint_from_exe(raw_name)
-            ranks[low] = rank
-        elif rank < ranks[low]:
-            ranks[low] = rank
+        if low in seen:
+            if rank < ranks[low]:
+                ranks[low] = rank
+            continue
+        if not is_safe_exe_basename(low):
+            continue
+        seen[low] = _title_hint_from_exe(raw_name)
+        ranks[low] = rank
     if enum_ok and windowed_pids:
         ordered = [k for k in seen if ranks[k] < 2]
         ordered.sort(key=lambda k: (ranks[k], k))

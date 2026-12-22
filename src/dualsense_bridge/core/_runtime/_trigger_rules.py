@@ -226,7 +226,19 @@ class ReactiveTriggerEngine:
                 changed = self._active_overlay != prev_overlay
         return self.get_status(), changed
 
-    def _sync_disabled_locked(self, r2: int) -> ReactiveTriggerStep:
+    def _is_rate_limited_locked(self, ts: float) -> bool:
+        if self._last_emit_ts is None:
+            return False
+        dt = ts - self._last_emit_ts
+        if dt < 0.0:
+            self._last_emit_ts = None
+            return False
+        if dt < self._config.min_bt_interval_s:
+            self._rate_limited_count += 1
+            return True
+        return False
+
+    def _sync_disabled_locked(self, r2: int, ts: float) -> ReactiveTriggerStep:
         if not self._pending_config_sync:
             return ReactiveTriggerStep(False, False, False, False, None)
         if r2 >= self._config.r2_release_gate:
@@ -235,12 +247,19 @@ class ReactiveTriggerEngine:
                 False, self._applied_armed, True, False, self._active_overlay
             )
         had = self._active_overlay is not None
+        if had and self._is_rate_limited_locked(ts):
+            self._pending_config_sync = True
+            return ReactiveTriggerStep(
+                False, self._applied_armed, False, True, self._active_overlay
+            )
         self._desired_armed = self._applied_armed = False
         self._active_overlay = None
         self._pending_config_sync = False
+        if had:
+            self._last_emit_ts = ts
         return ReactiveTriggerStep(had, False, False, False, None)
 
-    def _sync_steady_overlay_locked(self, r2: int) -> ReactiveTriggerStep:
+    def _sync_steady_overlay_locked(self, r2: int, ts: float) -> ReactiveTriggerStep:
         want = self._effect_for_state_locked(self._applied_armed)
         if want == self._active_overlay:
             self._pending_config_sync = False
@@ -252,8 +271,14 @@ class ReactiveTriggerEngine:
             return ReactiveTriggerStep(
                 False, self._applied_armed, True, False, self._active_overlay
             )
+        if self._is_rate_limited_locked(ts):
+            self._pending_config_sync = True
+            return ReactiveTriggerStep(
+                False, self._applied_armed, False, True, self._active_overlay
+            )
         self._active_overlay = want
         self._pending_config_sync = False
+        self._last_emit_ts = ts
         return ReactiveTriggerStep(True, self._applied_armed, False, False, self._active_overlay)
 
     def evaluate(
@@ -268,7 +293,7 @@ class ReactiveTriggerEngine:
         with self._lock:
             self._last_r2 = inp.r2
             if not self._config.enabled:
-                return self._sync_disabled_locked(inp.r2)
+                return self._sync_disabled_locked(inp.r2, ts)
             if yield_active:
                 had = self._active_overlay is not None
                 self._desired_armed = self._applied_armed = False
@@ -281,21 +306,16 @@ class ReactiveTriggerEngine:
             elif self._desired_armed and inp.l2 <= cfg.ads_l2_release_threshold:
                 self._desired_armed = False
             if self._desired_armed == self._applied_armed:
-                return self._sync_steady_overlay_locked(inp.r2)
+                return self._sync_steady_overlay_locked(inp.r2, ts)
             if inp.r2 >= cfg.r2_release_gate:
                 self._deferred_mid_pull_count += 1
                 return ReactiveTriggerStep(
                     False, self._applied_armed, True, False, self._active_overlay
                 )
-            if self._last_emit_ts is not None:
-                dt = ts - self._last_emit_ts
-                if dt < 0.0:
-                    self._last_emit_ts = None
-                elif dt < cfg.min_bt_interval_s:
-                    self._rate_limited_count += 1
-                    return ReactiveTriggerStep(
-                        False, self._applied_armed, False, True, self._active_overlay
-                    )
+            if self._is_rate_limited_locked(ts):
+                return ReactiveTriggerStep(
+                    False, self._applied_armed, False, True, self._active_overlay
+                )
             next_effect = self._effect_for_state_locked(self._desired_armed)
             self._applied_armed = self._desired_armed
             self._last_emit_ts = ts

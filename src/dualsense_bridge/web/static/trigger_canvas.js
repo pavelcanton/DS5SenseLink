@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Interactive 10-Zone Trigger Canvas, A/B Split Comparator & DSB1/DSB2 Recipe Bar (CSP-safe) */
+/* DS5SenseLink v0.8.4 — Interactive 10-Zone Trigger Canvas, A/B Split Comparator & DSB1/DSB2 Recipe Bar (CSP-safe) */
 "use strict";
 
 (function () {

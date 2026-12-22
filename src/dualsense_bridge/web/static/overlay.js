@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
+/* DS5SenseLink v0.8.4 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
 "use strict";
 
 (function () {
@@ -33,8 +33,9 @@
     weapon_ready: "взвод", weapon_wall: "барьер", weapon_fired: "выстрел", active: "активен",
   };
   const SOURCE_RU = {
-    DEFAULT: "По умолчанию", PROFILE: "Профиль", MANUAL_LAB: "Ручной режим",
-    DSX_UDP: "Мод DSX", TELEMETRY: "Телеметрия", AUDIO_TRIGGER: "Звук → курки",
+    DEFAULT: "По умолчанию", GAME_PROFILE: "Профиль игры", MANUAL_LAB: "Ручной",
+    MOD_UDP: "Мод DSX", TELEMETRY: "Телеметрия", AUDIO_TRIGGER: "Звук→курки",
+    PROFILE: "Профиль игры", DSX_UDP: "Мод DSX",
     AUTO_YIELD: "Авто-уступка", NATIVE_USB_YIELD: "Родной DualSense", DIRECT_HID_YIELD: "Прямой мод",
   };
   const EASY_PRESET_RU = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };

@@ -163,12 +163,16 @@ class YieldPolicyController:
         is_live_running: Callable[[], bool],
         mute_usb_speaker: Callable[[], object],
         pid_alive_fn: Callable[[int], bool] | None = None,
+        on_exit_yield: Callable[[float | None], object] | None = None,
+        wire_io_lock: threading.Lock | None = None,
     ) -> None:
         self._policy_lock = threading.RLock()
         self._flush_lock = flush_lock
+        self._wire_io_lock = wire_io_lock
         self._profiles = profiles
         self._arbiter = arbiter
         self._on_enter_yield = on_enter_yield
+        self._on_exit_yield = on_exit_yield
         self._set_live_paused = set_live_paused
         self._is_live_running = is_live_running
         self._mute_usb_speaker = mute_usb_speaker
@@ -330,12 +334,16 @@ class YieldPolicyController:
                         needs_deferred_mute = True
                     else:
                         self._mute_usb_speaker()
-                self._set_live_paused(should_yield, reason)
+                        self._set_live_paused(should_yield, reason)
+                else:
+                    self._set_live_paused(should_yield, reason)
             if should_yield:
                 self._arbiter.clear_layer("GAME_PROFILE")
                 self._arbiter.clear_layer("TELEMETRY")
                 self._on_enter_yield()
                 return yield_changed, False
+            if was_yielding and self._on_exit_yield is not None:
+                self._on_exit_yield(now)
             self._apply_game_profile_layer(game, now=now)
             return True, needs_deferred_mute
 
@@ -609,7 +617,12 @@ class YieldPolicyController:
         with self._policy_lock:
             changed = flag != self._manual_pause
             if flag and not self._manual_pause:
-                with self._flush_lock:
+                io_ctx = (
+                    self._wire_io_lock
+                    if (disarm_cb is not None and self._wire_io_lock is not None)
+                    else contextlib.nullcontext()
+                )
+                with io_ctx, self._flush_lock:
                     if disarm_cb is not None and not self._yield_active:
                         disarm_cb()
                     self._manual_pause = True
@@ -641,6 +654,8 @@ class YieldPolicyController:
                 with self._flush_lock:
                     self._yield_active = False
                     self._yield_reason = ""
+                if self._on_exit_yield is not None:
+                    self._on_exit_yield(None)
                 if self._is_live_running():
                     self._mute_usb_speaker()
                 self._set_live_paused(False, "")
@@ -679,12 +694,13 @@ def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.Abstract
 async def _cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
     if _task_dead_or_foreign(task, asyncio.get_running_loop()) or task is None:
         return
+    cur = asyncio.current_task()
+    base_canc = cur.cancelling() if cur is not None else 0
     task.cancel()
     try:
         await task
     except asyncio.CancelledError:
-        cur = asyncio.current_task()
-        if not task.cancelled() or (cur is not None and cur.cancelling() > 0):
+        if not task.cancelled() or (cur is not None and cur.cancelling() > base_canc):
             raise
 
 
@@ -713,14 +729,40 @@ class CoalescedAsyncFlusher:
 
     _pending: tuple[_OptF, str, bool] | None
 
+    def _harvest_task_exc(self, task: asyncio.Task[Any]) -> None:
+        if task.done() and not task.cancelled():
+            with contextlib.suppress(BaseException):
+                _ = task.exception()
+
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
+        if self._task is task:
+            self._task = None
+        self._harvest_task_exc(task)
+
+    def _reset_foreign_state(self, loop: asyncio.AbstractEventLoop) -> None:
+        old_task, old_waiters = self._task, self._waiters
+        self._task, self._pending, self._waiters = None, None, []
+        if old_task is not None:
+            self._harvest_task_exc(old_task)
+        for fut in old_waiters:
+            flp = fut.get_loop()
+            if flp.is_closed() or fut.done():
+                continue
+            if flp is loop:
+                fut.cancel()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    flp.call_soon_threadsafe(fut.cancel)
+
     def _enqueue(
         self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str,
         record: bool, fut: _Fut | None,
     ) -> None:
         task = self._task
         if task is not None and (task.get_loop().is_closed() or task.get_loop() is not loop):
-            self._task, self._pending, self._waiters = None, None, []
+            self._reset_foreign_state(loop)
         elif task is not None and task.done():
+            self._harvest_task_exc(task)
             self._task = None
         if self._pending is not None:
             prev_now, _, prev_rec = self._pending
@@ -729,7 +771,9 @@ class CoalescedAsyncFlusher:
         if fut is not None:
             self._waiters.append(fut)
         if self._task is None:
-            self._task = loop.create_task(self._drain())
+            new_task = loop.create_task(self._drain())
+            new_task.add_done_callback(self._on_task_done)
+            self._task = new_task
 
     async def flush(self, *, now: _OptF = None, note: str = "", record: bool = True) -> bytes:
         loop = asyncio.get_running_loop()
@@ -780,6 +824,8 @@ class CoalescedAsyncFlusher:
             self._pending, waiters, self._waiters = None, self._waiters, []
             _cancel_waiters(waiters)
             if (task := self._task) is None or _task_dead_or_foreign(task, loop):
+                if task is not None:
+                    self._harvest_task_exc(task)
                 self._task = None
                 if not self._waiters:
                     return

@@ -193,6 +193,12 @@ def _collect_dir_hits(
     return hits
 
 
+def _is_scan_base_safe(base_dir: pathlib.Path, scan_cache: _DirScanCache | None) -> bool:
+    if scan_cache is not None:
+        return scan_cache.is_safe_dir(base_dir)
+    return not is_symlink_or_reparse(base_dir)
+
+
 def _probe_known_binary_layouts(
     base_dir: pathlib.Path,
     scan_root: pathlib.Path,
@@ -203,7 +209,7 @@ def _probe_known_binary_layouts(
     max_rel_depth: int | None = None,
     scan_cache: _DirScanCache | None = None,
 ) -> list[InstalledGame]:
-    if is_symlink_or_reparse(base_dir):
+    if not _is_scan_base_safe(base_dir, scan_cache):
         return []
     hits: list[InstalledGame] = []
     for layout in layouts:
@@ -339,6 +345,7 @@ def scan_custom_dirs(
         except ValueError:
             continue
         scan_cache = _DirScanCache(_MAX_CUSTOM_SCAN_DIRS)
+        scan_cache.mark_safe(safe_root)
         if clamped_depth >= 1:
             found.extend(
                 _probe_custom_root_subpaths(

@@ -636,7 +636,8 @@ def test_bug015_yield_persistence_returns_503_and_cleanup_fails_closed(
 
     # Also verify _rollback_game_and_clear_yield fails closed if list_installed raises
     class _RbOkListFailInstaller(_FailListOnDemandInstaller):
-        def rollback_game_mods(self, game_id: str) -> dict[str, Any]:
+        def rollback_game_mods(self, game_id: str, *, force: bool = False) -> dict[str, Any]:
+            _ = force
             return {"game_id": game_id, "rolled_back": [], "failed": [], "restored_files": 0}
 
     inst3 = _RbOkListFailInstaller(
@@ -1093,10 +1094,10 @@ class _CoordinatedBundleInstaller(ModInstaller):
             self.release_evt.wait(timeout=5.0)
         return super().install_staged_zip(mod_id, target_game_dir, **kwargs)
 
-    def uninstall_mod(self, mod_id: str) -> dict[str, object]:
+    def uninstall_mod(self, mod_id: str, *, force: bool = False) -> dict[str, object]:
         if mod_id == self.fail_uninstall_mod_id:
             raise RuntimeError(f"simulated rollback error for {mod_id}")
-        return super().uninstall_mod(mod_id)
+        return super().uninstall_mod(mod_id, force=force)
 
 
 @pytest.mark.unit
@@ -1198,11 +1199,11 @@ def test_concurrency043_bundle_cancel_drains_inflight_and_rollback_survives_runt
             self.on_rb_entered: Any = None
             self.rb_release = threading.Event()
 
-        def uninstall_mod(self, mod_id: str) -> dict[str, object]:
+        def uninstall_mod(self, mod_id: str, *, force: bool = False) -> dict[str, object]:
             if callable(self.on_rb_entered):
                 self.on_rb_entered()
             self.rb_release.wait(timeout=5.0)
-            return super().uninstall_mod(mod_id)
+            return super().uninstall_mod(mod_id, force=force)
 
     inst_c = _PauseRollbackInstaller(
         staging_root=data_c / "staging", backup_root=data_c / "backups"

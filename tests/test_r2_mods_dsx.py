@@ -1001,7 +1001,9 @@ def test_r2_uninstall_and_rollback_hardlink_isolation_and_atomic_restore(
     os.link(shared_file, target_file)
     assert os.stat(target_file).st_ino == os.stat(shared_file).st_ino
 
-    res = inst.uninstall_mod("hl_mod")
+    # BUG-012 blocks silent overwrite of drifted bytes by default; force=True verifies atomic
+    # unlink+replace does not mutate external hardlink target shared.ini.
+    res = inst.uninstall_mod("hl_mod", force=True)
     assert res["restored_files"] == 1
     assert target_file.read_bytes() == b"ORIG"
     assert shared_file.read_bytes() == b"EXTERNAL_KEEP"

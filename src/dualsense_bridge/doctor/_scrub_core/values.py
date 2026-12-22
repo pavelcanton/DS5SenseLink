@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import re
 from collections.abc import Callable
 from typing import Any
@@ -900,6 +901,81 @@ def check_json_depth(obj: Any, *, max_depth: int = 32) -> None:
             stack.extend((v, depth + 1) for v in cur if isinstance(v, (dict, list, tuple)))
 
 
+IdentitySnapshot = tuple[
+    list[tuple[str, str]],
+    tuple[str, ...],
+    tuple[tuple[str, re.Pattern[str], Any], ...],
+]
+
+
+class ScrubCallScope:
+    """Per-top-level-call cache for local identity tokens and home directory."""
+
+    __slots__ = ("home_raw", "identity")
+
+    def __init__(self) -> None:
+        self.identity: IdentitySnapshot | None = None
+        self.home_raw: str | None = None
+
+
+_SCRUB_CALL_SCOPE: contextvars.ContextVar[ScrubCallScope | None] = contextvars.ContextVar(
+    "ds5_scrub_call_scope", default=None
+)
+
+
+def get_scrub_scope() -> ScrubCallScope | None:
+    """Return the active top-level scrub scope, if any."""
+    return _SCRUB_CALL_SCOPE.get()
+
+
+def enter_scrub_scope() -> contextvars.Token[ScrubCallScope | None] | None:
+    """Open a per-call identity/home snapshot scope if none is active."""
+    if _SCRUB_CALL_SCOPE.get() is not None:
+        return None
+    return _SCRUB_CALL_SCOPE.set(ScrubCallScope())
+
+
+def exit_scrub_scope(tok: contextvars.Token[ScrubCallScope | None] | None) -> None:
+    """Close a per-call scrub scope opened by enter_scrub_scope()."""
+    if tok is not None:
+        _SCRUB_CALL_SCOPE.reset(tok)
+
+
+def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
+    return lambda m: m.group(0) if m.group(0).islower() else placeholder
+
+
+def compile_identity_entries(
+    tokens: list[tuple[str, str]],
+) -> tuple[tuple[str, ...], tuple[tuple[str, re.Pattern[str], Any], ...]]:
+    """Precompile boundary-guarded identity token regexes once per identity snapshot."""
+    active_lows: list[str] = []
+    compiled: list[tuple[str, re.Pattern[str], Any]] = []
+    for val, ph in tokens:
+        vlow = val.lower()
+        active_lows.append(vlow)
+        lb, rb = (
+            (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])")
+            if val.isascii()
+            else (r"(?<!\w)", r"(?!\w)")
+        )
+        repl: Any = _make_ambiguous_repl(ph) if vlow in _AMBIGUOUS_ENGLISH_WORDS else ph
+        compiled.append((vlow, re.compile(lb + re.escape(val) + rb, re.IGNORECASE), repl))
+    return tuple(active_lows), tuple(compiled)
+
+
+def build_identity_snapshot(raw_items: list[tuple[str, str]]) -> IdentitySnapshot:
+    """Deduplicate, sort, and precompile local identity token regexes once per snapshot."""
+    dedup: dict[str, tuple[str, str]] = {}
+    for raw, placeholder in raw_items:
+        val = raw.strip()
+        if len(val) >= 3 and (lo := val.lower()) not in _ACTIVE_ENV_SKIP and lo not in dedup:
+            dedup[lo] = (val, placeholder)
+    tokens = sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
+    active_lows, compiled = compile_identity_entries(tokens)
+    return tokens, active_lows, compiled
+
+
 ACTIVE_ENV_SKIP = _ACTIVE_ENV_SKIP
 AMBIGUOUS_ENGLISH_WORDS = _AMBIGUOUS_ENGLISH_WORDS
 ML_LOG_ONLY_RE = _ML_LOG_ONLY_RE
@@ -907,6 +983,8 @@ WRAP_VAL_CLOSE = _WRAP_VAL_CLOSE
 
 __all__ = [
     "ACTIVE_ENV_SKIP", "AMBIGUOUS_ENGLISH_WORDS", "ML_LOG_ONLY_RE", "WRAP_VAL_CLOSE",
-    "check_json_depth", "match_py_str_prefix", "scan_edq_val", "scan_quoted_val",
-    "scan_wrapped_val", "scrub_quoted_keys", "search_prefix_near_sep",
+    "IdentitySnapshot", "ScrubCallScope", "build_identity_snapshot", "check_json_depth",
+    "compile_identity_entries", "enter_scrub_scope", "exit_scrub_scope", "get_scrub_scope",
+    "match_py_str_prefix", "scan_edq_val", "scan_quoted_val", "scan_wrapped_val",
+    "scrub_quoted_keys", "search_prefix_near_sep",
 ]

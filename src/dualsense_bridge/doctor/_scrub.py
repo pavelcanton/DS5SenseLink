@@ -14,30 +14,18 @@ import socket
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from . import _scrub_json as _sj
 from ._scrub_core import ipv6 as _ipv6
 from ._scrub_core import obf as _obf
 from ._scrub_core import paths as _paths
 from ._scrub_core import url_bounds as _ub
 from ._scrub_core import values as _sv
 from ._scrub_core import yaml_scan as _ys
-from ._scrub_json import (
-    _is_json_text_secret_key,
-    _is_mac_key,
-    _is_sensitive_key,
-    _is_sn_key,
-    _normalize_policy_key,
-    _policy_key_and_leaf,
-    mask_embedded_json_spans,
-    masked_json_context,
-    may_be_top_level_json,
-    restore_masked_json_spans,
-    scan_balanced_container,
-    scan_prefix_value,
-    scrub_json_text,
-)
 from ._win32_toolhelp import extract_service_executable
 
 _ANSI_ESC_RE, _IPV6_BODY, _JSON_ESC_LB = _obf.ANSI_ESC_RE, _ipv6.IPV6_BODY, _paths.JSON_ESC_LB
+_is_json_text_secret_key, _is_mac_key = _sj._is_json_text_secret_key, _sj._is_mac_key
+_is_sensitive_key, _policy_key_and_leaf = _sj._is_sensitive_key, _sj._policy_key_and_leaf
 
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
@@ -214,7 +202,7 @@ _PRIVATE_IPV4_RE = re.compile(
 
 _HOST_ENV_VARS, _USER_ENV_VARS = ("COMPUTERNAME", "HOSTNAME", "USERDOMAIN"), ("USERNAME", "USER")
 _MAX_SCRUB_DEPTH, _MAX_SCRUB_NODES = 32, 4096
-_IDENTITY_CACHE: tuple[Any, list[tuple[str, str]]] | None = None
+_IDENTITY_CACHE: tuple[Any, _sv.IdentitySnapshot] | None = None
 _HOME_PATTERNS_CACHE: tuple[Any, tuple[re.Pattern[str], ...]] | None = None
 _HOME_ENV_VARS: tuple[str, ...] = ("USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH")
 
@@ -248,33 +236,36 @@ def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
     return "<ip>"
 
 
-def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
-    global _HOME_PATTERNS_CACHE
+def _read_home_raw() -> str:
     try:
-        home_raw = str(pathlib.Path.home()).rstrip("\\/")
+        return str(pathlib.Path.home()).rstrip("\\/")
     except (OSError, RuntimeError):
+        return ""
+
+
+def _get_home_patterns(home_raw: str | None = None) -> tuple[re.Pattern[str], ...]:
+    global _HOME_PATTERNS_CACHE
+    h = _read_home_raw() if home_raw is None else home_raw
+    if len(h) < 4:
         return ()
-    if len(home_raw) < 4:
-        return ()
-    if _HOME_PATTERNS_CACHE is not None and _HOME_PATTERNS_CACHE[0] == home_raw:
+    if _HOME_PATTERNS_CACHE is not None and _HOME_PATTERNS_CACHE[0] == h:
         return _HOME_PATTERNS_CACHE[1]
-    h = home_raw
+    suf = rf"(?:{_paths.PATH_SEP}{_paths.DIR_SEGMENT}*{_paths.FINAL_SEGMENT})?"
     pats = tuple(
-        re.compile(
-            re.escape(v) + rf"(?:{_paths.PATH_SEP}{_paths.DIR_SEGMENT}*{_paths.FINAL_SEGMENT})?",
-            re.I,
-        )
+        re.compile(re.escape(v) + suf, re.I)
         for v in dict.fromkeys((h, h.replace("\\", "/"), h.replace("\\", "\\\\")))
     )
-    _HOME_PATTERNS_CACHE = (home_raw, pats)
+    _HOME_PATTERNS_CACHE = (h, pats)
     return pats
 
 
 def _scrub_home_dir(text: str) -> str:
-    try:
-        home_raw = str(pathlib.Path.home()).rstrip("\\/")
-    except (OSError, RuntimeError):
-        return text
+    scope = _sv.get_scrub_scope()
+    home_raw = (
+        scope.home_raw if (scope is not None and scope.home_raw is not None) else _read_home_raw()
+    )
+    if scope is not None and scope.home_raw is None:
+        scope.home_raw = home_raw
     if len(home_raw) < 4:
         return text
     low, h_lo = text.lower(), home_raw.lower()
@@ -284,7 +275,7 @@ def _scrub_home_dir(text: str) -> str:
         and h_lo.replace("\\", "\\\\") not in low
     ):
         return text
-    for pattern in _get_home_patterns():
+    for pattern in _get_home_patterns(home_raw):
         text = pattern.sub("<path>", text)
     return text
 
@@ -356,7 +347,7 @@ def _scrub_prefix_values(
             else (text[m.start()] if text[m.start()] in ('"', "'") else None)
         )
         kq = m.group("kq") if "kq" in prefix_re.groupindex else def_kq
-        scanned = scan_prefix_value(
+        scanned = _sj.scan_prefix_value(
             text, val_start, quoted_only, kq=kq,
             crossed_nl="\n" in text[m.start() : val_start],
             close_cache=close_cache, key_pos=m.start(),
@@ -524,7 +515,7 @@ def _scrub_quoted_key_raw_header(
             return lst[0], text[val_start:ws_end] + lst[2] + "[REDACTED]"
     if text[ws_end] in "{[(":
         eq = kq[1] if kq in ('\\"', "\\'") else ""
-        c_end, closed = scan_balanced_container(text, ws_end, esc_q=eq, close_cache=close_cache)
+        c_end, closed = _sj.scan_balanced_container(text, ws_end, esc_q=eq, close_cache=close_cache)
         if closed and _QHDR_AFTER_RE.match(text, c_end) is not None:
             uq = kq in ("'", "\\'") or text[ws_end] in "{["
             return c_end, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if uq else "[REDACTED]")
@@ -553,7 +544,7 @@ def _scrub_next_line_raw_header(
         return start, ""
     indent_s, nl_i = lead
     if text[nl_i] in "{[(":
-        ep, _ = scan_balanced_container(text, nl_i, close_cache=close_cache)
+        ep, _ = _sj.scan_balanced_container(text, nl_i, close_cache=close_cache)
         return _scan_raw_header_end(text, ep, in_q), text[start:nl_i] + "[REDACTED]"
     if _ys.is_yaml_dash_item(text, nl_i):
         lst = _ys.scan_yaml_list(text, start, nl_i, nl_i - indent_s, close_cache=close_cache)
@@ -597,7 +588,7 @@ def _scrub_unquoted_raw_header(
             return end_pos, f"{w_open}[REDACTED]{w_close}"
         return end_pos, "[REDACTED]"
     if start < n and text[start] in ("{", "[", "("):
-        end_pos, _ = scan_balanced_container(text, start, close_cache=close_cache)
+        end_pos, _ = _sj.scan_balanced_container(text, start, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
     if start < n and text[start] in "|>" and (
         bm := _ys.YAML_BLOCK_SCALAR_RE.match(text, start)
@@ -628,63 +619,60 @@ def _scrub_raw_http_headers(text: str) -> str:
             break
         q_state = _advance_quote_state(text, cursor, m.start(), q_state)
         out.append(text[cursor : m.end()])
-        kq = m.group("kq")
+        kq, st0, kp, me = m.group("kq"), q_state[0], m.start(), m.end()
         end_pos, repl = (
-            _scrub_quoted_key_raw_header(
-                text, m.end(), q_state[0], kq, close_cache=close_cache, key_pos=m.start()
-            )
+            _scrub_quoted_key_raw_header(text, me, st0, kq, close_cache=close_cache, key_pos=kp)
             if kq is not None
-            else _scrub_unquoted_raw_header(
-                text, m.end(), q_state[0], close_cache, key_pos=m.start()
-            )
+            else _scrub_unquoted_raw_header(text, me, st0, close_cache, key_pos=kp)
         )
         out.append(repl)
         cursor = end_pos
     return "".join(out)
 
 
-def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
-    return lambda m: m.group(0) if m.group(0).islower() else placeholder
-
-
-def _gather_local_identity_tokens() -> list[tuple[str, str]]:
+def _load_identity_snapshot() -> _sv.IdentitySnapshot:
     global _IDENTITY_CACHE
-    ev = (*_HOST_ENV_VARS, *_USER_ENV_VARS, *_HOME_ENV_VARS)
-    ek = tuple(os.environ.get(v, "") for v in ev)
-    cache_key = (ek, pathlib.Path.home, getpass.getuser, socket.gethostname)
+    host_vals = tuple(os.environ.get(v, "") for v in _HOST_ENV_VARS)
+    user_vals = tuple(os.environ.get(v, "") for v in _USER_ENV_VARS)
+    home_vals = tuple(os.environ.get(v, "") for v in _HOME_ENV_VARS)
+    cache_key = (
+        host_vals, user_vals, home_vals, pathlib.Path.home, getpass.getuser, socket.gethostname
+    )
     if _IDENTITY_CACHE is not None and _IDENTITY_CACHE[0] == cache_key:
         return _IDENTITY_CACHE[1]
-    raw_items = [(os.environ.get(v, ""), "<host>") for v in _HOST_ENV_VARS]
+    raw_items = [(val, "<host>") for val in host_vals]
     with contextlib.suppress(OSError):
         raw_items.append((socket.gethostname(), "<host>"))
-    raw_items.extend((os.environ.get(v, ""), "<user>") for v in _USER_ENV_VARS)
+    raw_items.extend((val, "<user>") for val in user_vals)
     with contextlib.suppress(OSError, KeyError, ImportError):
         raw_items.append((getpass.getuser(), "<user>"))
     with contextlib.suppress(OSError, RuntimeError):
         raw_items.append((pathlib.Path.home().name, "<user>"))
-    dedup: dict[str, tuple[str, str]] = {}
-    for raw, placeholder in raw_items:
-        val = raw.strip()
-        if len(val) >= 3 and (lo := val.lower()) not in _sv.ACTIVE_ENV_SKIP and lo not in dedup:
-            dedup[lo] = (val, placeholder)
-    result = sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
-    _IDENTITY_CACHE = (cache_key, result)
-    return result
+    snap = _sv.build_identity_snapshot(raw_items)
+    _IDENTITY_CACHE = (cache_key, snap)
+    return snap
+
+
+def _resolve_identity_snapshot() -> _sv.IdentitySnapshot:
+    if (scope := _sv.get_scrub_scope()) is None:
+        return _load_identity_snapshot()
+    if scope.identity is None:
+        scope.identity = _load_identity_snapshot()
+    return scope.identity
+
+
+def _gather_local_identity_tokens() -> list[tuple[str, str]]:
+    return _resolve_identity_snapshot()[0]
 
 
 def _scrub_active_env_tokens(text: str) -> str:
     if len(text) < 3:
         return text
     cleaned, low = text, text.lower()
-    for val, ph in _gather_local_identity_tokens():
-        if (vlow := val.lower()) not in low:
-            continue
-        lb, rb = (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])") if val.isascii() else (
-            r"(?<!\w)", r"(?!\w)"
-        )
-        repl: Any = _make_ambiguous_repl(ph) if vlow in _sv.AMBIGUOUS_ENGLISH_WORDS else ph
-        cleaned = re.compile(lb + re.escape(val) + rb, re.IGNORECASE).sub(repl, cleaned)
-        low = cleaned.lower()
+    for vlow, pat, repl in _resolve_identity_snapshot()[2]:
+        if vlow in low:
+            cleaned = pat.sub(repl, cleaned)
+            low = cleaned.lower()
     return cleaned
 
 
@@ -751,8 +739,9 @@ _HAS_MAC_HINT_RE = re.compile(r"mac", re.I)
 
 def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
     """O(N) collapse-first obfuscation normalizer with O(1) per-cut glue-boundary recovery."""
-    active_lows = tuple(val.lower() for val, _ in _gather_local_identity_tokens())
-    return _obf.strip_ansi_and_ctrl(text, active_lows=active_lows, url_mode=url_mode)
+    return _obf.strip_ansi_and_ctrl(
+        text, active_lows=_resolve_identity_snapshot()[1], url_mode=url_mode
+    )
 
 
 def _make_quoted_raw_hdr_scanner() -> Callable[[str, int, int, str, list[Any]], tuple[int, str]]:
@@ -776,10 +765,10 @@ def _scrub_quoted_secret_keys(cleaned: str, *, quoted_only: bool) -> str:
     if not ('"' in cleaned or "'" in cleaned):
         return cleaned
     return _sv.scrub_quoted_keys(
-        cleaned, quoted_only=quoted_only, scan_val=scan_prefix_value,
+        cleaned, quoted_only=quoted_only, scan_val=_sj.scan_prefix_value,
         scan_raw_hdr=_make_quoted_raw_hdr_scanner() if quoted_only else None,
-        norm_key=_normalize_policy_key, is_secret=_is_json_text_secret_key,
-        is_mac=_is_mac_key, is_sn=_is_sn_key,
+        norm_key=_sj._normalize_policy_key, is_secret=_is_json_text_secret_key,
+        is_mac=_is_mac_key, is_sn=_sj._is_sn_key,
         safe_vals=_KV_SAFE_PLACEHOLDERS | {"<mac>"}, safe_hdr_vals=_JSON_SAFE_HEADER_VALS,
     )
 
@@ -858,22 +847,27 @@ def _scrub_pii_text_plain(text: str) -> str:
 
 def _scrub_pii_text(text: str) -> str:
     """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
-    norm = _strip_ansi_and_ctrl(text)
-    if may_be_top_level_json(norm) and (
-        structured := scrub_json_text(
-            norm, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
+    scope_tok = _sv.enter_scrub_scope()
+    try:
+        norm = _strip_ansi_and_ctrl(text)
+        if _sj.may_be_top_level_json(norm) and (
+            s := _sj.scrub_json_text(
+                norm, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
+                is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key,
+                mask_mac=mask_mac_address,
+            )
+        ) is not None:
+            return s
+        masked, pairs = _sj.mask_embedded_json_spans(norm)
+        with _sj.masked_json_context(pairs):
+            plain = _scrub_secrets_and_net(_scrub_paths_and_hw(masked))
+        return plain if not pairs else _sj.restore_masked_json_spans(
+            plain, pairs, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
             is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key,
             mask_mac=mask_mac_address,
         )
-    ) is not None:
-        return structured
-    masked, pairs = mask_embedded_json_spans(norm)
-    with masked_json_context(pairs):
-        plain = _scrub_secrets_and_net(_scrub_paths_and_hw(masked))
-    return plain if not pairs else restore_masked_json_spans(
-        plain, pairs, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
-        is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key, mask_mac=mask_mac_address,
-    )
+    finally:
+        _sv.exit_scrub_scope(scope_tok)
 
 
 def mask_mac_address(mac: str) -> str:
@@ -961,31 +955,34 @@ def _scrub_diag_value(
     _str_cache: dict[str, str] | None = None,
 ) -> Any:
     """Recursively scrub PII/paths, PathLike/bytes, MACs, sensitive keys, and SecretStr."""
-    budget = [_MAX_SCRUB_NODES] if _budget is None else _budget
-    str_cache = {} if _str_cache is None else _str_cache
-    if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_object(value):
-        return "[REDACTED]"
-    if value is not None and _is_sensitive_key(key):
-        return "<redacted>" if value == "<redacted>" else "[REDACTED]"
-    if isinstance(value, (Mapping, list, tuple, set, frozenset, collections.deque)):
-        return _scrub_container(
-            value, key=key, depth=_depth, seen=_seen, budget=budget, str_cache=str_cache
+    scope_tok = _sv.enter_scrub_scope() if _depth == 0 else None
+    try:
+        budget, str_cache = (
+            [_MAX_SCRUB_NODES] if _budget is None else _budget,
+            {} if _str_cache is None else _str_cache,
         )
-    budget[0] -= 1
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return "[REDACTED]" if _is_mac_key(key) else (
-            value if (isinstance(value, int) or math.isfinite(value)) else None
-        )
-    if isinstance(value, str):
-        return _scrub_scalar_text(value, key=key, str_cache=str_cache)
-    rp = os.fspath(value) if isinstance(value, os.PathLike) else None
-    txt = (
-        (rp.decode("utf-8", errors="replace") if isinstance(rp, bytes) else str(rp))
-        if rp is not None else _key_to_str(value)
-    )
-    return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
+        if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_object(value):
+            return "[REDACTED]"
+        if value is not None and _is_sensitive_key(key):
+            return "<redacted>" if value == "<redacted>" else "[REDACTED]"
+        if isinstance(value, (Mapping, list, tuple, set, frozenset, collections.deque)):
+            return _scrub_container(
+                value, key=key, depth=_depth, seen=_seen, budget=budget, str_cache=str_cache
+            )
+        budget[0] -= 1
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return "[REDACTED]" if _is_mac_key(key) else (
+                value if (isinstance(value, int) or math.isfinite(value)) else None
+            )
+        if isinstance(value, str):
+            return _scrub_scalar_text(value, key=key, str_cache=str_cache)
+        rp = os.fspath(value) if isinstance(value, os.PathLike) else None
+        txt = _key_to_str(rp) if rp is not None else _key_to_str(value)
+        return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
+    finally:
+        _sv.exit_scrub_scope(scope_tok)
 
 
 _extract_service_executable, scrub_diag_value, scrub_pii_text = (

@@ -266,8 +266,8 @@ async def _run_smart_install(
             entry.id, target_dir, game_id=req.game_id,
             expected_zip_sha256=entry.pinned_sha256, catalog=cat)
         return rec.to_public_dict(), ("updated" if req.update else "installed"), False
-    rec = await asyncio.to_thread(
-        inst.install_staged_zip, entry.id, target_dir,
+    rec = await _ro.install_staged_zip_shielded(
+        inst, entry.id, target_dir,
         game_id=req.game_id, expected_zip_sha256=entry.pinned_sha256)
     return rec.to_public_dict(), "installed", True
 
@@ -331,7 +331,8 @@ async def _handle_mods_health(request: web.Request) -> web.Response:
     try:
         mod_id = sanitize_mod_id(mids[0]) if mids else None
         arb = (await asyncio.to_thread(engine.get_snapshot)).get("arbitration", {})
-        y_games = arb.get("direct_hid_yield_games", []) if isinstance(arb, Mapping) else []
+        raw_y = arb.get("direct_hid_yield_games", []) if isinstance(arb, Mapping) else []
+        y_games = [g.strip().casefold() for g in raw_y if isinstance(g, str) and g.strip()]
         statuses = await asyncio.to_thread(
             request.app[_rm.APP_MOD_INSTALLER_KEY].verify_installed_health,
             mod_id, catalog=request.app[_rm.APP_MOD_CATALOG_KEY],

@@ -224,7 +224,7 @@ def test_r3_b3_catalog_manager_two_file_write_atomicity(
         bridge_mode="companion",
         games=("custom_g2",),
         tier="github_release",
-        trust="verified",
+        trust="community",
         version="1.0.0",
         release_api_url="https://api.github.com/repos/example/repo/releases/latest",
         page_url="https://github.com/example/repo",

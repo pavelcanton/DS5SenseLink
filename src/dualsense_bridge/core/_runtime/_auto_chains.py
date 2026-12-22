@@ -6,7 +6,6 @@ import contextlib
 import logging
 import math
 import pathlib
-import re
 import threading
 import time
 from collections.abc import Callable, Collection, Sequence
@@ -23,6 +22,20 @@ from dualsense_bridge.core._runtime._easy_prefs import (
     EasyPrefsStore,
     _sanitize_id,
 )
+from dualsense_bridge.core._runtime._pnp_helpers import (
+    _dedupe_conflict_items as _dedupe_conflict_items,
+)
+from dualsense_bridge.core._runtime._pnp_helpers import (
+    _device_matches_identity as _device_matches_identity,
+)
+from dualsense_bridge.core._runtime._pnp_helpers import (
+    _norm_id_hex,
+    disarm_multi_pad_secondary_slots,
+    filter_hotplug_candidates,
+)
+from dualsense_bridge.core._runtime._pnp_helpers import (
+    _serialize_conflict_item as _serialize_conflict_item,
+)
 from dualsense_bridge.doctor import conflicts as _dc
 from dualsense_bridge.paths import default_catalogs_dir, default_profiles_dir
 from dualsense_bridge.transport._win32_enum import DeviceArrivalWatcher
@@ -35,7 +48,6 @@ get_autostart_enabled, set_autostart_enabled = _ep.get_autostart_enabled, _ep.se
 logger = logging.getLogger(__name__)
 _IDLE_PAUSE_S, _CONFLICT_DEBOUNCE_S, _SESS_INTERVAL_S, _T3_INTERVAL_S = 15.0, 10.0, 2.0, 8.0
 _USB_AFTER_BT_DELAY_S, _USB_AFTER_BT_WINDOW_S = 8.0, 60.0
-_HEX_STRIP_RE = re.compile(r"[^0-9A-Fa-f]")
 _Dict = dict[str, object]
 EMULATOR_EXES: frozenset[str] = frozenset({
     "cemu.exe", "dolphin.exe", "ryujinx.exe", "yuzu.exe", "eden.exe", "citron.exe", "rpcs3.exe"})
@@ -111,75 +123,6 @@ def _is_af_pid_denied(af: Any, pid: int, now: float | None) -> bool:
         return bool(fn(pid))
 
 
-def _norm_id_hex(val: str) -> str:
-    return _HEX_STRIP_RE.sub("", val or "").upper()
-
-
-def _device_matches_identity(dev: DeviceInfo, *, cur_mac: str, cur_ser: str) -> bool:
-    d_mac = _norm_id_hex(dev.mac_address)
-    d_ser_raw = (dev.serial or "").strip().upper()
-    d_ser_hex = _norm_id_hex(dev.serial)
-    if cur_mac and (d_mac == cur_mac or d_ser_hex == cur_mac):
-        return True
-    return bool(cur_ser and (d_ser_raw == cur_ser or (len(cur_ser) == 12 and d_mac == cur_ser)))
-
-
-def filter_hotplug_candidates(
-    devices: Sequence[DeviceInfo],
-    *,
-    require_mode: str | None = None,
-    exclude_paths: Collection[str] = (),
-    preferred_serial: str = "",
-    preferred_mac: str = "",
-) -> list[DeviceInfo]:
-    """Filter enumerated HID devices by mode, excluded paths, and optional MAC/serial match."""
-    excl = {(p or "").lower() for p in exclude_paths if p}
-    cands = [
-        d for d in devices
-        if (require_mode is None or d.connection_mode == require_mode)
-        and (d.path or "").lower() not in excl
-    ]
-    cur_mac = _norm_id_hex(preferred_mac)
-    cur_ser = (preferred_serial or "").strip().upper()
-    if cur_mac or cur_ser:
-        return [d for d in cands if _device_matches_identity(d, cur_mac=cur_mac, cur_ser=cur_ser)]
-    return cands
-
-
-def _serialize_conflict_item(item: Any) -> _Dict:
-    row: _Dict = {
-        "code": item.code,
-        "title": item.title,
-        "level": item.level,
-        "summary": item.summary,
-        "recommendation": item.recommendation,
-    }
-    if item.code == "STEAM_INPUT_CONFLICT" and item.level == "warn":
-        det = getattr(item, "details", None)
-        confs = det.get("conflicts") if isinstance(det, dict) else None
-        if isinstance(confs, list):
-            for entry in confs:
-                aid = entry.get("steam_app_id") if isinstance(entry, dict) else None
-                if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
-                    row["steam_app_id"] = aid
-                    row["action_uri"] = f"steam://nav/games/details/{aid}"
-                    break
-    elif item.code == "AUDIO_DEFAULT_HIJACK" and item.level == "warn":
-        row["action_uri"] = "ms-settings:sound"
-    return row
-
-
-def _dedupe_conflict_items(items: Sequence[Any]) -> list[Any]:
-    seen: set[str] = set()
-    out: list[Any] = []
-    for item in items:
-        code = str(getattr(item, "code", ""))
-        if code and code in seen:
-            continue
-        if code:
-            seen.add(code)
-        out.append(item)
-    return out
 class AutoAutomationChains:
     """Zero-touch Plug-and-Play coordinator for P1-P4 & proactive P5 mod suggestions."""
     def __init__(
@@ -217,9 +160,16 @@ class AutoAutomationChains:
         self._notified_keys: set[str] = set()
         self._in_flight_notify_keys: set[str] = set()
         self._store: EasyPrefsStore | None = None
-        self._dismissed_mod_suggestions: set[str] = set(
-            self._prefs_store().get_dismissed_mod_suggestions()
-        )
+        try:
+            self._dismissed_mod_suggestions: set[str] = set(
+                self._prefs_store().get_dismissed_mod_suggestions()
+            )
+        except OSError as exc:
+            logger.warning(
+                "Could not read dismissed_mod_suggestions (%s); defaulting to empty",
+                type(exc).__name__,
+            )
+            self._dismissed_mod_suggestions = set()
         self._cached_conflicts: _Dict = {"ready": True, "ok_count": 0, "warn_count": 0, "items": []}
         self._active_mod_suggestion: _Dict | None = None
         self._bt_promoted_ts: float | None = None
@@ -231,8 +181,9 @@ class AutoAutomationChains:
     def _prefs_store(self) -> EasyPrefsStore:
         target = self._prefs_file()
         store = self._store
-        if store is None or store.path != target:
-            store = EasyPrefsStore(target)
+        need_default = self._prefs_path is None
+        if store is None or store.path != target or (store._path is None) != need_default:
+            store = EasyPrefsStore() if need_default else EasyPrefsStore(self._prefs_path)
             self._store = store
         return store
 
@@ -735,7 +686,14 @@ class AutoAutomationChains:
     def get_persisted_direct_hid_yield_games(self) -> frozenset[str]:
         """Read persisted Direct-HID yield game IDs from easy_prefs.json (read-only)."""
         with self._lock:
-            return self._prefs_store().get_direct_hid_yield_games()
+            try:
+                return self._prefs_store().get_direct_hid_yield_games()
+            except OSError as exc:
+                logger.warning(
+                    "Could not read persisted direct_hid_yield_games (%s); defaulting to empty",
+                    type(exc).__name__,
+                )
+                return frozenset()
     def persist_direct_hid_yield_games(self, games: Collection[str]) -> None:
         """Atomically persist direct_hid_yield_games into easy_prefs.json preserving other keys."""
         with self._lock:
@@ -930,29 +888,31 @@ async def _handle_hotplug_signal(
     await asyncio.to_thread(chains.maybe_scan_secondary_pads,
                             yield_active=host._policy.yield_active, is_mock=host.is_mock, now=now,
                             force=True)
-async def on_engine_tick(host: Any, detect_counter: int) -> None:
-    easy, chains = ensure_pnp_controllers(host)
-    easy.poll_pending_release()
-    is_mock = bool(getattr(host, "is_mock", False))
-    if getattr(host, "_explicit_mock", False):
+def _poll_easy_pending_no_flush_sync(easy: Any) -> bool:
+    try:
+        return bool(easy.poll_pending_release(flush=False))
+    except TypeError:
+        return bool(easy.poll_pending_release())
+
+
+async def _poll_easy_pending_async(host: Any, easy: Any) -> None:
+    has_pend = getattr(easy, "has_pending_work", None)
+    if callable(has_pend) and not has_pend():
         return
-    now = time.monotonic()
-    wakeup, hid_removed = chains._consume_hotplug_signal()
-    if wakeup:
-        await _handle_hotplug_signal(host, chains, now, hid_removed=hid_removed)
-    if chains._consume_hijack_signal():
-        await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now, force=True)
-    if detect_counter % 30 != 0:
-        return
-    if is_mock and not chains.allow_mock:
-        await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now)
-        return
+    if await asyncio.to_thread(_poll_easy_pending_no_flush_sync, easy):
+        await host._flush_output_async_safe(note="easy_pending_release")
+
+
+async def _run_periodic_pnp_chains(
+    host: Any, easy: Any, chains: AutoAutomationChains,
+    *, detect_counter: int, is_mock: bool, now: float,
+) -> None:
     st, pol, fg = easy.get_state(), host._policy, getattr(host._detector, "last_foreground", None)
     if not is_mock and host._transport.is_connected and not pol.yield_active:
         poll_dongle = getattr(host._transport, "poll_ds5_dongle_telemetry", None)
         if callable(poll_dongle):
             await asyncio.to_thread(poll_dongle, now=now)
-    fg_exe, last_rx = getattr(fg, "exe_name", None), host._last_input_rx_monotonic
+    fg_exe = getattr(fg, "exe_name", None)
     raw_pid = getattr(fg, "pid", None)
     fg_pid = (
         raw_pid
@@ -967,34 +927,50 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
     if detect_counter > 0:
         await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now)
     eff_adapt = bool(st.auto_adapt and getattr(pol, "auto_profile_enabled", True))
+    last_rx = host._last_input_rx_monotonic
+    idle_s = max(0.0, time.monotonic() - last_rx) if last_rx is not None else 0.0
     await asyncio.to_thread(
         chains.evaluate_p1_haptics, active_game=pol.active_game, yield_active=pol.yield_active,
         is_mock=is_mock, connected=host._transport.is_connected,
-        idle_s=(now - last_rx) if last_rx else 0.0, auto_adapt=eff_adapt,
-        eco_active=(st.preset == "eco"))
+        idle_s=idle_s, auto_adapt=eff_adapt, eco_active=(st.preset == "eco"),
+    )
     await asyncio.to_thread(
         chains.evaluate_p2_audio_session, active_game=pol.active_game, fg_exe=fg_exe,
         fg_pid=fg_pid, yield_active=pol.yield_active, is_mock=is_mock,
-        now=now, auto_adapt=eff_adapt)
-    await chains.evaluate_p3_telemetry_and_dsu(
-        active_game=pol.active_game, fg_exe=fg_exe, auto_adapt=eff_adapt)
-def disarm_multi_pad_secondary_slots(multi_pad: Any) -> None:
-    """Send best-effort 0x05 + (0,0) disarm to connected secondary slots before shutdown."""
-    from dualsense_bridge.protocol.reports import OutputCommand
-    from dualsense_bridge.protocol.triggers import TriggerEffect
-
-    disarm_cmd = OutputCommand(
-        left_trigger=TriggerEffect(mode="off"), right_trigger=TriggerEffect(mode="off"),
-        motor_left=0, motor_right=0, enable_rumble=True, preserve_audio_haptics=True,
+        now=time.monotonic(), auto_adapt=eff_adapt,
     )
-    for slot in multi_pad.get_status().get("slots", ()):
-        sid = int(slot.get("slot_id", 0))
-        if sid >= 1 and bool(slot.get("connected", False)):
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                multi_pad.apply_slot_output(sid, disarm_cmd)
+    await chains.evaluate_p3_telemetry_and_dsu(
+        active_game=pol.active_game, fg_exe=fg_exe, auto_adapt=eff_adapt
+    )
+
+
+async def on_engine_tick(host: Any, detect_counter: int) -> None:
+    easy = getattr(host, "_easy_ctrl", None)
+    chains = getattr(host, "_auto_chains", None)
+    if easy is None or chains is None:
+        easy, chains = await asyncio.to_thread(ensure_pnp_controllers, host)
+    await _poll_easy_pending_async(host, easy)
+    is_mock = bool(getattr(host, "is_mock", False))
+    if getattr(host, "_explicit_mock", False):
+        return
+    now = time.monotonic()
+    wakeup, hid_removed = chains._consume_hotplug_signal()
+    if wakeup:
+        await _handle_hotplug_signal(host, chains, now, hid_removed=hid_removed)
+    if chains._consume_hijack_signal():
+        await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now, force=True)
+    if detect_counter % 30 != 0:
+        return
+    if is_mock and not chains.allow_mock:
+        await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now)
+        return
+    await _run_periodic_pnp_chains(
+        host, easy, chains, detect_counter=detect_counter, is_mock=is_mock, now=now
+    )
 
 
 __all__ = [
-    "EMULATOR_EXES", "AutoAutomationChains", "ensure_pnp_controllers", "get_autostart_enabled",
+    "EMULATOR_EXES", "AutoAutomationChains", "disarm_multi_pad_secondary_slots",
+    "ensure_pnp_controllers", "filter_hotplug_candidates", "get_autostart_enabled",
     "is_emulator_active", "on_engine_start", "on_engine_stop", "on_engine_tick",
     "on_hotplug_connected", "resolve_telemetry_source", "set_autostart_enabled"]

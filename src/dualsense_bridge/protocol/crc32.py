@@ -63,11 +63,16 @@ def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes
             raise ValueError(
                 f"BT report buffer must be >= 5 bytes for in-place CRC, got {buf_len}"
             )
+        if buf_len <= 1024:
+            with mv[:body_len] as body_mv:
+                crc = zlib.crc32(body_mv, seed_val) & 0xFFFFFFFF
+            _U32_LE.pack_into(mv, body_len, crc)
+            return bytes(buf) if type(buf) is bytearray else mv.tobytes()
         with mv[:body_len] as body_mv:
             body = body_mv.tobytes()
-        crc_bytes = _U32_LE.pack(zlib.crc32(body, seed_val) & 0xFFFFFFFF)
-        mv[body_len:] = crc_bytes
-        return body + crc_bytes
+        crc = zlib.crc32(body, seed_val) & 0xFFFFFFFF
+        _U32_LE.pack_into(mv, body_len, crc)
+        return body + _U32_LE.pack(crc)
 
 
 def append_bt_crc32(

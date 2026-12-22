@@ -15,8 +15,17 @@ from dualsense_bridge.mods._installer_archive import (
     MAX_ZIP_FILES,
     _clean_short_tag,
     _facade_hook,
+    _list_installed_manifests_impl,
     _read_manifest_dict,
     inspect_zip_members,
+)
+from dualsense_bridge.mods._installer_integrity import (
+    count_modified_installed_files,
+    parse_manifest_file_hashes,
+)
+from dualsense_bridge.mods._installer_overlap import (
+    manifest_order_key,
+    safe_resolve_manifest_target_dir,
 )
 from dualsense_bridge.mods._installer_paths import (
     _assert_no_symlink_target,
@@ -53,6 +62,7 @@ class ModHealthStatus:
     total_files_count: int = 0
     needs_game_verify: bool = False
     can_auto_repair: bool = False
+    modified_files_count: int = 0
 
     def to_public_dict(self) -> dict[str, object]:
         """Return Zero-PII health status with strictly NO absolute paths."""
@@ -61,6 +71,7 @@ class ModHealthStatus:
             "game_id": self.game_id,
             "healthy": self.healthy,
             "missing_files_count": self.missing_files_count,
+            "modified_files_count": self.modified_files_count,
             "total_files_count": self.total_files_count,
             "backup_intact": self.backup_intact,
             "yield_or_dsx_ready": self.yield_or_dsx_ready,
@@ -130,10 +141,12 @@ def _resolve_health_readiness(
         return game_id, True
     resolved_game = game_id or (entry.games[0] if entry.games else "")
     if entry.bridge_mode == "direct_hid_yield":
+        folded_hid = frozenset(g.strip().casefold() for g in direct_hid_games if g and g.strip())
+        clean_gid = game_id.strip().casefold()
         ready = (
-            (game_id in direct_hid_games)
-            if game_id
-            else any(g in direct_hid_games for g in entry.games)
+            (clean_gid in folded_hid)
+            if clean_gid
+            else any(g.strip().casefold() in folded_hid for g in entry.games)
         )
         return resolved_game, ready
     if entry.bridge_mode == "dsx_udp":
@@ -174,6 +187,61 @@ def _corrupt_health_status(
     )
 
 
+def _collect_newer_owned_folds(
+    backup_root: pathlib.Path,
+    safe_id: str,
+    target_root: pathlib.Path,
+    self_order_key: tuple[int, float, str],
+) -> set[str]:
+    """Return casefolded relpaths currently superseded by newer installed mods on target_root."""
+    superseded: set[str] = set()
+    self_fold = safe_id.casefold()
+    for mf in _list_installed_manifests_impl(backup_root):
+        other_id = mf.get("mod_id")
+        if not isinstance(other_id, str) or other_id.casefold() == self_fold:
+            continue
+        other_target = safe_resolve_manifest_target_dir(mf.get("target_dir"))
+        if other_target is None or other_target != target_root:
+            continue
+        if manifest_order_key(mf, other_id) <= self_order_key:
+            continue
+        for field_name in ("created_files", "backed_up_files"):
+            raw_list = mf.get(field_name, [])
+            if isinstance(raw_list, list):
+                superseded.update(
+                    x.replace("\\", "/").casefold() for x in raw_list if isinstance(x, str)
+                )
+    return superseded
+
+
+def _evaluate_installed_files_health(
+    safe_id: str,
+    target_raw: str,
+    all_files: Sequence[str],
+    recorded_hashes: dict[str, str],
+    data: dict[str, object],
+    *,
+    staging_root: pathlib.Path,
+    backup_root: pathlib.Path,
+) -> tuple[bool, int, int]:
+    try:
+        target_root = validate_safe_game_dir(
+            pathlib.Path(target_raw), extra_blocked_roots=(staging_root, backup_root)
+        )
+        missing = _count_missing_installed_files(target_root, all_files)
+        modified = 0
+        if recorded_hashes:
+            superseded = _collect_newer_owned_folds(
+                backup_root, safe_id, target_root, manifest_order_key(data, safe_id)
+            )
+            modified = count_modified_installed_files(
+                target_root, all_files, recorded_hashes, superseded_folds=superseded
+            )
+        return True, missing, modified
+    except (OSError, ValueError):
+        return False, len(all_files), 0
+
+
 def inspect_single_mod_health(
     safe_id: str,
     backup_dir: pathlib.Path,
@@ -197,31 +265,24 @@ def inspect_single_mod_health(
         catalog, direct_hid_games, dsx_udp_running,
     )
     parsed = _parse_health_manifest_fields(data, safe_id)
-    if parsed is None:
+    recorded_hashes = parse_manifest_file_hashes(data, max_files=MAX_ZIP_FILES)
+    if parsed is None or recorded_hashes is None:
         return _corrupt_health_status(safe_id, game_id, ready, version)
     target_raw, created_raw, backed_up_raw = parsed
     all_files = [*created_raw, *backed_up_raw]
     backup_ok = _check_backup_files_intact(backup_dir / "files", backed_up_raw)
-    target_valid = False
-    try:
-        target_root = validate_safe_game_dir(
-            pathlib.Path(target_raw), extra_blocked_roots=(staging_root, backup_root)
-        )
-        target_valid = True
-        missing = _count_missing_installed_files(target_root, all_files)
-    except (OSError, ValueError):
-        missing = len(all_files)
+    target_valid, missing, modified = _evaluate_installed_files_health(
+        safe_id, target_raw, all_files, recorded_hashes, data,
+        staging_root=staging_root, backup_root=backup_root,
+    )
     return ModHealthStatus(
-        mod_id=safe_id,
-        game_id=game_id,
-        healthy=(target_valid and missing == 0 and backup_ok),
-        missing_files_count=missing,
-        backup_intact=backup_ok,
-        yield_or_dsx_ready=ready,
-        installed_version=version,
-        total_files_count=len(all_files),
+        mod_id=safe_id, game_id=game_id,
+        healthy=(target_valid and missing == 0 and modified == 0 and backup_ok),
+        missing_files_count=missing, backup_intact=backup_ok, yield_or_dsx_ready=ready,
+        installed_version=version, total_files_count=len(all_files),
         needs_game_verify=(not backup_ok or not target_valid),
-        can_auto_repair=(target_valid and missing > 0 and backup_ok),
+        can_auto_repair=(target_valid and (missing > 0 or modified > 0) and backup_ok),
+        modified_files_count=modified,
     )
 
 
@@ -347,13 +408,10 @@ def _collect_mod_overlaps(
     self_fold = safe_id.casefold()
     for mf in installed_manifests:
         other_raw = mf.get("mod_id")
-        other_target = mf.get("target_dir")
-        if not isinstance(other_raw, str) or not isinstance(other_target, str):
+        if not isinstance(other_raw, str):
             continue
-        try:
-            if pathlib.Path(other_target).resolve() != target_root:
-                continue
-        except OSError:
+        resolved_target = safe_resolve_manifest_target_dir(mf.get("target_dir"))
+        if resolved_target is None or resolved_target != target_root:
             continue
         created_raw = mf.get("created_files", [])
         backed_raw = mf.get("backed_up_files", [])

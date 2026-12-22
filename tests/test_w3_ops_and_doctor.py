@@ -1654,7 +1654,7 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
             encoding="utf-8"
         )
         assert "v0.2.0-beta" not in bug_md
-        assert "v0.8.3" in bug_md
+        assert "v0.8.4" in bug_md
         assert "DS5SenseLink.exe doctor --json" in bug_md
         lower_bug = bug_md.lower()
         for token in ("personal file paths", "usernames", "mac address", "serial", "api keys"):

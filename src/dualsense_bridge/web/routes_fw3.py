@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any
 
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_ops as _ro
 from dualsense_bridge.audio.process_loopback import (
     ProcessLoopbackModeName,
     ProcessLoopbackUnsupportedError,
@@ -15,23 +19,14 @@ from dualsense_bridge.audio.process_loopback import (
 from dualsense_bridge.core._runtime._trigger_rules import DisarmedR2Mode
 from dualsense_bridge.core.wiretap import VALID_WIRETAP_CHANNELS, WiretapChannel
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
-from dualsense_bridge.web.http_utils import (
-    StrictBool,
-    StrictInt,
-    StrictOptBool,
-    StrictOptFloat,
-    StrictOptInt,
-    compat_ok_json,
-    error_response_for,
-    parse_json_object,
-    reject_null_fields,
-    require_empty_json_object,
-    strict_int,
-    strict_optional_float,
-    strict_optional_str,
-    validate_safe_text,
-)
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+
+compat_ok_json, error_response_for = _hu.compat_ok_json, _hu.error_response_for
+parse_json_object, reject_null_fields = _hu.parse_json_object, _hu.reject_null_fields
+require_empty_json_object, strict_int = _hu.require_empty_json_object, _hu.strict_int
+strict_optional_float, strict_optional_str, validate_safe_text = (
+    _hu.strict_optional_float, _hu.strict_optional_str, _hu.validate_safe_text,
+)
 
 _WIRETAP_QUERY_KEYS: frozenset[str] = frozenset({"channel", "since_seq", "limit"})
 _DETENT_MIN_POS, _DETENT_MAX_POS, _DETENT_MIN_SPACING, _DETENT_MAX_COUNT = 16, 245, 12, 8
@@ -103,12 +98,12 @@ class ProcessLoopbackRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    target_pid: StrictOptInt = Field(default=None, ge=1, le=0xFFFFFFFF)
-    include_tree: StrictOptBool = None
+    target_pid: _hu.StrictOptInt = Field(default=None, ge=1, le=0xFFFFFFFF)
+    include_tree: _hu.StrictOptBool = None
     mode: Annotated[
         ProcessLoopbackModeName | None, BeforeValidator(strict_optional_str)
     ] = None
-    auto_follow: StrictOptBool = None
+    auto_follow: _hu.StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -139,16 +134,16 @@ class TriggerDetentsConfigPatchRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictOptBool = None
+    enabled: _hu.StrictOptBool = None
     detent_positions: Annotated[
         list[int] | None, BeforeValidator(_validate_detent_positions_opt)
     ] = None
-    hysteresis: StrictOptInt = Field(default=None, ge=2, le=32)
-    strength: StrictOptFloat = Field(default=None, ge=0.05, le=1.0)
-    pulse_ms: StrictOptFloat = Field(default=None, ge=4.0, le=30.0)
-    pulse_hz: StrictOptFloat = Field(default=None, ge=60.0, le=320.0)
-    fire_on_release: StrictOptBool = None
-    cooldown_ms: StrictOptFloat = Field(default=None, ge=10.0, le=250.0)
+    hysteresis: _hu.StrictOptInt = Field(default=None, ge=2, le=32)
+    strength: _hu.StrictOptFloat = Field(default=None, ge=0.05, le=1.0)
+    pulse_ms: _hu.StrictOptFloat = Field(default=None, ge=4.0, le=30.0)
+    pulse_hz: _hu.StrictOptFloat = Field(default=None, ge=60.0, le=320.0)
+    fire_on_release: _hu.StrictOptBool = None
+    cooldown_ms: _hu.StrictOptFloat = Field(default=None, ge=10.0, le=250.0)
 
     @model_validator(mode="before")
     @classmethod
@@ -161,7 +156,7 @@ class WiretapConfigRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictBool
+    enabled: _hu.StrictBool
 
 
 class ActiveSlotRequest(BaseModel):
@@ -169,7 +164,7 @@ class ActiveSlotRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    slot_id: StrictInt = Field(ge=0, le=3)
+    slot_id: _hu.StrictInt = Field(ge=0, le=3)
 
 
 class SlotProfileRequest(BaseModel):
@@ -177,7 +172,7 @@ class SlotProfileRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    slot_id: StrictInt = Field(ge=0, le=3)
+    slot_id: _hu.StrictInt = Field(ge=0, le=3)
     profile_id: Annotated[str, BeforeValidator(_validate_profile_id)] = Field(
         min_length=1, max_length=48
     )
@@ -199,15 +194,15 @@ class ReactiveTriggersPatchRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictOptBool = None
-    ads_l2_threshold: StrictOptInt = Field(default=None, ge=20, le=250)
-    ads_l2_release_threshold: StrictOptInt = Field(default=None, ge=0, le=249)
-    r2_release_gate: StrictOptInt = Field(default=None, ge=1, le=64)
+    enabled: _hu.StrictOptBool = None
+    ads_l2_threshold: _hu.StrictOptInt = Field(default=None, ge=20, le=250)
+    ads_l2_release_threshold: _hu.StrictOptInt = Field(default=None, ge=0, le=249)
+    r2_release_gate: _hu.StrictOptInt = Field(default=None, ge=1, le=64)
     armed_r2_preset: Annotated[str | None, BeforeValidator(_validate_reactive_preset_opt)] = None
     disarmed_r2_mode: Annotated[
         DisarmedR2Mode | None, BeforeValidator(strict_optional_str)
     ] = None
-    min_bt_interval_s: StrictOptFloat = Field(default=None, ge=0.10, le=2.0)
+    min_bt_interval_s: _hu.StrictOptFloat = Field(default=None, ge=0.10, le=2.0)
 
     @model_validator(mode="before")
     @classmethod
@@ -232,24 +227,90 @@ async def _handle_audio_processes(request: web.Request) -> web.Response:
     return compat_ok_json(process_loopback=status, processes=processes)
 
 
+def _apply_fw3_baseline_config_sync(
+    engine: Any, *, get_status: Callable[[], dict[str, Any]],
+    update_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    baseline_attr: str, section: str, patch: dict[str, Any],
+) -> dict[str, Any]:
+    with _ro.get_policy_lock(engine):
+        raw_prior = get_status().get("config", {})
+        prior_cfg = dict(raw_prior) if isinstance(raw_prior, Mapping) else {}
+        has_base, prior_base = hasattr(engine, baseline_attr), getattr(engine, baseline_attr, None)
+        disk_snap = _ro.snapshot_dual_stores(engine)
+        status: dict[str, Any] = update_fn(patch)
+        try:
+            if isinstance(cfg := status.get("config"), dict) and callable(
+                persist := getattr(engine, "persist_pro_feature_config", None)
+            ):
+                persist(section, cfg)
+        except BaseException:
+            if prior_cfg:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    update_fn(prior_cfg)
+            if has_base:
+                with contextlib.suppress(AttributeError):
+                    setattr(engine, baseline_attr, prior_base)
+            _ro.restore_dual_stores(disk_snap)
+            raise
+        return status
+
+
+def _apply_process_loopback_sync(engine: Any, req: ProcessLoopbackRequest) -> dict[str, Any]:
+    inc_tree = req.effective_include_tree
+    with _ro.get_policy_lock(engine):
+        if req.auto_follow is None:
+            st: dict[str, Any] = engine.configure_process_loopback(
+                req.target_pid, include_tree=inc_tree
+            )
+            return st
+        prior_st = engine.get_process_loopback_status()
+        prior_pid, prior_tree = prior_st.get("target_pid"), bool(prior_st.get("include_tree", True))
+        raw_af = engine.get_auto_follow_config()
+        prior_af = dict(raw_af) if isinstance(raw_af, Mapping) else {}
+        disk_snap = _ro.snapshot_dual_stores(engine)
+        status: dict[str, Any] = engine.configure_process_loopback(
+            req.target_pid, include_tree=inc_tree, auto_follow=req.auto_follow
+        )
+        try:
+            engine.persist_pro_feature_config("auto_follow", engine.get_auto_follow_config())
+        except BaseException:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                engine.configure_process_loopback(
+                    prior_pid, include_tree=prior_tree, auto_follow=prior_af.get("enabled")
+                )
+            if prior_af and (fw3 := getattr(engine, "_fw3", None)) is not None:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    fw3.update_auto_follow_config(prior_af)
+            _ro.restore_dual_stores(disk_snap)
+            raise
+        return status
+
+
+def _apply_slot_profile_sync(
+    engine: Any, slot_id: int, profile_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    with _ro.get_policy_lock(engine):
+        prior_pid = getattr(engine, "default_profile_id", None) if slot_id == 0 else None
+        disk_snap = _ro.snapshot_dual_stores(engine) if slot_id == 0 else None
+        status, slot = engine.select_controller_slot_profile(slot_id, profile_id)
+        try:
+            if slot_id == 0:
+                engine.persist_default_profile(profile_id)
+        except BaseException:
+            if slot_id == 0 and isinstance(prior_pid, str) and prior_pid:
+                with contextlib.suppress(KeyError, OSError, ValueError, RuntimeError):
+                    engine.select_controller_slot_profile(0, prior_pid)
+            if disk_snap is not None:
+                _ro.restore_dual_stores(disk_snap)
+            raise
+        return status, slot
+
+
 async def _handle_process_loopback(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = ProcessLoopbackRequest.model_validate(await parse_json_object(request))
-        inc_tree = req.effective_include_tree
-        if req.auto_follow is None:
-            status = await asyncio.to_thread(
-                engine.configure_process_loopback, req.target_pid, include_tree=inc_tree
-            )
-        else:
-            status = await asyncio.to_thread(
-                engine.configure_process_loopback,
-                req.target_pid,
-                include_tree=inc_tree,
-                auto_follow=req.auto_follow,
-            )
-            af_cfg = await asyncio.to_thread(engine.get_auto_follow_config)
-            await asyncio.to_thread(engine.persist_pro_feature_config, "auto_follow", af_cfg)
+        status = await asyncio.to_thread(_apply_process_loopback_sync, engine, req)
     except (
         ProcessLoopbackUnsupportedError, ValidationError, ValueError, UnicodeDecodeError
     ) as exc:
@@ -273,10 +334,12 @@ async def _handle_trigger_detents_config(request: web.Request) -> web.Response:
     try:
         req = TriggerDetentsConfigPatchRequest.model_validate(await parse_json_object(request))
         status = await asyncio.to_thread(
-            engine.update_trigger_detents_config, req.model_dump(exclude_none=True)
+            _apply_fw3_baseline_config_sync, engine,
+            get_status=engine.get_trigger_detents_status,
+            update_fn=engine.update_trigger_detents_config,
+            baseline_attr="_detents_baseline", section="trigger_detents",
+            patch=req.model_dump(exclude_none=True),
         )
-        if isinstance(cfg := status.get("config"), dict):
-            await asyncio.to_thread(engine.persist_pro_feature_config, "trigger_detents", cfg)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -292,14 +355,11 @@ async def _handle_wiretap_events(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     try:
         events = await asyncio.to_thread(
-            engine.get_wiretap_events, channel=channel, since_seq=since_seq, limit=limit
-        )
+            engine.get_wiretap_events, channel=channel, since_seq=since_seq, limit=limit)
         status = await asyncio.to_thread(engine.get_wiretap_status)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(wiretap=status, events=events)
-
-
 async def _handle_wiretap_config(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -310,8 +370,6 @@ async def _handle_wiretap_config(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(wiretap=status)
-
-
 async def _handle_wiretap_clear(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -332,8 +390,6 @@ async def _handle_controllers_get(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(multi_pad=status)
-
-
 async def _handle_controllers_scan(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -345,8 +401,6 @@ async def _handle_controllers_scan(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(multi_pad=status)
-
-
 async def _handle_controllers_active_slot(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -357,17 +411,12 @@ async def _handle_controllers_active_slot(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(multi_pad=status)
-
-
 async def _handle_controllers_slot_profile(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = SlotProfileRequest.model_validate(await parse_json_object(request))
         status, slot = await asyncio.to_thread(
-            engine.select_controller_slot_profile, req.slot_id, req.profile_id
-        )
-        if req.slot_id == 0:
-            await asyncio.to_thread(engine.persist_default_profile, req.profile_id)
+            _apply_slot_profile_sync, engine, req.slot_id, req.profile_id)
     except KeyError as exc:
         return error_response_for(exc, status=404)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
@@ -375,8 +424,6 @@ async def _handle_controllers_slot_profile(request: web.Request) -> web.Response
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(multi_pad=status, slot=slot)
-
-
 async def _handle_reactive_triggers_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -391,10 +438,12 @@ async def _handle_reactive_triggers_post(request: web.Request) -> web.Response:
     try:
         req = ReactiveTriggersPatchRequest.model_validate(await parse_json_object(request))
         status = await asyncio.to_thread(
-            engine.update_reactive_triggers_config, req.model_dump(exclude_none=True)
+            _apply_fw3_baseline_config_sync, engine,
+            get_status=engine.get_reactive_triggers_status,
+            update_fn=engine.update_reactive_triggers_config,
+            baseline_attr="_reactive_baseline", section="reactive_triggers",
+            patch=req.model_dump(exclude_none=True),
         )
-        if isinstance(cfg := status.get("config"), dict):
-            await asyncio.to_thread(engine.persist_pro_feature_config, "reactive_triggers", cfg)
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:

@@ -1,7 +1,6 @@
 """Feature Wave 2 runtime coordinator: Hardware Deck, Power Guardian, LED, Health Lab & DSU."""
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
 from collections.abc import Callable, Mapping
@@ -13,6 +12,7 @@ import dualsense_bridge.core.power_guardian as _pg
 from dualsense_bridge.audio.endpoint_volume import AudioEndpointController
 from dualsense_bridge.core._runtime import _power_events as _pe
 from dualsense_bridge.core._runtime import _trigger_rules as _tr
+from dualsense_bridge.core._runtime._fs_guard import CrossLoopAsyncGate
 from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
 from dualsense_bridge.core.health_bench import ControllerHealthBench, format_passport_markdown
 from dualsense_bridge.core.led_effects import DynamicLightbarConfig, DynamicLightbarController
@@ -21,11 +21,7 @@ from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.telemetry import dsu_server as _dsu
-from dualsense_bridge.transport.base import (
-    ConnectionMode,
-    DeviceInfo,
-    decode_device_board_revision,
-)
+from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo, decode_device_board_revision
 
 logger = logging.getLogger(__name__)
 LowBatteryHeartbeatPulse = _tr.LowBatteryHeartbeatPulse
@@ -68,15 +64,11 @@ class Fw2RuntimeCoordinator:
         self._latest_imu_sample = _cal.calibrate_input_state(InputState(), self._imu_calibration)
         self._dsu = _dsu.DsuMotionServer(host=_dsu.DSU_DEFAULT_HOST, port=_dsu.DSU_DEFAULT_PORT)
         self._dsu_running = self._bt_disconnect_in_flight = self._stopping = False
-        self._dsu_lock_pair: tuple[asyncio.Lock, asyncio.AbstractEventLoop] | None = None
+        self._dsu_lock = CrossLoopAsyncGate()
         self._ov, self._reset_gen, self._stop_gen = _Overlays(), 0, 0
         self._bt_disconnect_thread: threading.Thread | None = None
         self._last_bt_disconnect: _Dict | None = None
-    def _get_dsu_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if self._dsu_lock_pair is None or self._dsu_lock_pair[1] is not loop:
-            self._dsu_lock_pair = (asyncio.Lock(), loop)
-        return self._dsu_lock_pair[0]
+    def _get_dsu_lock(self) -> CrossLoopAsyncGate: return self._dsu_lock
     @property
     def reset_gen(self) -> int:
         with self._lock:
@@ -90,6 +82,13 @@ class Fw2RuntimeCoordinator:
             self._stopping = False
     @property
     def dock_sleep_active(self) -> bool: return self._dock_sleep.is_active
+    def _disconnect_dsu_slots(self, dsu: _dsu.DsuMotionServer, cal: _cal.ImuCalibration,
+                              mode: ConnectionMode) -> None:
+        for sid in tuple(dsu.get_status().get("connected_slots", ())):
+            kw = {"calibration": cal, "connection_mode": mode} if sid == 0 else {
+                "connection_mode": "usb"}
+            _safe_call("DSU", dsu.push_input_state, None, InputState(),
+                       connected=False, slot_id=sid, **kw)
     def on_enter_yield(self) -> None:
         with self._lock:
             self._reset_gen += 1
@@ -97,10 +96,13 @@ class Fw2RuntimeCoordinator:
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
             ov.eco, ov.eco_mpr, ov.eco_lb, ov.dock_sleep = False, None, None, False
+            dsu, cal = self._dsu, self._imu_calibration
+            mode: ConnectionMode = self._raw_calib[1] or "usb"
         self._hardware_deck.reset()
         self._power_guardian.reset()
         self._dock_sleep.reset()
         self._led_effects.clear_flash()
+        self._disconnect_dsu_slots(dsu, cal, mode)
         with self._lock:
             self._heartbeat.reset()
     def on_transport_reset(self, *, raw_imu_calibration: bytes | None,
@@ -230,11 +232,11 @@ class Fw2RuntimeCoordinator:
             if gen != self._reset_gen:
                 return _NO_EFFECT
             self._latest_imu_sample, dsu = sample, (self._dsu if self._dsu_running else None)
+        if yield_active:
+            return _NO_EFFECT
         if dsu is not None:
             _safe_call("DSU", dsu.push_input_state, None, state, calibration=cal,
                        calibrated_sample=sample, connection_mode=m, connected=connected)
-        if yield_active:
-            return _NO_EFFECT
         return self._finish_input_overlays(
             state, pid, raw_report, m, connected, audio_rms, audio_peak, is_mock,
             mac_address, now, gen)

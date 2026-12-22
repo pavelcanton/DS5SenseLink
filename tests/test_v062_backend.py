@@ -78,13 +78,13 @@ def _stale_pre_v061_mod(raw: dict[str, Any], **overrides: Any) -> dict[str, Any]
 def test_v062_version_bump_package_pyproject_and_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert __version__ == "0.8.3"
+    assert __version__ == "0.8.4"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.8.3"' in pyproject
+    assert 'version = "0.8.4"' in pyproject
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert "0.8.3" in capsys.readouterr().out
+    assert "0.8.4" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -197,18 +197,29 @@ def test_v062_stale_synced_mods_merge_preserves_bundled_ux_and_drops_deprecated(
     assert direct.summary_ru == "Обновлённое описание из GitHub."
     assert direct.prerequisites_ru == ("Новое требование",)
 
-    # Layer 3 user override still takes full precedence on top of bundled + synced
+    # SEC-001: Layer 3 user mods MUST NOT shadow bundled/synced curated mod IDs
     user_override = {
         **stale_oldkrab,
         "name": "User Custom OldKrab Override",
         "version": "v9.9.9",
-        "notes": "Layer 3 wins",
+        "trust": "community",
+        "notes": "Layer 3 collision blocked",
     }
-    mgr.upsert_user_mod(user_override)
-    user_merged = {m.id: m for m in mgr.mods}["oldkrab_rdr2_dualsense"]
-    assert user_merged.name == "User Custom OldKrab Override"
+    with pytest.raises(ValueError, match="curated|shadow|bundled|synced|collision|reserved"):
+        mgr.upsert_user_mod(user_override)
+    custom_user_mod = {
+        **stale_oldkrab,
+        "id": "custom_user_rdr2_tweak",
+        "name": "User Custom RDR2 Tweak",
+        "version": "v9.9.9",
+        "trust": "community",
+        "notes": "Custom user mod allowed",
+    }
+    mgr.upsert_user_mod(custom_user_mod)
+    user_merged = {m.id: m for m in mgr.mods}["custom_user_rdr2_tweak"]
+    assert user_merged.name == "User Custom RDR2 Tweak"
     assert user_merged.version == "v9.9.9"
-    assert user_merged.recommended is False  # User layer NOT overwritten by bundled defaults
+    assert user_merged.trust == "community"
 
     # Live sync_from_github() also filters deprecated bogus mod before persisting to disk
     games_raw = load_json_resource("games_catalog.json")

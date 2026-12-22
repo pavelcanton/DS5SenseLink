@@ -420,9 +420,9 @@ def parse_bt_input_report(
 ) -> InputState | BtMicPacket:
     """Parse a 78-byte Bluetooth Input Report (0x31) into InputState or BtMicPacket.
 
-    Aligns with mainline Linux hid-playstation.c: after length and IEEE CRC-32 (0xA1)
-    validation, subtype 0x02 yields BtMicPacket and all other low-nibble flag values
-    parse the 63-byte common gameplay payload at buf[2:65].
+    Aligns with mainline Linux hid-playstation.c & DS5Dongle: after length and IEEE
+    CRC-32 (0xA1) validation, bit 1 (BT_INPUT_SUBTYPE_MIC = 0x02) yields BtMicPacket
+    and all other flag values parse the 63-byte common gameplay payload at buf[2:65].
     """
     if type(verify_crc) is not bool:
         require_bool("verify_crc", verify_crc)
@@ -437,8 +437,7 @@ def parse_bt_input_report(
     if verify_crc and not verify_bt_frame_crc32(buf, BT_INPUT_REPORT_SIZE, seed=BT_CRC_SEED_INPUT):
         raise ValueError("Bluetooth input report 0x31 failed IEEE CRC-32 verification (seed 0xA1)")
 
-    subtype = buf[1] & 0x0F
-    if subtype == BT_INPUT_SUBTYPE_MIC:
+    if (buf[1] & BT_INPUT_SUBTYPE_MIC) != 0:
         mic_crc_ok = (
             True
             if verify_crc
@@ -797,7 +796,7 @@ _BDM_REVISION_MAP: dict[int, str] = {
     0x11: "BDM-060M",
     0x13: "BDM-060X",
 }
-_MIRRORED_LED_HW_CODES: frozenset[int] = frozenset({0x06, 0x07, 0x08, 0x09, 0x11, 0x13})
+_MIRRORED_LED_HW_CODES: frozenset[int] = frozenset({0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x11, 0x13})
 
 
 @dataclass(frozen=True, slots=True)

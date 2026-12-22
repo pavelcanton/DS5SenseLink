@@ -11,12 +11,13 @@ import json
 import math
 import os
 import pathlib
+import secrets
 import stat
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from typing import IO, Any
 
 _REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.06, 0.08, 0.10)
@@ -52,47 +53,97 @@ class CrossLoopAsyncGate:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._busy = False
+        self._pending_handoff: tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None = None
         self._waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
 
+    def _reclaim_dead_handoff_locked(self) -> bool:
+        pending = self._pending_handoff
+        if pending is None:
+            return False
+        loop, fut = pending
+        if not (fut.done() or loop.is_closed() or not loop.is_running()):
+            return False
+        self._pending_handoff = None
+        self._wake_next_locked()
+        return True
+
     def _wake_next_locked(self) -> None:
+        self._pending_handoff = None
         while self._waiters:
             loop, fut = self._waiters.popleft()
             if fut.done() or loop.is_closed() or not loop.is_running():
                 continue
+            self._pending_handoff = (loop, fut)
             try:
-                loop.call_soon_threadsafe(self._deliver_handoff, fut)
+                loop.call_soon_threadsafe(self._deliver_handoff, loop, fut)
                 return
             except RuntimeError:
+                self._pending_handoff = None
                 continue
         self._busy = False
 
-    def _deliver_handoff(self, fut: asyncio.Future[None]) -> None:
-        if not fut.done():
-            fut.set_result(None)
-            return
+    def _deliver_handoff(
+        self, loop: asyncio.AbstractEventLoop, fut: asyncio.Future[None]
+    ) -> None:
         with self._lock:
-            self._wake_next_locked()
+            if self._pending_handoff is not None and self._pending_handoff[1] is fut:
+                self._pending_handoff = None
+                if not fut.done():
+                    fut.set_result(None)
+                    return
+                self._wake_next_locked()
+                return
+            if fut.done():
+                return
+            self._reclaim_dead_handoff_locked()
+            if not self._busy:
+                self._busy = True
+                fut.set_result(None)
+                return
+            self._waiters.appendleft((loop, fut))
+
+    def _cleanup_aborted_waiter(
+        self, loop: asyncio.AbstractEventLoop, fut: asyncio.Future[None]
+    ) -> None:
+        with self._lock:
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                self._wake_next_locked()
+                return
+            if not fut.done():
+                fut.cancel()
+            if self._pending_handoff is not None and self._pending_handoff[1] is fut:
+                self._pending_handoff = None
+                self._wake_next_locked()
+                return
+            with contextlib.suppress(ValueError):
+                self._waiters.remove((loop, fut))
 
     async def acquire(self) -> None:
         loop = asyncio.get_running_loop()
         with self._lock:
+            self._reclaim_dead_handoff_locked()
             if not self._busy:
                 self._busy = True
                 return
             fut: asyncio.Future[None] = loop.create_future()
             self._waiters.append((loop, fut))
         try:
-            await fut
+            while not fut.done():
+                done, _ = await asyncio.wait({fut}, timeout=0.05)
+                if done:
+                    break
+                with self._lock:
+                    self._reclaim_dead_handoff_locked()
+            fut.result()
         except BaseException:
-            if fut.done() and not fut.cancelled() and fut.exception() is None:
-                self.release()
-            else:
-                with self._lock, contextlib.suppress(ValueError):
-                    self._waiters.remove((loop, fut))
+            self._cleanup_aborted_waiter(loop, fut)
             raise
 
     def release(self) -> None:
         with self._lock:
+            if self._pending_handoff is not None:
+                self._reclaim_dead_handoff_locked()
+                return
             self._wake_next_locked()
 
     async def __aenter__(self) -> CrossLoopAsyncGate:
@@ -107,6 +158,7 @@ _IO_REPARSE_TAG_NAME_SURROGATE: int = 0x20000000
 _IO_REPARSE_TAG_MOUNT_POINT: int = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK: int = 0xA000000C
 _ORIG_PATH_READ_TEXT = pathlib.Path.read_text
+_ORIG_PATH_IS_SYMLINK = pathlib.Path.is_symlink
 
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
@@ -168,13 +220,14 @@ def is_symlink_or_reparse(path: pathlib.Path) -> bool:
     """Return True if path is a UNC/device path, POSIX symlink, or name-surrogate reparse point."""
     if _is_unc_or_device_path(path):
         return True
-    try:
-        if path.is_symlink():
+    if type(path).is_symlink is not _ORIG_PATH_IS_SYMLINK:
+        try:
+            if path.is_symlink():
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
             return True
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
     try:
         st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -330,13 +383,17 @@ def _is_retryable_replace_error(exc: OSError) -> bool:
     return isinstance(exc, PermissionError) or winerr in _RETRYABLE_WINERRORS
 
 
+def _jittered_retry_delay(base: float) -> float:
+    return base * (0.5 + secrets.randbelow(501) / 1000.0)
+
+
 def replace_with_retry(
     src: os.PathLike[str],
     dest: os.PathLike[str],
     *,
     replace_fn: Callable[[os.PathLike[str], os.PathLike[str]], object] = os.replace,
 ) -> None:
-    """Replace dest with src using bounded Windows retry/backoff on WinError 32/5."""
+    """Replace dest with src using bounded jittered Windows retry/backoff on WinError 32/5."""
     for delay in _REPLACE_RETRY_DELAYS:
         try:
             replace_fn(src, dest)
@@ -344,7 +401,7 @@ def replace_with_retry(
         except OSError as exc:
             if not _is_retryable_replace_error(exc):
                 raise
-            time.sleep(delay)
+            time.sleep(_jittered_retry_delay(delay))
     replace_fn(src, dest)
 
 
@@ -366,7 +423,7 @@ def atomic_write_bytes(
     parent = dest.parent
     refuse_symlink_or_reparse(parent, label="directory")
     refuse_symlink_or_reparse(dest, label="target file")
-    parent.mkdir(parents=True, exist_ok=True)
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     refuse_symlink_or_reparse(parent, label="directory")
     refuse_symlink_or_reparse(dest, label="target file")
     tmp = dest.with_name(f".{dest.stem[:48]}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -395,7 +452,7 @@ def atomic_write_bytes(
 
 
 def unlink_with_retry(path: pathlib.Path, *, missing_ok: bool = True) -> None:
-    """Unlink a regular file using bounded Windows retry/backoff on WinError 32/5."""
+    """Unlink a regular file using bounded jittered Windows retry/backoff on WinError 32/5."""
     for delay in _REPLACE_RETRY_DELAYS:
         try:
             path.unlink(missing_ok=missing_ok)
@@ -403,20 +460,67 @@ def unlink_with_retry(path: pathlib.Path, *, missing_ok: bool = True) -> None:
         except OSError as exc:
             if not _is_retryable_replace_error(exc):
                 raise
-            time.sleep(delay)
+            time.sleep(_jittered_retry_delay(delay))
     path.unlink(missing_ok=missing_ok)
 
 
-def _choose_corrupt_backup_path(path: pathlib.Path) -> pathlib.Path:
-    primary = path.with_name(f"{path.name}.corrupt.bak")
-    if not is_symlink_or_reparse(primary) and not primary.exists():
-        return primary
+def _iter_corrupt_backup_candidates(path: pathlib.Path) -> Iterator[pathlib.Path]:
+    yield path.with_name(f"{path.name}.corrupt.bak")
     ts = int(time.time())
     for seq in range(1, 100):
-        cand = path.with_name(f"{path.name}.corrupt.{ts}.{seq}.bak")
+        yield path.with_name(f"{path.name}.corrupt.{ts}.{seq}.bak")
+    for _ in range(16):
+        yield path.with_name(f"{path.name}.corrupt.{ts}.{uuid.uuid4().hex[:8]}.bak")
+
+
+def _choose_corrupt_backup_path(path: pathlib.Path) -> pathlib.Path:
+    for cand in _iter_corrupt_backup_candidates(path):
         if not is_symlink_or_reparse(cand) and not cand.exists():
             return cand
-    return path.with_name(f"{path.name}.corrupt.{ts}.{uuid.uuid4().hex[:8]}.bak")
+    return path.with_name(f"{path.name}.corrupt.{int(time.time())}.{uuid.uuid4().hex[:8]}.bak")
+
+
+def _open_exclusive_corrupt_backup(path: pathlib.Path) -> tuple[pathlib.Path, int]:
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    for cand in _iter_corrupt_backup_candidates(path):
+        if is_symlink_or_reparse(cand):
+            continue
+        try:
+            fd = os.open(cand, flags, 0o600)
+            return cand, fd
+        except FileExistsError:
+            continue
+        except OSError:
+            if cand.exists() or is_symlink_or_reparse(cand):
+                continue
+            raise
+    raise OSError(errno.EEXIST, f"Unable to allocate unique corrupt backup for {path.name!r}")
+
+
+def _write_exclusive_corrupt_backup(path: pathlib.Path, raw: bytes) -> pathlib.Path:
+    bak_path, fd = _open_exclusive_corrupt_backup(path)
+    fd_open: int | None = fd
+    try:
+        fh = os.fdopen(fd, "wb")
+        fd_open = None
+        with fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return bak_path
+    except BaseException:
+        if fd_open is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd_open)
+        with contextlib.suppress(OSError):
+            bak_path.unlink(missing_ok=True)
+        raise
 
 
 def _find_identical_corrupt_backup(
@@ -463,9 +567,7 @@ def backup_corrupt_file(
             existing = _find_identical_corrupt_backup(path, raw, max_bytes=max_bytes)
             if existing is not None:
                 return existing
-        bak_path = _choose_corrupt_backup_path(path)
-        atomic_write_bytes(bak_path, raw)
-        return bak_path
+        return _write_exclusive_corrupt_backup(path, raw)
     except (OSError, ValueError):
         return None
 
@@ -477,6 +579,7 @@ def quarantine_corrupt_file(
     backed = backup_corrupt_file(path, max_bytes=max_bytes, deduplicate=deduplicate)
     if backed is not None:
         return backed
+    bak_path: pathlib.Path | None = None
     try:
         if (
             has_symlink_or_mount_ancestor(path)
@@ -487,11 +590,15 @@ def quarantine_corrupt_file(
         st = os.lstat(path)
         if _stat_is_symlink_or_reparse(st) or not stat.S_ISREG(st.st_mode):
             return None
-        bak_path = _choose_corrupt_backup_path(path)
+        bak_path, fd = _open_exclusive_corrupt_backup(path)
+        os.close(fd)
         refuse_symlink_or_reparse(bak_path, label="corrupt backup")
         replace_with_retry(path, bak_path)
         return bak_path
     except (OSError, ValueError):
+        if bak_path is not None:
+            with contextlib.suppress(OSError):
+                bak_path.unlink(missing_ok=True)
         return None
 
 
@@ -583,14 +690,14 @@ def check_json_depth(value: Any, *, max_depth: int = 32) -> None:
         item, depth = stack.pop()
         if depth > max_depth:
             raise ValueError(f"JSON exceeds maximum nesting depth of {max_depth}")
-        if isinstance(item, dict):
+        if isinstance(item, Mapping):
             children: Any = item.values()
         elif isinstance(item, (list, tuple)):
             children = item
         else:
             continue
         for child in children:
-            if isinstance(child, (dict, list, tuple)):
+            if isinstance(child, (Mapping, list, tuple)):
                 stack.append((child, depth + 1))
 
 
@@ -695,11 +802,10 @@ def snapshot_regular_files(
     backups: dict[pathlib.Path, object] = {}
     for path in paths:
         refuse_symlink_or_reparse(path, label=label)
-        backups[path] = (
-            MISSING_FILE_SENTINEL
-            if not path.exists()
-            else read_bounded_regular_bytes(path, max_bytes=max_bytes)
-        )
+        try:
+            backups[path] = read_bounded_regular_bytes(path, max_bytes=max_bytes)
+        except FileNotFoundError:
+            backups[path] = MISSING_FILE_SENTINEL
     return backups
 
 

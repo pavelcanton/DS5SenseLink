@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
+/* DS5SenseLink v0.8.4 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
 "use strict";
 
 (function () {
@@ -51,7 +51,7 @@
       throw new Error("Не удалось вывести страницу GitHub: укажите «Страница мода (HTTPS)» или repo вида owner/repo.");
     }
     if (tier === "nexusmods") {
-      const nm = cleanRepo.match(/^(?:nexusmods:|nexus\/)([A-Za-z0-9_-]+)\/(\d+)$/i);
+      const nm = cleanRepo.match(/^(?:nexusmods:|nexus[:/])([A-Za-z0-9_-]+)\/(\d+)$/i);
       if (nm) return `https://www.nexusmods.com/${nm[1]}/mods/${nm[2]}`;
       const apiMatch = String(apiUrl || "").trim().match(
         /^https:\/\/api\.nexusmods\.com\/v1\/games\/([A-Za-z0-9_-]+)\/mods\/(\d+)\/files\.json(?:[?#].*)?$/i

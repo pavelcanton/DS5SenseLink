@@ -100,6 +100,7 @@ _FALLBACK_LOCKED_PACKAGES: tuple[str, ...] = (
     "yarl",
 )
 _LICENSE_FILE_TOKENS: tuple[str, ...] = ("license", "licence", "notice", "copying", "authors")
+_SBOM_FILE_SUFFIXES: tuple[str, ...] = (".cyclonedx.json",)
 
 
 def _normalize_dist_name(name: str) -> str:
@@ -123,19 +124,24 @@ def _parse_locked_packages() -> tuple[str, ...]:
     return tuple(pkgs) if pkgs else _FALLBACK_LOCKED_PACKAGES
 
 
-def _collect_dist_license_entries(pkg_name: str) -> list[tuple[pathlib.Path, str, str]]:
+def _collect_dist_license_entries(
+    pkg_name: str,
+) -> tuple[list[tuple[pathlib.Path, str, str]], list[tuple[pathlib.Path, str]]]:
     try:
         dist = importlib.metadata.distribution(pkg_name)
     except importlib.metadata.PackageNotFoundError:
-        return []
+        return [], []
     version = str(dist.version or "")
     norm = _normalize_dist_name(pkg_name)
     found: list[tuple[pathlib.Path, str, str]] = []
+    sboms: list[tuple[pathlib.Path, str]] = []
     seen_paths: set[pathlib.Path] = set()
     for rel in sorted(dist.files or (), key=str):
         rel_posix = str(rel).replace("\\", "/")
         base_lower = pathlib.Path(rel_posix).name.lower()
-        if not any(tok in base_lower for tok in _LICENSE_FILE_TOKENS):
+        is_lic = any(tok in base_lower for tok in _LICENSE_FILE_TOKENS)
+        is_sbom = base_lower.endswith(_SBOM_FILE_SUFFIXES)
+        if not is_lic and not is_sbom:
             continue
         located = pathlib.Path(str(dist.locate_file(rel)))
         if _is_symlink_or_junction(located) or _is_symlink_or_junction(located.parent):
@@ -156,8 +162,11 @@ def _collect_dist_license_entries(pkg_name: str) -> list[tuple[pathlib.Path, str
             if sub_parts
             else f"licenses/third_party/{norm}"
         )
-        found.append((resolved, dest_dir, version))
-    return found
+        if is_sbom:
+            sboms.append((resolved, f"licenses/third_party/{norm}"))
+        else:
+            found.append((resolved, dest_dir, version))
+    return found, sboms
 
 
 def _find_cpython_license() -> pathlib.Path | None:
@@ -176,100 +185,24 @@ def _build_consolidated_license_files(
     collected: list[tuple[str, str, pathlib.Path, str]],
     cpython_license: pathlib.Path | None,
 ) -> tuple[pathlib.Path, pathlib.Path]:
+    from dualsense_bridge.legal import build_consolidated_license_texts
+
     if _is_symlink_or_junction(gen_dir) or _is_symlink_or_junction(gen_dir.parent):
         raise ValueError(f"Refusing symlink or junction license build dir: {gen_dir.name}")
     gen_dir.mkdir(parents=True, exist_ok=True)
 
-    notice_sections: list[str] = [
-        "DS5SenseLink — Legal Notices & Third-Party Attributions",
-        "=" * 64,
-        "DS5SenseLink is licensed under the MIT License (see bundled LICENSE).",
-        "",
-        "Runtime & Native Component Notices:",
-        "- CPython runtime (python313.dll): Python Software Foundation License v2 (PSF-2.0).",
-        "- OpenSSL (libcrypto-3-x64.dll, libssl-3-x64.dll): Apache License, Version 2.0.",
-        "- libmpdec (_decimal.pyd): BSD-2-Clause License, Copyright (c) 2008-2020 Stefan Krah.",
-        "- Expat XML parser (pyexpat.pyd, excluded from bundle; MIT License "
-        "if present via CPython).",
-        "- libffi (libffi-8.dll): Licensed under the MIT License.",
-        "- PyInstaller bootloader & runtime hooks (pyi_rth_*): GPL-2.0-or-later WITH PyInstaller "
-        "Bootloader Distribution Exception; runtime hooks licensed under Apache License 2.0.",
-        "",
-    ]
-    tpl_sections: list[str] = [
-        "DS5SenseLink — Bundled Third-Party Licenses",
-        "=" * 64,
-        "",
-        "--- DS5SenseLink (MIT License) ---",
-        project_license.read_text(encoding="utf-8", errors="replace").strip(),
-        "",
-    ]
-    for pkg_name, version, src_path, dest_dir in collected:
-        text = src_path.read_text(encoding="utf-8", errors="replace").strip()
-        label = f"{pkg_name}=={version}" if version else pkg_name
-        tpl_sections.extend(
-            [f"--- {label} ({dest_dir}/{src_path.name}) ---", text, ""]
-        )
-        if "notice" in src_path.name.lower():
-            notice_sections.extend([f"--- NOTICE: {label} ---", text, ""])
-
-    if cpython_license is not None:
-        py_text = cpython_license.read_text(encoding="utf-8", errors="replace").strip()
-        tpl_sections.extend(["--- CPython Runtime (licenses/cpython/LICENSE.txt) ---", py_text, ""])
-
-    tpl_sections.extend(
-        [
-            "--- Bundled Native CPython Libraries (OpenSSL / libmpdec / Expat / libffi) ---",
-            "OpenSSL (libcrypto-3-x64.dll / libssl-3-x64.dll): Apache License, Version 2.0 "
-            "(full Apache-2.0 text included above under aiohttp/propcache/yarl).",
-            "",
-            "libmpdec (_decimal.pyd) — BSD-2-Clause License:",
-            "Copyright (c) 2008-2020 Stefan Krah. All rights reserved.",
-            "Redistribution and use in source and binary forms, with or without modification, "
-            "are permitted provided that the following conditions are met:",
-            "1. Redistributions of source code must retain the above copyright notice, this "
-            "list of conditions and the following disclaimer.",
-            "2. Redistributions in binary form must reproduce the above copyright notice, this "
-            "list of conditions and the following disclaimer in the documentation and/or other "
-            "materials provided with the distribution.",
-            'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND '
-            "ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED "
-            "WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. "
-            "IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, "
-            "INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT "
-            "NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR "
-            "PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, "
-            "WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) "
-            "ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE "
-            "POSSIBILITY OF SUCH DAMAGE.",
-            "",
-            "Expat (pyexpat.pyd, excluded from this standalone bundle): MIT License — "
-            "Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper; "
-            "Copyright (c) 2001-2026 Expat maintainers.",
-            "",
-            "libffi (libffi-8.dll) — MIT License:",
-            "Copyright (c) 1996-2026 Anthony Green, Red Hat, Inc. and others.",
-            "Permission is hereby granted, free of charge, to any person obtaining a copy of "
-            'this software and associated documentation files (the "Software"), to deal in the '
-            "Software without restriction, including without limitation the rights to use, copy, "
-            "modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, "
-            "and to permit persons to whom the Software is furnished to do so, subject to the "
-            "following conditions: The above copyright notice and this permission notice shall be "
-            "included in all copies or substantial portions of the Software. THE SOFTWARE IS "
-            'PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT '
-            "NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE "
-            "AND NONINFRINGEMENT.",
-            "",
-        ]
+    notice_text, tpl_text = build_consolidated_license_texts(
+        project_license_text=project_license.read_text(encoding="utf-8", errors="replace").strip(),
+        collected=collected,
+        cpython_license=cpython_license,
     )
-
     notice_path = gen_dir / "NOTICE"
     tpl_path = gen_dir / "THIRD_PARTY_LICENSES.txt"
     for out_path in (notice_path, tpl_path):
         if _is_symlink_or_junction(out_path):
             raise ValueError(f"Refusing symlink/junction generated file: {out_path.name}")
-    notice_path.write_text("\n".join(notice_sections), encoding="utf-8")
-    tpl_path.write_text("\n".join(tpl_sections), encoding="utf-8")
+    notice_path.write_text(notice_text, encoding="utf-8", newline="\n")
+    tpl_path.write_text(tpl_text, encoding="utf-8", newline="\n")
     return notice_path, tpl_path
 
 
@@ -289,9 +222,12 @@ def _collect_license_datas() -> list[tuple[str, str]]:
 
     collected: list[tuple[str, str, pathlib.Path, str]] = []
     for pkg in (*_parse_locked_packages(), "pyinstaller"):
-        for src_path, dest_dir, version in _collect_dist_license_entries(pkg):
+        lic_entries, sbom_entries = _collect_dist_license_entries(pkg)
+        for src_path, dest_dir, version in lic_entries:
             items.append((str(src_path), dest_dir))
             collected.append((pkg, version, src_path, dest_dir))
+        for sbom_path, sbom_dest in sbom_entries:
+            items.append((str(sbom_path), sbom_dest))
 
     cpython_lic = _find_cpython_license()
     if cpython_lic is not None:
@@ -378,7 +314,8 @@ def _build_version_info(version_str: str) -> object | None:
                             StringStruct("InternalName", "DS5SenseLink"),
                             StringStruct(
                                 "LegalCopyright",
-                                "MIT License (see bundled LICENSE, NOTICE, THIRD_PARTY_LICENSES)",
+                                "MIT License; includes third-party OSS & MS VC++ Runtime "
+                                "(see LICENSE, NOTICE, THIRD_PARTY_LICENSES)",
                             ),
                             StringStruct("OriginalFilename", "DS5SenseLink.exe"),
                             StringStruct("ProductName", "DS5SenseLink"),
@@ -415,6 +352,12 @@ def _allow_pydantic_submodule(name: str) -> bool:
 def _keep_bundle_data(entry: tuple[str, str, str]) -> bool:
     dest = entry[0].replace("\\", "/")
     return dest != "tzdata" and not dest.startswith("tzdata/") and "/tzdata/" not in dest
+
+
+def _keep_bundle_binary(entry: tuple[str, str, str]) -> bool:
+    """Exclude Windows 10/11 OS-provided UCRT and ApiSet stub DLLs from standalone bundle."""
+    name = pathlib.PurePosixPath(entry[0].replace("\\", "/")).name.lower()
+    return name != "ucrtbase.dll" and not name.startswith("api-ms-win-")
 
 
 HIDDEN_IMPORTS = sorted(
@@ -476,6 +419,7 @@ a = Analysis(  # noqa: F821
     optimize=1,
 )
 a.datas[:] = [entry for entry in a.datas if _keep_bundle_data(entry)]
+a.binaries[:] = [entry for entry in a.binaries if _keep_bundle_binary(entry)]
 
 pyz = PYZ(a.pure)  # noqa: F821
 

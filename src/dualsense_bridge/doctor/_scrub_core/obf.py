@@ -116,13 +116,13 @@ _CUT_KV_COLON_END_RE = re.compile(
 _CUT_BEARER_END_RE = re.compile(r"(?<![A-Za-z0-9_])Bearer$", re.IGNORECASE)
 _CUT_ANY_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,20})://")
 _CUT_SCHEME_TAIL_RE = re.compile(r"^[A-Za-z0-9+.-]{0,20}://")
-_CUT_IPV4_START_RE = re.compile(r"^(((\d{1,3})\.)(?:\d{1,3}\.){2}\d{1,3})(?![0-9.])")
+_CUT_IPV4_START_RE = re.compile(r"^((([0-9]{1,3})\.)(?:[0-9]{1,3}\.){2}[0-9]{1,3})(?![0-9.])")
 _CUT_MAC_START_RE = re.compile(
     r"^(?:(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])"
     r"|(?:[0-9A-Fa-f]{2}([:-])){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f]))"
 )
 _CUT_IPV6_START_RE = re.compile(rf"^({_IPV6_BODY})")
-_CUT_IPV4_END_RE = re.compile(r"(?<![0-9.])((?:\d{1,3}\.){3}(\d{1,3}))(?::(\d{1,5}))?$")
+_CUT_IPV4_END_RE = re.compile(r"(?<![0-9.])((?:[0-9]{1,3}\.){3}([0-9]{1,3}))(?::([0-9]{1,5}))?$")
 _CUT_MAC_END_RE = re.compile(
     r"(?:(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}"
     r"|(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}([:-])){5}[0-9A-Fa-f]{2})$"
@@ -171,11 +171,11 @@ def _right_ipv4_glued(s: str, c: int, right: str, min_left: int = 0) -> bool:
     except ValueError:
         return False
     j = c - 1
-    while j >= min_left and s[j].isdigit() and (c - j) <= 4:
+    while j >= min_left and "0" <= s[j] <= "9" and (c - j) <= 4:
         j -= 1
     left_digs, before = s[j + 1 : c], (s[j] if j >= min_left else "")
     return (
-        not left_digs or before.isalpha() or before in ("_", ".")
+        not left_digs or before.isalnum() or before in ("_", ".")
         or int(left_digs + m.group(3)) > 255
     )
 
@@ -234,22 +234,22 @@ def _left_ipv4_glued(s: str, c: int, left: str, next_ch: str) -> bool:
     if port is not None:
         if next_ch.isalpha() or next_ch == "_":
             return True
-        if next_ch.isdigit():
+        if "0" <= next_ch <= "9":
             k = c
-            while k < len(s) and s[k].isdigit() and (k - c) < 6:
+            while k < len(s) and "0" <= s[k] <= "9" and (k - c) < 6:
                 k += 1
             after = s[k] if k < len(s) else ""
-            return int(port + s[c:k]) > 65535 or after.isalpha() or after == "_"
-        return False
+            return int(port + s[c:k]) > 65535 or after.isalnum() or after == "_"
+        return next_ch.isalnum()
     if next_ch == ".":
-        return c + 1 < len(s) and s[c + 1].isdigit()
-    if next_ch.isdigit():
+        return c + 1 < len(s) and "0" <= s[c + 1] <= "9"
+    if "0" <= next_ch <= "9":
         k = c
-        while k < len(s) and s[k].isdigit() and (k - c) < 4:
+        while k < len(s) and "0" <= s[k] <= "9" and (k - c) < 4:
             k += 1
         after = s[k] if k < len(s) else ""
-        return int(v4m.group(2) + s[c:k]) > 255 or after.isalpha() or after == "_"
-    return next_ch.isalpha() or next_ch == "_"
+        return int(v4m.group(2) + s[c:k]) > 255 or after.isalnum() or after == "_"
+    return next_ch.isalnum() or next_ch == "_"
 
 
 def _left_ipv6_glued(

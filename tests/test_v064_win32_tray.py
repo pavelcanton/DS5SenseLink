@@ -6,6 +6,7 @@ import argparse
 import ast
 import ctypes
 import json
+import os
 import pathlib
 import struct
 import threading
@@ -292,8 +293,8 @@ def test_cj50_t1_win02_mutex_runtime_json_zero_pii_and_fast_handoff(
     m1.release()
     assert closed == [5001, 5001]
 
-    # Atomic Zero-PII runtime.json
-    p = cr.write_runtime_state("127.0.0.1", 8799, pid=12345, data_dir=tmp_path)
+    # Atomic Zero-PII runtime.json (uses live os.getpid() per BUG-016/CONCURRENCY-019)
+    p = cr.write_runtime_state("127.0.0.1", 8799, pid=os.getpid(), data_dir=tmp_path)
     assert p is not None and p.is_file()
     raw_txt = p.read_text(encoding="utf-8")
     parsed = json.loads(raw_txt)

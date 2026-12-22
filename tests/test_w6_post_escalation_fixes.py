@@ -18,6 +18,7 @@ import json
 import pathlib
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from aiohttp import web
@@ -106,6 +107,13 @@ def _live_server(tmp_path: pathlib.Path) -> Iterator[tuple[str, DualSenseWorkben
         thread.join(timeout=10.0)
 
 
+def _launch_headless_browser(pw: Any) -> Any:
+    try:
+        return pw.chromium.launch(channel="msedge", headless=True)
+    except Exception:
+        return pw.chromium.launch(headless=True)
+
+
 @pytest.mark.e2e
 def test_easy_couch_gp_focus_persists_across_live_25hz_ws_frames(
     tmp_path: pathlib.Path,
@@ -113,7 +121,7 @@ def test_easy_couch_gp_focus_persists_across_live_25hz_ws_frames(
     """CC7-W5R2-W58-P1-01: .gp-focus must survive >= 12 live 25 Hz WS frames and state toggles."""
     pw_sync = pytest.importorskip("playwright.sync_api")
     with _live_server(tmp_path) as (base_url, engine), pw_sync.sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = _launch_headless_browser(pw)
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 800})
             page = ctx.new_page()
@@ -144,7 +152,11 @@ def test_easy_couch_gp_focus_persists_across_live_25hz_ws_frames(
                 import time
 
                 end = time.monotonic() + timeout_s
+                tick = 0
                 while ws_frames[0] < target and time.monotonic() < end:
+                    # Drive live input changes so PERF-001 dirty WS broadcast ticks at ~25 Hz
+                    engine.set_mock_input(ry=128 + (tick % 3) - 1)
+                    tick += 1
                     page.wait_for_timeout(40)
                 assert ws_frames[0] >= target, (
                     f"expected >= {target} WS frames, got {ws_frames[0]}"
@@ -223,7 +235,7 @@ def test_overlay_ru_localizes_preconnect_default_and_active_pad_count(
     """W5-3 W5F-001: /overlay?lang=ru localizes pre-connect DEFAULT and ACT N."""
     pw_sync = pytest.importorskip("playwright.sync_api")
     with _live_server(tmp_path) as (base_url, engine), pw_sync.sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = _launch_headless_browser(pw)
         try:
             ctx = browser.new_context(viewport={"width": 620, "height": 420})
             page = ctx.new_page()

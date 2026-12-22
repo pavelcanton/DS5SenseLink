@@ -6,35 +6,30 @@ import asyncio
 import contextlib
 import ipaddress
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+import dualsense_bridge.core._runtime._pro_settings as _ps
+import dualsense_bridge.telemetry.dsu_server as _dsu
+import dualsense_bridge.web.http_utils as _hu
 import dualsense_bridge.web.routes_ops as _ro
 from dualsense_bridge.core.hardware_deck import DeckAction
 from dualsense_bridge.core.health_bench import ActuatorBenchStep
 from dualsense_bridge.core.led_effects import DynamicLightbarMode
-from dualsense_bridge.telemetry.dsu_server import (
-    DSU_DEFAULT_HOST,
-    DSU_DEFAULT_PORT,
-    DSU_FORBIDDEN_PORT,
-)
-from dualsense_bridge.web.http_utils import (
-    StrictInt,
-    StrictOptBool,
-    StrictOptFloat,
-    StrictOptInt,
-    compat_ok_json,
-    error_response_for,
-    parse_json_object,
-    reject_null_fields,
-    require_empty_json_object,
-    strict_optional_str,
-    strict_str,
-    validate_safe_text,
-)
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+
+DSU_DEFAULT_HOST, DSU_DEFAULT_PORT, DSU_FORBIDDEN_PORT = (
+    _dsu.DSU_DEFAULT_HOST, _dsu.DSU_DEFAULT_PORT, _dsu.DSU_FORBIDDEN_PORT,
+)
+compat_ok_json, error_response_for = _hu.compat_ok_json, _hu.error_response_for
+parse_json_object, reject_null_fields = _hu.parse_json_object, _hu.reject_null_fields
+require_empty_json_object, strict_optional_str = (
+    _hu.require_empty_json_object, _hu.strict_optional_str,
+)
+strict_str, validate_safe_text = _hu.strict_str, _hu.validate_safe_text
 
 DeckDirectAction = Literal[
     "toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"
@@ -63,20 +58,20 @@ class HardwareDeckConfigPatchRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictOptBool = None
+    enabled: _hu.StrictOptBool = None
     mute_short_action: Annotated[DeckAction | None, BeforeValidator(strict_optional_str)] = None
     mute_long_action: Annotated[DeckAction | None, BeforeValidator(strict_optional_str)] = None
-    mute_long_press_ms: StrictOptInt = Field(default=None, ge=300, le=3000)
-    sync_mute_led: StrictOptBool = None
-    edge_fn_volume_enabled: StrictOptBool = None
-    edge_fn_vol_step: StrictOptFloat = Field(default=None, ge=0.01, le=0.25)
+    mute_long_press_ms: _hu.StrictOptInt = Field(default=None, ge=300, le=3000)
+    sync_mute_led: _hu.StrictOptBool = None
+    edge_fn_volume_enabled: _hu.StrictOptBool = None
+    edge_fn_vol_step: _hu.StrictOptFloat = Field(default=None, ge=0.01, le=0.25)
     edge_paddle_left_action: Annotated[
         DeckAction | None, BeforeValidator(strict_optional_str)
     ] = None
     edge_paddle_right_action: Annotated[
         DeckAction | None, BeforeValidator(strict_optional_str)
     ] = None
-    chords_enabled: StrictOptBool = None
+    chords_enabled: _hu.StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -90,7 +85,7 @@ class HardwareDeckActionRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: Annotated[DeckDirectAction, BeforeValidator(strict_str)]
-    level: StrictOptFloat = Field(default=None, ge=0.0, le=1.0)
+    level: _hu.StrictOptFloat = Field(default=None, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _check_level_rules(self) -> HardwareDeckActionRequest:
@@ -112,16 +107,16 @@ class PowerGuardianConfigPatchRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictOptBool = None
-    idle_trigger_disarm_enabled: StrictOptBool = None
-    idle_disarm_seconds: StrictOptFloat = Field(default=None, ge=10.0, le=7200.0)
-    auto_eco_throttle_enabled: StrictOptBool = None
-    eco_battery_threshold_pct: StrictOptInt = Field(default=None, ge=5, le=50)
-    eco_hysteresis_pct: StrictOptInt = Field(default=None, ge=5, le=25)
-    eco_motor_power_reduction: StrictOptInt = Field(default=None, ge=0, le=255)
-    battery_fuel_bar_enabled: StrictOptBool = None
-    auto_bt_disconnect_minutes: StrictOptInt = Field(default=None, ge=0, le=180)
-    low_battery_heartbeat_enabled: StrictOptBool = None
+    enabled: _hu.StrictOptBool = None
+    idle_trigger_disarm_enabled: _hu.StrictOptBool = None
+    idle_disarm_seconds: _hu.StrictOptFloat = Field(default=None, ge=10.0, le=7200.0)
+    auto_eco_throttle_enabled: _hu.StrictOptBool = None
+    eco_battery_threshold_pct: _hu.StrictOptInt = Field(default=None, ge=5, le=50)
+    eco_hysteresis_pct: _hu.StrictOptInt = Field(default=None, ge=5, le=25)
+    eco_motor_power_reduction: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    battery_fuel_bar_enabled: _hu.StrictOptBool = None
+    auto_bt_disconnect_minutes: _hu.StrictOptInt = Field(default=None, ge=0, le=180)
+    low_battery_heartbeat_enabled: _hu.StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -142,10 +137,10 @@ class LedEffectsConfigPatchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     mode: Annotated[DynamicLightbarMode | None, BeforeValidator(strict_optional_str)] = None
-    brightness: StrictOptFloat = Field(default=None, ge=0.1, le=1.0)
-    bt_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
-    usb_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=60.0)
-    min_channel_delta: StrictOptInt = Field(default=None, ge=1, le=32)
+    brightness: _hu.StrictOptFloat = Field(default=None, ge=0.1, le=1.0)
+    bt_max_hz: _hu.StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
+    usb_max_hz: _hu.StrictOptFloat = Field(default=None, ge=1.0, le=60.0)
+    min_channel_delta: _hu.StrictOptInt = Field(default=None, ge=1, le=32)
 
     @model_validator(mode="before")
     @classmethod
@@ -169,7 +164,7 @@ class DsuStartRequest(BaseModel):
     host: Annotated[str, BeforeValidator(_validate_dsu_host)] = Field(
         default=DSU_DEFAULT_HOST, min_length=1, max_length=64
     )
-    port: StrictInt = Field(default=DSU_DEFAULT_PORT, ge=1, le=65535)
+    port: _hu.StrictInt = Field(default=DSU_DEFAULT_PORT, ge=1, le=65535)
 
     @model_validator(mode="after")
     def _reject_forbidden_port(self) -> DsuStartRequest:
@@ -319,15 +314,79 @@ async def _handle_power_guardian_get(request: web.Request) -> web.Response:
     return compat_ok_json(power_guardian=pg, led_effects=led)
 
 
+def _snapshot_fw2_overlay(engine: Any) -> Any:
+    fw2 = getattr(engine, "_fw2", None)
+    if fw2 is None or not hasattr(fw2, "_lock") or not hasattr(fw2, "_ov"):
+        return None
+    with fw2._lock:
+        return replace(fw2._ov)
+
+
+def _restore_fw2_overlay(engine: Any, prior_ov: Any) -> None:
+    if prior_ov is None:
+        return
+    fw2 = getattr(engine, "_fw2", None)
+    if fw2 is not None and hasattr(fw2, "_lock") and hasattr(fw2, "_ov"):
+        with fw2._lock:
+            fw2._ov = prior_ov
+        if not getattr(engine, "is_yielding_hid", False) and callable(
+            flush_fn := getattr(engine, "_flush_output_safe", None)
+        ):
+            with contextlib.suppress(OSError, RuntimeError):
+                flush_fn(note="fw2_rollback")
+
+
+def _apply_power_guardian_config_sync(engine: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    with _ro.get_policy_lock(engine):
+        raw_prior = engine.get_power_guardian_status().get("config", {})
+        prior_cfg = dict(raw_prior) if isinstance(raw_prior, Mapping) else {}
+        prior_ov, disk_snap = _snapshot_fw2_overlay(engine), _ro.snapshot_dual_stores(engine)
+        status: dict[str, Any] = engine.update_power_guardian_config(patch)
+        try:
+            if isinstance(cfg := status.get("config"), dict) and callable(
+                persist := getattr(engine, "persist_pro_feature_config", None)
+            ):
+                persist("power_guardian", cfg)
+        except BaseException:
+            if prior_cfg:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.update_power_guardian_config(prior_cfg)
+            _restore_fw2_overlay(engine, prior_ov)
+            _ro.restore_dual_stores(disk_snap)
+            raise
+        return status
+
+
+def _apply_led_effects_config_sync(engine: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    with _ro.get_policy_lock(engine):
+        raw_prior = engine.get_led_effects_status().get("config", {})
+        prior_cfg = dict(raw_prior) if isinstance(raw_prior, Mapping) else {}
+        prior_base = _ps.snapshot_engine_baselines(engine)
+        prior_ov, disk_snap = _snapshot_fw2_overlay(engine), _ro.snapshot_dual_stores(engine)
+        status: dict[str, Any] = engine.update_led_effects_config(patch)
+        try:
+            if isinstance(cfg := status.get("config"), dict) and callable(
+                persist := getattr(engine, "persist_pro_feature_config", None)
+            ):
+                persist("led_effects", cfg)
+        except BaseException:
+            if prior_cfg:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.update_led_effects_config(prior_cfg)
+            _ps.restore_engine_baselines(engine, prior_base)
+            _restore_fw2_overlay(engine, prior_ov)
+            _ro.restore_dual_stores(disk_snap)
+            raise
+        return status
+
+
 async def _handle_power_guardian_config(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = PowerGuardianConfigPatchRequest.model_validate(await parse_json_object(request))
         status = await asyncio.to_thread(
-            engine.update_power_guardian_config, req.model_dump(exclude_none=True)
+            _apply_power_guardian_config_sync, engine, req.model_dump(exclude_none=True)
         )
-        if isinstance(cfg := status.get("config"), dict):
-            await asyncio.to_thread(engine.persist_pro_feature_config, "power_guardian", cfg)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -353,10 +412,8 @@ async def _handle_led_effects_config(request: web.Request) -> web.Response:
     try:
         req = LedEffectsConfigPatchRequest.model_validate(await parse_json_object(request))
         status = await asyncio.to_thread(
-            engine.update_led_effects_config, req.model_dump(exclude_none=True)
+            _apply_led_effects_config_sync, engine, req.model_dump(exclude_none=True)
         )
-        if isinstance(cfg := status.get("config"), dict):
-            await asyncio.to_thread(engine.persist_pro_feature_config, "led_effects", cfg)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -371,8 +428,6 @@ async def _handle_health_lab_summary(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(health_lab=hl)
-
-
 async def _handle_health_lab_reset(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -384,8 +439,6 @@ async def _handle_health_lab_reset(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(health_lab=summary)
-
-
 async def _handle_health_lab_actuator_bench(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -396,8 +449,6 @@ async def _handle_health_lab_actuator_bench(request: web.Request) -> web.Respons
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(step=req.step)
-
-
 async def _handle_health_lab_passport(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -405,8 +456,6 @@ async def _handle_health_lab_passport(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(passport=passport, markdown=markdown)
-
-
 async def _handle_dsu_status(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -414,8 +463,6 @@ async def _handle_dsu_status(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(dsu=dsu)
-
-
 async def _handle_dsu_start(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -426,8 +473,6 @@ async def _handle_dsu_start(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(dsu=status)
-
-
 async def _handle_dsu_stop(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:

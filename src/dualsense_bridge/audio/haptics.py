@@ -21,16 +21,16 @@ from dualsense_bridge.audio.dsp import (
     _finish_fused_4ch,
     _guard_biquad_ovf,
     _is_biquad_ovf_risk,
-    _run_unit_mixed_lpf,
-    _run_unit_std_lpf,
+    _is_sym_butterworth_lpf,
+    _pack_4ch_from_vcm_planar,
+    _run_fused_4ch_duck_osc_fast,
+    _run_fused_4ch_std_fast,
+    _run_planar_duck_fast,
+    _run_planar_duck_osc_fast,
     _scale_speaker_pair,
 )
-from dualsense_bridge.audio.dsp import (
-    _safe_float_or_zero as _safe_float_or_zero,
-)
-from dualsense_bridge.protocol.constants import (
-    USB_AUDIO_SAMPLE_RATE,
-)
+from dualsense_bridge.audio.dsp import _safe_float_or_zero as _safe_float_or_zero
+from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 _Stereo = list[tuple[float, float]]
@@ -309,36 +309,89 @@ class AudioToHapticsProcessor:
         self._env_fast = 0.0
         self._env_slow = 0.0
 
+    def _run_planar_std_fast(
+        self, in_l: Sequence[float], in_r: Sequence[float], osc: _RumbleOsc | None
+    ) -> tuple[list[float], list[float], float, float, float, float]:
+        b0, _, _, a1, a2 = self._lpf_left.coefficients
+        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        hgain, has_osc = self._config.haptics_gain, osc is not None
+        df, clamp = _DENORMAL_FLUSH, _clamp_unit_sample
+        ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
+        sh, ch, slo, cl = sh * ah, ch * ah, slo * al, cl * al
+        n, pre_l, pre_r = len(in_l), [0.0] * len(in_l), [0.0] * len(in_l)
+        for i in range(n):
+            rl = rl if -1.0 <= (rl := in_l[i]) <= 1.0 else clamp(rl)
+            rr = rr if -1.0 <= (rr := in_r[i]) <= 1.0 else clamp(rr)
+            bx = b0 * rl
+            yl = bx + lz1
+            lz1, lz2 = bx + bx - a1 * yl + lz2, bx - a2 * yl
+            bx = b0 * rr
+            yr = bx + rz1
+            rz1, rz2 = bx + bx - a1 * yr + rz2, bx - a2 * yr
+            if has_osc:
+                vl, vr = yl * hgain + sh * 0.9 + slo * 0.25, yr * hgain + sh * 0.35 + slo * 0.9
+                sh, ch, slo, cl = (
+                    sh * dch + ch * dsh, ch * dch - sh * dsh,
+                    slo * dcl + cl * dsl, cl * dcl - slo * dsl,
+                )
+            else:
+                vl, vr = yl * hgain, yr * hgain
+            pre_l[i] = 0.0 if -df < vl < df else vl
+            pre_r[i] = 0.0 if -df < vr < df else vr
+        return list(map(math.tanh, pre_l)), list(map(math.tanh, pre_r)), lz1, lz2, rz1, rz2
+
+    def _run_fused_planar_fast(
+        self, in_l: Sequence[float], in_r: Sequence[float], osc: _RumbleOsc | None
+    ) -> tuple[list[float], list[float]]:
+        cfg, l_c = self._config, self._lpf_left.coefficients
+        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        ef, es = self._env_fast, self._env_slow
+        ec = (
+            0.5 * cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain,
+            self._alpha_fast, self._alpha_slow,
+        )
+        if cfg.haptics_mode != "transient_center_duck":
+            out_l, out_r, lz1, lz2, rz1, rz2 = self._run_planar_std_fast(in_l, in_r, osc)
+        elif osc is None:
+            out_l, out_r, lz1, lz2, rz1, rz2, ef, es = _run_planar_duck_fast(
+                in_l, in_r, l_c, (lz1, lz2, rz1, rz2, ef, es), ec
+            )
+        else:
+            out_l, out_r, lz1, lz2, rz1, rz2, ef, es = _run_planar_duck_osc_fast(
+                in_l, in_r, l_c, (lz1, lz2, rz1, rz2, ef, es), ec, osc
+            )
+        self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
+        return out_l, out_r
+
     def _run_fused_planar(
         self, in_l: Sequence[float], in_r: Sequence[float], osc: _RumbleOsc | None
     ) -> tuple[list[float], list[float]]:
-        cfg = self._config
-        is_duck, has_osc = cfg.haptics_mode == "transient_center_duck", osc is not None
-        dk, boost, gain = 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
-        ef, es, af, as_ = self._env_fast, self._env_slow, self._alpha_fast, self._alpha_slow
-        lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
-        rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
+        cfg, sb = self._config, _STATE_SAFE_BOUND
+        l_c, r_c = self._lpf_left.coefficients, self._lpf_right.coefficients
         lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        ef, es = self._env_fast, self._env_slow
         chk_ovf = _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
-        amp_h, amp_l, sh, ch, dsh, dch, sl, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
-        sb, df, eg = _STATE_SAFE_BOUND, _DENORMAL_FLUSH, gain
+        if not chk_ovf and -sb < ef < sb and -sb < es < sb and _is_sym_butterworth_lpf(l_c, r_c):
+            return self._run_fused_planar_fast(in_l, in_r, osc)
+        is_duck, has_osc = cfg.haptics_mode == "transient_center_duck", osc is not None
+        hdk, boost, gain = 0.5 * cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
+        af, as_ = self._alpha_fast, self._alpha_slow
+        omaf, omas, b4, max_g = 1.0 - af, 1.0 - as_, gain * boost * 4.0, gain * (1.0 + boost * 2.0)
+        lb0, lb1, lb2, la1, la2, rb0, rb1, rb2, ra1, ra2 = *l_c, *r_c
+        ah, al, sh, ch, dsh, dch, sl, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
+        sh, ch, sl, cl = sh * ah, ch * ah, sl * al, cl * al
+        df, eg, clamp = _DENORMAL_FLUSH, gain, _clamp_unit_sample
         pre_l, pre_r = list[float](), list[float]()
-        app_l, app_r = pre_l.append, pre_r.append
         for rl, rr in zip(in_l, in_r, strict=False):
-            if not (-1.0 <= rl <= 1.0):
-                rl = _clamp_unit_sample(rl)
-            if not (-1.0 <= rr <= 1.0):
-                rr = _clamp_unit_sample(rr)
+            rl = rl if -1.0 <= rl <= 1.0 else clamp(rl)
+            rr = rr if -1.0 <= rr <= 1.0 else clamp(rr)
             if is_duck:
-                dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
-                rl, rr = dm + side, dm - side
-                al, ar = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
-                en = al if al >= ar else ar
-                ef, es = ef + af * (en - ef), es + as_ * (en - es)
+                rl, rr = rl - (d := hdk * (rl + rr)), rr - d
+                en = max(-rl if rl < 0.0 else rl, -rr if rr < 0.0 else rr)
+                ef, es = ef * omaf + af * en, es * omas + as_ * en
                 if not (-sb < ef < sb and -sb < es < sb):
                     ef = es = 0.0
-                tr = (ef - es) * 4.0
-                eg = gain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else gain
+                eg = (max_g if ef - es > 0.5 else gain + b4 * (ef - es)) if ef > es else gain
             yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
             lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
             rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
@@ -347,14 +400,15 @@ class AudioToHapticsProcessor:
                     yl, lz1, lz2, yr, rz1, rz2, sb
                 )
             if has_osc:
-                hv, lt = sh * amp_h, sl * amp_l
-                vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
-                sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
-                sl, cl = sl * dcl + cl * dsl, cl * dcl - sl * dsl
+                vl, vr = yl * eg + sh * 0.9 + sl * 0.25, yr * eg + sh * 0.35 + sl * 0.9
+                sh, ch, sl, cl = (
+                    sh * dch + ch * dsh, ch * dch - sh * dsh,
+                    sl * dcl + cl * dsl, cl * dcl - sl * dsl,
+                )
             else:
                 vl, vr = yl * eg, yr * eg
-            app_l(0.0 if -df < vl < df else vl)
-            app_r(0.0 if -df < vr < df else vr)
+            pre_l.append(0.0 if -df < vl < df else vl)
+            pre_r.append(0.0 if -df < vr < df else vr)
         self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
         return list(map(math.tanh, pre_l)), list(map(math.tanh, pre_r))
 
@@ -416,86 +470,56 @@ class AudioToHapticsProcessor:
         )
         return list(zip(out_l, out_r, strict=True))
 
-    def _run_fused_4ch_unit_duck_osc(
-        self, frames: Sequence[tuple[float, float]], in_l: Sequence[float],
-        in_r: Sequence[float], osc: _RumbleOsc, gain: float, *, want_vcm: bool,
-    ) -> tuple[list[tuple[float, float]] | None, list[int]]:
-        cfg = self._config
-        dk, boost, hgain = 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
-        ef, es, af, as_ = self._env_fast, self._env_slow, self._alpha_fast, self._alpha_slow
-        lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
-        rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
-        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
-        ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc
-        df = _DENORMAL_FLUSH
-        pre_l, pre_r = list[float](), list[float]()
-        app_l, app_r = pre_l.append, pre_r.append
-        for rl, rr in frames:
-            dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
-            rl, rr = dm + side, dm - side
-            a_l, a_r = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
-            en = a_l if a_l >= a_r else a_r
-            ef, es = ef + af * (en - ef), es + as_ * (en - es)
-            tr = (ef - es) * 4.0
-            eg = hgain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else hgain
-            yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
-            lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
-            rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
-            hv, lt = sh * ah, slo * al
-            vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
-            sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
-            slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
-            app_l(0.0 if -df < vl < df else vl)
-            app_r(0.0 if -df < vr < df else vr)
-        self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
-        sp_l, sp_r = (in_l, in_r) if gain > 0.0 else (None, None)
-        return _finish_fused_4ch(
-            pre_l, pre_r, [0] * (len(frames) * 4), sp_l, sp_r, want_vcm=want_vcm, sp_gain=gain
-        )
-
     def _run_fused_4ch_unit(
-        self, frames: Sequence[tuple[float, float]], in_l: Sequence[float],
-        in_r: Sequence[float], osc: _RumbleOsc | None, gain: float, *, want_vcm: bool,
+        self, frames: Sequence[tuple[float, float]], osc: _RumbleOsc | None, gain: float,
+        *, want_vcm: bool,
     ) -> tuple[list[tuple[float, float]] | None, list[int]]:
         cfg = self._config
+        l_c = self._lpf_left.coefficients
+        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        ef, es = self._env_fast, self._env_slow
         is_duck = cfg.haptics_mode == "transient_center_duck"
-        if is_duck and osc is not None:
-            return self._run_fused_4ch_unit_duck_osc(
-                frames, in_l, in_r, osc, gain, want_vcm=want_vcm
-            )
         if not is_duck and osc is None:
-            pre_l, pre_r, lz1, lz2, rz1, rz2 = _run_unit_std_lpf(
-                frames, self._lpf_left.coefficients, self._lpf_right.coefficients,
-                *self._lpf_left.state, *self._lpf_right.state, cfg.haptics_gain,
+            vcm, buf, lz1, lz2, rz1, rz2 = _run_fused_4ch_std_fast(
+                frames, l_c, lz1, lz2, rz1, rz2, cfg.haptics_gain, gain, want_vcm=want_vcm
             )
-            ef, es = self._env_fast, self._env_slow
-        else:
-            pre_l, pre_r, lz1, lz2, rz1, rz2, ef, es = _run_unit_mixed_lpf(
-                frames, self._lpf_left.coefficients, self._lpf_right.coefficients,
-                (*self._lpf_left.state, *self._lpf_right.state, self._env_fast, self._env_slow),
-                (is_duck, 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain,
+        elif is_duck and osc is not None:
+            vcm, buf, lz1, lz2, rz1, rz2, ef, es = _run_fused_4ch_duck_osc_fast(
+                frames, l_c, (lz1, lz2, rz1, rz2, ef, es),
+                (0.5 * cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain,
                  self._alpha_fast, self._alpha_slow),
-                osc,
+                osc, gain, want_vcm=want_vcm,
             )
+        else:
+            in_l, in_r = zip(*frames, strict=True)
+            if is_duck:
+                vl, vr, lz1, lz2, rz1, rz2, ef, es = _run_planar_duck_fast(
+                    in_l, in_r, l_c, (lz1, lz2, rz1, rz2, ef, es),
+                    (0.5 * cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain,
+                     self._alpha_fast, self._alpha_slow),
+                )
+            else:
+                vl, vr, lz1, lz2, rz1, rz2 = self._run_planar_std_fast(in_l, in_r, osc)
+            vcm, buf = _pack_4ch_from_vcm_planar(frames, vl, vr, gain, want_vcm=want_vcm)
         self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
-        sp_l, sp_r = (in_l, in_r) if gain > 0.0 else (None, None)
-        return _finish_fused_4ch(
-            pre_l, pre_r, [0] * (len(frames) * 4), sp_l, sp_r, want_vcm=want_vcm, sp_gain=gain
-        )
+        return vcm, buf
 
     def _run_fused_4ch_general(
         self, frames: Sequence[tuple[float, float]], osc: _RumbleOsc | None, gain: float,
         *, want_vcm: bool,
     ) -> tuple[list[tuple[float, float]] | None, list[int]]:
         cfg, has_osc = self._config, osc is not None
-        is_duck, dk = cfg.haptics_mode == "transient_center_duck", 1.0 - cfg.center_duck_strength
-        boost, hgain = cfg.transient_boost, cfg.haptics_gain
+        is_duck = cfg.haptics_mode == "transient_center_duck"
+        hdk, boost, hgain = 0.5 * cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
         ef, es, af, as_ = self._env_fast, self._env_slow, self._alpha_fast, self._alpha_slow
-        lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
-        rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
+        omaf, omas, b4, max_g = 1.0 - af, 1.0 - as_, hgain * boost * 4.0, hgain * (1.0 + boost * 2)
+        lb0, lb1, lb2, la1, la2, rb0, rb1, rb2, ra1, ra2 = (
+            *self._lpf_left.coefficients, *self._lpf_right.coefficients
+        )
         lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
         chk_ovf = _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
         ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
+        sh, ch, slo, cl = sh * ah, ch * ah, slo * al, cl * al
         n, sb, df, eg = len(frames), _STATE_SAFE_BOUND, _DENORMAL_FLUSH, hgain
         buf, pre_l, pre_r = [0] * (n * 4), [0.0] * n, [0.0] * n
         sp_l, sp_r = ([0.0] * n, [0.0] * n) if gain == 1.0 else (None, None)
@@ -508,23 +532,19 @@ class AudioToHapticsProcessor:
             elif gp:
                 buf[i << 2], buf[(i << 2) + 1] = sc(sl, sr, gain)
             if is_duck:
-                dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
-                rl, rr = dm + side, dm - side
-                a_l, a_r = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
-                en = a_l if a_l >= a_r else a_r
-                ef, es = ef + af * (en - ef), es + as_ * (en - es)
+                rl, rr = rl - (d := hdk * (rl + rr)), rr - d
+                en = max(-rl if rl < 0.0 else rl, -rr if rr < 0.0 else rr)
+                ef, es = ef * omaf + af * en, es * omas + as_ * en
                 if not (-sb < ef < sb and -sb < es < sb):
                     ef = es = 0.0
-                tr = (ef - es) * 4.0
-                eg = hgain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else hgain
+                eg = (max_g if ef - es > 0.5 else hgain + b4 * (ef - es)) if ef > es else hgain
             yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
             lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
             rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
             if chk_ovf:
                 yl, lz1, lz2, yr, rz1, rz2, chk_ovf = gd(yl, lz1, lz2, yr, rz1, rz2, sb)
             if has_osc:
-                hv, lt = sh * ah, slo * al
-                vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
+                vl, vr = yl * eg + sh * 0.9 + slo * 0.25, yr * eg + sh * 0.35 + slo * 0.9
                 sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
                 slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
             else:
@@ -539,17 +559,16 @@ class AudioToHapticsProcessor:
     ) -> tuple[list[tuple[float, float]] | None, list[int]]:
         sb = _STATE_SAFE_BOUND
         lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        hgain = self._config.haptics_gain
         if (
             0.0 <= gain <= 1.0
+            and (hgain == 0.0 or hgain >= 1e-20)
             and not _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
             and -sb < self._env_fast < sb
             and -sb < self._env_slow < sb
+            and _is_sym_butterworth_lpf(self._lpf_left.coefficients, self._lpf_right.coefficients)
         ):
-            in_l, in_r = zip(*frames, strict=True)
-            if _all_unit_seq(in_l) and _all_unit_seq(in_r):
-                return self._run_fused_4ch_unit(
-                    frames, in_l, in_r, osc, gain, want_vcm=want_vcm
-                )
+            return self._run_fused_4ch_unit(frames, osc, gain, want_vcm=want_vcm)
         return self._run_fused_4ch_general(frames, osc, gain, want_vcm=want_vcm)
 
     def _run_fused_4ch_buf(
@@ -667,22 +686,25 @@ def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> byte
             f"encode_bt_haptics_tlv expects exactly {expected_frames} stereo frames, "
             f"got {len(vcm_stereo_48k)}"
         )
-    vals: list[int] = []
-    append_v = vals.append
-    rnd = round
-    scale = 127.0 / BT_HAPTICS_DECIMATION
+    vals = [0] * 64
+    fround, scale = float.__round__, 127.0 / BT_HAPTICS_DECIMATION
+    vl, vr = zip(*vcm_stereo_48k, strict=True)
+    if _all_unit_seq(vl) and _all_unit_seq(vr):
+        idx = 0
+        for start in range(0, expected_frames, BT_HAPTICS_DECIMATION):
+            end = start + BT_HAPTICS_DECIMATION
+            vals[idx] = fround(sum(vl[start:end]) * scale)
+            vals[idx + 1] = fround(sum(vr[start:end]) * scale)
+            idx += 2
+        return _BT_TLV_STRUCT.pack(*vals)
+    idx, clamp = 0, _clamp_unit_sample
     for start in range(0, expected_frames, BT_HAPTICS_DECIMATION):
-        sum_l = 0.0
-        sum_r = 0.0
+        sum_l = sum_r = 0.0
         for lv, rv in vcm_stereo_48k[start : start + BT_HAPTICS_DECIMATION]:
-            if not (-1.0 <= lv <= 1.0):
-                lv = _clamp_unit_sample(lv)
-            if not (-1.0 <= rv <= 1.0):
-                rv = _clamp_unit_sample(rv)
-            sum_l += lv
-            sum_r += rv
-        append_v(rnd(sum_l * scale))
-        append_v(rnd(sum_r * scale))
+            sum_l += lv if -1.0 <= lv <= 1.0 else clamp(lv)
+            sum_r += rv if -1.0 <= rv <= 1.0 else clamp(rv)
+        vals[idx], vals[idx + 1] = fround(sum_l * scale), fround(sum_r * scale)
+        idx += 2
     return _BT_TLV_STRUCT.pack(*vals)
 
 
@@ -745,16 +767,10 @@ def resample_16_to_15(
     """Linearly resample 512 stereo frames to 480 stereo frames (exact 16:15 = 512/480 grid)."""
     if len(stereo_512) != 512:
         raise ValueError(f"resample_16_to_15 expects exactly 512 frames, got {len(stereo_512)}")
-    clean_l: list[float] = []
-    clean_r: list[float] = []
-    app_l, app_r = clean_l.append, clean_r.append
-    for lv, rv in stereo_512:
-        if not (-1.0 <= lv <= 1.0):
-            lv = _clamp_unit_sample(lv)
-        if not (-1.0 <= rv <= 1.0):
-            rv = _clamp_unit_sample(rv)
-        app_l(lv)
-        app_r(rv)
+    clean_l, clean_r, clamp = [0.0] * 512, [0.0] * 512, _clamp_unit_sample
+    for i, (lv, rv) in enumerate(stereo_512):
+        clean_l[i] = lv if -1.0 <= lv <= 1.0 else clamp(lv)
+        clean_r[i] = rv if -1.0 <= rv <= 1.0 else clamp(rv)
     return [
         (
             clean_l[lo] + (clean_l[hi] - clean_l[lo]) * frac,

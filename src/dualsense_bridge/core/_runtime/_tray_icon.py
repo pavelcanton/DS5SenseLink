@@ -680,12 +680,25 @@ def req_timeout(name: str, val: object) -> float:
     return min(60.0, max(0.05, f))
 
 
+def _req_wait_s(val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"wait_s must be finite non-negative numeric, got {type(val).__name__}")
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError("wait_s numeric value exceeds float range") from exc
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"wait_s must be finite and >= 0.0, got {val!r}")
+    return min(60.0, f)
+
+
 def read_backend_hotkey_status(backend: Any, *, wait_s: float = 0.0) -> dict[str, str]:
     """Query backend global hotkey registration status (supports mock backends without wait_s)."""
+    clean_wait = _req_wait_s(wait_s)
     fn = getattr(backend, "get_hotkey_status", None)
     if callable(fn):
         try:
-            res = fn(wait_s=wait_s) if wait_s > 0.0 else fn()
+            res = fn(wait_s=clean_wait) if clean_wait > 0.0 else fn()
         except TypeError:
             res = fn()
         if isinstance(res, dict):
@@ -714,8 +727,9 @@ class TrayHotkeyManager:
         )
 
     def get_status(self, *, wait_s: float = 0.0) -> dict[str, str]:
-        if wait_s > 0.0:
-            self._sync_done.wait(max(0.0, float(wait_s)))
+        clean_wait = _req_wait_s(wait_s)
+        if clean_wait > 0.0:
+            self._sync_done.wait(clean_wait)
         with self._lock:
             return dict(self._status)
 

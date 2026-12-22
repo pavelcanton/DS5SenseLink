@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — PS5 Minimal Dark/Light Themes, Zero-Reload Simple/Pro Switch & Beginner UX (Strict CSP) */
+/* DS5SenseLink v0.8.4 — PS5 Minimal Dark/Light Themes, Zero-Reload Simple/Pro Switch & Beginner UX (Strict CSP) */
 
 @layer theme {
 /* 1. Zero-Reload Simple <-> Pro Mode Visibility Switching */
@@ -428,7 +428,7 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
   min-height: 28px; padding: 0.18rem 0.56rem; border: 1px solid transparent; border-radius: 999px;
   background: transparent; color: var(--text); font-size: 0.74rem; font-weight: 600;
   cursor: pointer; white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: border-color 0.14s ease;
 }
 .easy-seg-btn[aria-pressed="true"] {
   background: var(--easy-seg-active-bg, #0058c9); color: var(--easy-seg-active-fg, #ffffff);
@@ -693,7 +693,10 @@ html[data-theme="light"] #pro-btn-enable-mock:hover:not(:disabled) { background:
 @media (max-width: 480px) {
   #easy-root { padding: 0; }
   .easy-card { padding: 0.78rem 0.72rem; min-width: 0; max-width: 100%; }
-  .easy-topbar-controls, #easy-topbar-controls, .easy-seg-group { flex-wrap: wrap; flex-shrink: 1; max-width: 100%; }
+  .easy-topbar-controls, #easy-topbar-controls, .easy-seg-group { flex-wrap: wrap; flex-shrink: 1; gap: 0.2rem; max-width: 100%; }
+  .easy-seg-btn { min-height: 24px; padding: 0.1rem 0.42rem; font-size: 0.7rem; }
+  .easy-icon-btn { min-height: 24px; min-width: 28px; padding: 0.1rem 0.36rem; font-size: 0.7rem; }
+  .easy-conflict-btn { min-height: 24px; padding: 0.1rem 0.4rem; font-size: 0.69rem; }
   .easy-game-grid { grid-template-columns: 1fr; }
   .easy-recipe-actions { flex-wrap: wrap; }
 }

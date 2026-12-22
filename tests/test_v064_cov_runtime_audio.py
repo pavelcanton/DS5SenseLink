@@ -777,23 +777,23 @@ def test_power_events_engine_hooks_dock_battery_dsu_and_side_effects() -> None:
         await _pe.join_thread_async(t_ok, timeout_s=0.5)
 
         joined_sync: list[float] = []
+        join_started = threading.Event()
+        release_join = threading.Event()
 
         class _FakeThread:
             def join(self, timeout: float = 1.0) -> None:
+                join_started.set()
+                release_join.wait(timeout=1.0)
                 joined_sync.append(timeout)
 
-        orig_to_thread = asyncio.to_thread
-
-        async def _cancel_to_thread(*_a: Any, **_kw: Any) -> Any:
-            raise asyncio.CancelledError
-
-        asyncio.to_thread = _cancel_to_thread
-        try:
-            fake_th: Any = _FakeThread()
-            with pytest.raises(asyncio.CancelledError):
-                await _pe.join_thread_async(fake_th, timeout_s=0.25)
-        finally:
-            asyncio.to_thread = orig_to_thread
+        fake_th: Any = _FakeThread()
+        join_task = asyncio.create_task(_pe.join_thread_async(fake_th, timeout_s=0.25))
+        await asyncio.to_thread(join_started.wait, 1.0)
+        join_task.cancel()
+        await asyncio.sleep(0.01)
+        release_join.set()
+        with pytest.raises(asyncio.CancelledError):
+            await join_task
         assert joined_sync == [0.25]
 
     asyncio.run(_test_join())
@@ -806,8 +806,14 @@ def test_power_events_engine_hooks_dock_battery_dsu_and_side_effects() -> None:
         ) -> None:
             pushed.append((slot_id, connected))
 
-    _pe.push_secondary_dsu_slots(_FakeDsu(), {1: (InputState(), "usb", True)}, max_slots=4)
-    assert pushed == [(1, True), (2, False), (3, False)]
+    fake_dsu = _FakeDsu()
+    _pe.push_secondary_dsu_slots(fake_dsu, {1: (InputState(), "usb", True)}, max_slots=4)
+    assert pushed == [(1, True)]
+    # PERF-002: disconnecting a previously connected slot sends 1 transition, never floods idle
+    _pe.push_secondary_dsu_slots(fake_dsu, {}, max_slots=4)
+    assert pushed == [(1, True), (1, False)]
+    _pe.push_secondary_dsu_slots(fake_dsu, {}, max_slots=4)
+    assert pushed == [(1, True), (1, False)]
 
     routed: list[tuple[bool, str]] = []
     alerts: list[tuple[str, str, str, str]] = []

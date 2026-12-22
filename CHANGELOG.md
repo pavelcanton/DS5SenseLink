@@ -5,6 +5,32 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
+## [v0.8.4](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4) — 2026-12-22
+
+### Final Clean Python Release — 91 Audit Defects Closed & Mod Update CI Fixed
+- **P0 Concurrency & Runtime Crash Fixes:**
+  - Hardened cross-loop async lock handoff (`_CrossLoopAsyncGate`) so dead/closed event loops never deadlock subsequent waiters (`CONCURRENCY-002`).
+  - Guarded negative idle durations in Eco-Battery Guardian (`PowerGuardian`) so clock jumps never crash the engine poll loop (`CONCURRENCY-001`).
+- **Concurrency, Atomicity & Win32 Reliability (P1/P2):**
+  - Crash-safe journaled config backup/restore recovery (`_backup_journal.py`) preserving raw profile bytes and desktop prefs across mid-replace crashes (`BUG-006`, `BUG-007`, `BUG-030`, `CONCURRENCY-014`).
+  - Synchronized `DsuMotionServer.stop()` with in-flight `start()` socket binds (`CONCURRENCY-009`), unified true cross-loop serialization across `TelemetryManager` and `DsuMotionServer` (`CONCURRENCY-024`), and offloaded blocking HID I/O, thread joins, tray/power teardown, and `open_transport()` off the `asyncio` event loop (`CONCURRENCY-010`, `CONCURRENCY-011`, `CONCURRENCY-020`).
+  - Atomic HTTP config mutation + disk rollback across FW2, FW3, Live Audio/Haptics, Mic DSP, DSX, and Smart Mod Install (`CONCURRENCY-003..008`), atomic `POST /api/panic-reset` (`BUG-018`), Toolhelp32 PID liveness without `OpenProcess` (`BUG-016`, `CONCURRENCY-019`), and cross-thread COM `CoUninitialize()` lifecycle reclamation (`CONCURRENCY-021`).
+- **Protocol, Audio DSP, Hardware & Performance (P1/P2):**
+  - Accurate DualSense board revision LED layout mapping (`BDM-020..060` mirrored, `BDM-010`/Edge full), Bluetooth mic bit-flag routing, and DualSense Edge USB 64-byte output report sizing (`PROTO-003..005`).
+  - Disconnected DSU primary/secondary slots cleanly on HID yield (`PROTO-001`), blocked unsupported DSX trigger thresholds (`PROTO-002`), added optional DSX RGB brightness (`PROTO-006`), guarded `auto_adapt=False` mid-pull L2/R2 transitions and BT rate-limiting (`HW-001`, `HW-002`).
+  - Single-copy BT CRC-32 (`PERF-006`), faster haptics & Mic DSP hot loops (`PERF-003`), idle WebSocket snapshot coalescing to 1 Hz heartbeat + immediate dirty diffs (`PERF-001`), zero idle DSU secondary-slot flooding & `O(1)` per-IP DSU tracking (`PERF-002`, `PERF-007`), `-58%` CLI cold-start latency via stdlib-only top-level imports (`PERF-004`), single-capture Doctor scrubber (`PERF-005`), and single-`lstat` directory scan caching (`PERF-008`).
+- **Mod Hub, Security, Legal & Supply-Chain Hardening (P1/P2):**
+  - Pinned all 22 bundled `github_release` mod entries to immutable release tags + 64-hex SHA-256 digests (`SEC-002`), applied 3 upstream mod catalog updates, added mod install integrity verification & drift-safe rollback (`BUG-003`, `BUG-011`, `BUG-012`), blocked user-catalog shadowing (`SEC-001`) and user-profile dot-directory escapes (`SEC-005`, `SEC-006`), and hardened `decode_base64_audio` against non-WAVE RIFF / upsample DoS (`SEC-007`).
+  - Fixed `Weekly Mod Catalog Update Check` CI permissions and runner configuration (`ubuntu-latest`, Python `3.13.18`, hash-verified `requirements-catalog-ci.lock`), plus hash-verified `requirements-dev.lock` & `requirements-sast.lock` across `ci.yml` (`SEC-004`).
+  - Complete legal attribution bundle (`dualsense_bridge.legal`, `cli licenses` / `--licenses`, `GET /api/legal/notices`, Simple Mode Help drawer viewer, companion `LICENSE` / `NOTICE` / `THIRD_PARTY_LICENSES.txt` release files including unmodified `libffi` MIT, `libmpdec`, `mimalloc`, `HACL*`, OpenSSL, and `_pydantic_core` crates; `ucrtbase`/`api-ms-win-*` excluded) (`LEGAL-001..004`).
+- **Web UI, i18n & OBS Overlay Fixes (P1/P2):**
+  - Fixed alert/toast wrapping, complete EN/RU translation parity without overwriting dynamic updates (`BUG-023`, `UX-001`, `UX-002`, `UX-006`), `nexus:<game>/<id>` URL derivation (`UX-003`), canonical RU/EN overlay arbitration sources (`UX-005`), OBS URL Builder `show`/`show_exe` toggles (`BUG-031`), and narrow-viewport CSS polish (`UX-007`, `UX-008`).
+
+### Verified
+- `2,393` local tests (`95.34%` branch+statement coverage), `ruff=0`, `mypy --strict=0` (`291` files), `16/16` JS `node --check`, `11/11` CPython `3.13.18` standalone `.exe` packaging & live smoke tests (`0` `_MEI*` leaks).
+
+---
+
 ## [v0.8.3](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) — 2026-12-20
 
 ### Final Python Patch — Exploratory QA Fixes, Privacy & UI Polish

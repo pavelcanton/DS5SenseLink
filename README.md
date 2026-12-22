@@ -9,12 +9,12 @@
 *Адаптивные курки, HD-вибрация по звуку, автопрофили игр, телеметрия гонок, гироскоп и Mod Hub для **Sony DualSense** и **DualSense Edge** на **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Release v0.8.3](https://img.shields.io/badge/Release-v0.8.3-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3)
+[![Release v0.8.4](https://img.shields.io/badge/Release-v0.8.4-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4)
 [![Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v0.8.3%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v0.8.4%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
 </div>
 
@@ -30,7 +30,7 @@
 
 ## Быстрый старт (за 30 секунд)
 
-1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** со страницы [Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) *(Python и драйверы не нужны)*.
+1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** со страницы [Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4) *(Python и драйверы не нужны)*.
 2. **Запусти двойным кликом** — программа тихо появится в системном трее Windows (без чёрного окна консоли) и откроется как **отдельное десктопное окно приложения** (через Edge/Chrome `--app=`, с переключением в обычный браузер в трее или настройках).
 3. **Подключи DualSense** и выбери режим (**Авто**, **Шутер**, **Гонки**, **Сюжет** или **Эко**) — дальше всё работает автоматически.
 
@@ -60,7 +60,7 @@
   Встроенный **System Doctor** находит типичные проблемы (конфликт Steam Input, перехват звука Windows, сбитая громкость хаптики, статус `DS5Dongle`), а **Controller Health Lab** измеряет частоту опроса, дрейф и точность стиков **без единой записи в память геймпада**.
 
 - **Честная безопасность и приватность**  
-  Ноль драйверов ядра, ноль записи в память контроллера, ноль перехвата процессов античитов, блокировка опасных заводских команд для моторчиков курков. Всё работает строго локально на `127.0.0.1` и никуда не отправляет твои данные.
+  Ноль драйверов ядра, ноль записи в память контроллера, ноль перехвата процессов античитов, блокировка опасных заводских команд для моторчиков курков. Веб-интерфейс и мост работают локально на `127.0.0.1` с **нулевой фоновой телеметрией**; исходящие HTTPS-запросы выполняются только по явному действию пользователя к строгому списку доверенных хостов (`raw.githubusercontent.com` для синхронизации каталогов, GitHub Releases и опционально `api.nexusmods.com` с ключом пользователя для Mod Hub, а также внешние браузерные ссылки вроде веб-конфигуратора `DS5Dongle` `https://ds5-0.8.awalol.eu.org`). В OBS-оверлее `/overlay` имя `.exe` неизвестного окна скрыто по умолчанию и отображается только при явном параметре `?show_exe=1` *(не включай на стриме, если не хочешь показывать названия неигровых приложений)*. Подробности — в [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -160,7 +160,7 @@ py run.py serve           # добавь --mock для просмотра без
 - **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — байтовая спецификация HID-протокола USB/BT
 - **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — архитектура проекта и планы развития
 - **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — обзор экосистемы и сравнение с альтернативами
-- **[CHANGELOG.md](CHANGELOG.md)** — история изменений всех релизов (`v0.2.0-beta` → `v0.8.3`)
+- **[CHANGELOG.md](CHANGELOG.md)** — история изменений всех релизов (`v0.2.0-beta` → `v0.8.4`)
 - **[SECURITY.md](SECURITY.md)** — политика безопасности, гарантии Zero-Flash / античитов и приватный репорт уязвимостей
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — руководство для контрибьюторов *(на английском)*
 

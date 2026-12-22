@@ -3,76 +3,55 @@
 from __future__ import annotations
 
 import contextlib
-import json
+import functools
+import pathlib
 import threading
 import time
 import weakref
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any
 
 from dualsense_bridge import __version__
-from dualsense_bridge.core._runtime import _fs_guard as _fg
+from dualsense_bridge.core._runtime import _backup_journal as _bj
 from dualsense_bridge.core._runtime._easy_prefs import (
-    _VALID_PRESETS,
+    _extract_desktop_prefs,
     _extract_valid_exes,
     _extract_valid_ids,
-    _sanitize_exe_name,
-    _sanitize_id,
 )
 from dualsense_bridge.core._runtime._pro_settings import (
     PRO_SUBSYSTEM_KEYS,
+    SETTINGS_SCHEMA_VERSION,
     apply_pro_settings_live,
     default_pro_settings_document,
     resolve_engine_settings_store,
     snapshot_engine_pro_settings,
     validate_settings_document,
 )
-from dualsense_bridge.core._runtime._profile_overrides import (
-    sync_effective_profile_overrides,
-)
-from dualsense_bridge.core.catalog_sync import CatalogManager
+from dualsense_bridge.core._runtime._profile_overrides import sync_effective_profile_overrides
+from dualsense_bridge.core.catalog_sync import MAX_CATALOG_JSON_BYTES, CatalogManager
 from dualsense_bridge.core.game_detector import GameCatalogEntry
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, ArbitrationSlot, ProfileConfigModel
-from dualsense_bridge.mods.catalog import ModCatalogEntry
+from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry
 
-BACKUP_SCHEMA_VERSION: int = 1
-BACKUP_KIND: str = "dualsense_bridge_config_backup"
-MAX_BACKUP_BYTES: int = 512 * 1024
+BACKUP_SCHEMA_VERSION: int = _bj.BACKUP_SCHEMA_VERSION
+BACKUP_KIND: str = _bj.BACKUP_KIND
+MAX_BACKUP_BYTES: int = _bj.MAX_BACKUP_BYTES
 MAX_BACKUP_PROFILES: int = 128
 MAX_BACKUP_GAMES: int = 256
 MAX_BACKUP_MODS: int = 256
 
-BackupImportMode = Literal["merge", "replace"]
-
-_ALLOWED_BUNDLE_KEYS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "kind",
-        "app_version",
-        "exported_at",
-        "profiles",
-        "user_games",
-        "user_mods",
-        "easy_prefs",
-        "pro_settings",
-    }
-)
-_PORTABLE_EASY_KEYS: frozenset[str] = frozenset(
-    {
-        "easy_mode",
-        "chords_enabled",
-        "ignored_exes",
-        "direct_hid_yield_games",
-        "force_profile_games",
-        "dismissed_mod_suggestions",
-    }
-)
-_EASY_LIST_KEYS: tuple[str, ...] = (
-    "ignored_exes",
-    "direct_hid_yield_games",
-    "force_profile_games",
-    "dismissed_mod_suggestions",
-)
+BackupImportMode = _bj.BackupImportMode
+_ALLOWED_BUNDLE_KEYS = _bj.ALLOWED_BUNDLE_KEYS
+_PORTABLE_EASY_KEYS = _bj.PORTABLE_EASY_KEYS
+_EASY_LIST_KEYS = _bj.EASY_LIST_KEYS
+_FORBIDDEN_BACKUP_TOKENS = _bj.FORBIDDEN_BACKUP_TOKENS
+_check_bundle_size_and_keys = _bj.check_bundle_size_and_keys
+_validate_easy_mode_dict = _bj.validate_easy_mode_dict
+_validate_desktop_prefs_dict = _bj.validate_desktop_prefs_dict
+_resolve_effective_desktop_prefs = _bj.resolve_effective_desktop_prefs
+_validate_easy_prefs = _bj.validate_easy_prefs
+_diff_id_sets = _bj.diff_id_sets
+_default_desktop_prefs = _bj.default_desktop_prefs
 _ENGINE_LOCKS_GUARD = threading.Lock()
 _ENGINE_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
 _FALLBACK_BACKUP_LOCK = threading.RLock()
@@ -88,39 +67,6 @@ def _engine_backup_lock(engine: Any) -> threading.RLock:
             return lock
         except TypeError:
             return _FALLBACK_BACKUP_LOCK
-_FORBIDDEN_BACKUP_TOKENS: tuple[str, ...] = (
-    "user_scan_dirs",
-    "nexus_api_key",
-    "api_key",
-    "mac_address",
-    "serial",
-    "csrf_token",
-)
-
-
-def _check_bundle_size_and_keys(raw: Mapping[str, Any]) -> None:
-    if not isinstance(raw, Mapping):
-        raise ValueError("Backup bundle must be a JSON object")
-    for key in raw:
-        if not isinstance(key, str):
-            raise ValueError("Backup bundle keys must be strings")
-        low = key.strip().lower()
-        if any(tok in low for tok in _FORBIDDEN_BACKUP_TOKENS):
-            raise ValueError(f"Forbidden key in backup bundle: {key!r}")
-    unknown = sorted(set(raw.keys()) - _ALLOWED_BUNDLE_KEYS)
-    if unknown:
-        raise ValueError(f"Unknown keys in backup bundle: {', '.join(unknown)}")
-    encoded = json.dumps(raw, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
-        "utf-8"
-    )
-    if len(encoded) > MAX_BACKUP_BYTES:
-        raise ValueError(f"Backup bundle exceeds {MAX_BACKUP_BYTES}-byte safety cap")
-    _fg.check_json_depth(dict(raw), max_depth=16)
-    ver = raw.get("schema_version")
-    if type(ver) is not int or ver != BACKUP_SCHEMA_VERSION:
-        raise ValueError(f"Unsupported backup schema_version: {ver!r}")
-    if raw.get("kind") != BACKUP_KIND:
-        raise ValueError(f"Invalid backup bundle kind: {raw.get('kind')!r}")
 
 
 def _validate_profiles_list(raw: object) -> list[ProfileConfigModel]:
@@ -172,6 +118,8 @@ def _validate_mods_list(raw: object) -> list[ModCatalogEntry]:
         if not isinstance(item, Mapping):
             raise ValueError("Each user_mods entry must be a JSON object")
         entry = ModCatalogEntry.model_validate(dict(item))
+        if entry.trust == "verified":
+            raise ValueError(f"User mod {entry.id!r} cannot claim curated trust='verified'")
         folded = entry.id.casefold()
         if folded in seen:
             raise ValueError(f"Duplicate user_mods id in backup: {entry.id!r}")
@@ -180,90 +128,55 @@ def _validate_mods_list(raw: object) -> list[ModCatalogEntry]:
     return out
 
 
-def _validate_easy_mode_dict(raw: object) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise ValueError("easy_prefs.easy_mode must be an object or null")
-    allowed = {
-        "preset",
-        "trigger_strength_pct",
-        "haptics_strength_pct",
-        "auto_adapt",
-        "prev_eco_throttle",
-        "prev_pg_enabled",
-    }
-    if unknown := sorted(set(raw.keys()) - allowed):
-        raise ValueError(f"Unknown easy_mode keys: {', '.join(unknown)}")
-    preset = str(raw.get("preset", "")).strip().lower()
-    if preset not in _VALID_PRESETS:
-        raise ValueError(f"Invalid easy_mode.preset: {preset!r}")
-    trig, hap = raw.get("trigger_strength_pct", 80), raw.get("haptics_strength_pct", 80)
-    adapt = raw.get("auto_adapt", True)
-    if isinstance(trig, bool) or not isinstance(trig, int) or not (0 <= trig <= 100):
-        raise ValueError("Invalid trigger_strength_pct")
-    if isinstance(hap, bool) or not isinstance(hap, int) or not (0 <= hap <= 100):
-        raise ValueError("Invalid haptics_strength_pct")
-    if type(adapt) is not bool:
-        raise ValueError("Invalid auto_adapt")
-    p_eco, p_pg = raw.get("prev_eco_throttle"), raw.get("prev_pg_enabled")
-    if p_eco is not None and type(p_eco) is not bool:
-        raise ValueError("Invalid prev_eco_throttle")
-    if p_pg is not None and type(p_pg) is not bool:
-        raise ValueError("Invalid prev_pg_enabled")
-    return {
-        "preset": preset,
-        "trigger_strength_pct": trig,
-        "haptics_strength_pct": hap,
-        "auto_adapt": adapt,
-        "prev_eco_throttle": p_eco,
-        "prev_pg_enabled": p_pg,
-    }
-
-
-def _validate_easy_prefs(raw: object) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise ValueError("easy_prefs must be a JSON object")
-    if unknown := sorted(set(raw.keys()) - _PORTABLE_EASY_KEYS):
-        raise ValueError(f"Unknown easy_prefs keys: {', '.join(unknown)}")
-    out: dict[str, Any] = {}
-    if "easy_mode" in raw:
-        out["easy_mode"] = _validate_easy_mode_dict(raw["easy_mode"])
-    if "chords_enabled" in raw:
-        val = raw["chords_enabled"]
-        if val is not None and type(val) is not bool:
-            raise ValueError("easy_prefs.chords_enabled must be bool or null")
-        out["chords_enabled"] = val
-    if "ignored_exes" in raw:
-        if not isinstance(raw["ignored_exes"], list) or len(raw["ignored_exes"]) > 128:
-            raise ValueError("easy_prefs.ignored_exes must be a list of <= 128 items")
-        out["ignored_exes"] = sorted({_sanitize_exe_name(x) for x in raw["ignored_exes"]})
-    for list_key in ("direct_hid_yield_games", "force_profile_games", "dismissed_mod_suggestions"):
-        if list_key in raw:
-            vals = raw[list_key]
-            if not isinstance(vals, list) or len(vals) > 256:
-                raise ValueError(f"easy_prefs.{list_key} must be a list of <= 256 items")
-            out[list_key] = sorted({_sanitize_id(x) for x in vals})
-    return out
-
-
-def _diff_id_sets(
-    existing_ids: set[str], incoming_ids: set[str], *, mode: BackupImportMode
-) -> dict[str, list[str]]:
-    added = sorted(incoming_ids - existing_ids)
-    updated = sorted(incoming_ids & existing_ids)
-    removed = sorted(existing_ids - incoming_ids) if mode == "replace" else []
-    return {"added": added, "updated": updated, "removed": removed}
+@functools.lru_cache(maxsize=1)
+def _bundled_mod_ids_by_fold() -> dict[str, str]:
+    return {m.id.casefold(): m.id for m in ModCatalog().list_entries()}
 
 
 class ConfigBackupService:
     """Layer-3 Zero-PII export/import coordinator for portable user configuration."""
 
-    def __init__(self, engine: Any, catalog_manager: CatalogManager | None = None) -> None:
+    def __init__(
+        self, engine: Any, catalog_manager: CatalogManager | None = None, *, tray: Any = None
+    ) -> None:
         self._engine = engine
         self._catalog = catalog_manager
+        self._tray = tray
+        if (jroot := self._resolve_journal_root()) is not None:
+            _bj.recover_pending_backup_journal(jroot)
+
+    def _resolve_journal_root(self) -> pathlib.Path | None:
+        prof_dir = getattr(getattr(self._engine, "_profiles", None), "_dir", None)
+        if isinstance(prof_dir, pathlib.Path):
+            return prof_dir.parent
+        with contextlib.suppress(OSError, ValueError, RuntimeError, AttributeError):
+            return resolve_engine_settings_store(self._engine).path.parent
+        return None
+
+    def _resolve_live_tray(self) -> Any:
+        if self._tray is not None:
+            return self._tray
+        for attr in ("_tray", "tray"):
+            if (cand := getattr(self._engine, attr, None)) is not None:
+                return cand
+        chains = getattr(self._engine, "_auto_chains", None)
+        notifier = getattr(chains, "_tray_notifier", None) if chains is not None else None
+        owner = getattr(notifier, "__self__", None)
+        if owner is not None and callable(getattr(owner, "update_state", None)):
+            return owner
+        return None
+
+    def _refresh_live_tray(self) -> None:
+        tray = self._resolve_live_tray()
+        if tray is None or not getattr(tray, "is_running", False):
+            return
+        upd = getattr(tray, "update_state", None)
+        if not callable(upd):
+            return
+        with contextlib.suppress(OSError, RuntimeError, ValueError, TypeError, AttributeError):
+            from dualsense_bridge.core.win32_tray import build_tray_state
+
+            upd(build_tray_state(self._engine))
 
     def _export_portable_profiles(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -287,27 +200,28 @@ class ConfigBackupService:
 
     def export_bundle(self) -> dict[str, Any]:
         """Export all portable user configuration as versioned Zero-PII JSON."""
-        user_games = (
-            [g.model_dump(mode="json") for g in self._catalog.list_user_games()]
-            if self._catalog is not None
-            else []
-        )
-        user_mods = (
-            [m.model_dump(mode="json") for m in self._catalog.list_user_mods()]
-            if self._catalog is not None
-            else []
-        )
-        return {
-            "schema_version": BACKUP_SCHEMA_VERSION,
-            "kind": BACKUP_KIND,
-            "app_version": __version__,
-            "exported_at": round(time.time(), 3),
-            "profiles": self._export_portable_profiles(),
-            "user_games": user_games,
-            "user_mods": user_mods,
-            "easy_prefs": self._export_easy_prefs(),
-            "pro_settings": snapshot_engine_pro_settings(self._engine),
-        }
+        with _engine_backup_lock(self._engine):
+            user_games = (
+                [g.model_dump(mode="json") for g in self._catalog.list_user_games()]
+                if self._catalog is not None else []
+            )
+            user_mods = (
+                [m.model_dump(mode="json") for m in self._catalog.list_user_mods()]
+                if self._catalog is not None else []
+            )
+            pro_snap = snapshot_engine_pro_settings(self._engine)
+            pro_snap["schema_version"] = SETTINGS_SCHEMA_VERSION
+            return {
+                "schema_version": BACKUP_SCHEMA_VERSION,
+                "kind": BACKUP_KIND,
+                "app_version": __version__,
+                "exported_at": round(time.time(), 3),
+                "profiles": self._export_portable_profiles(),
+                "user_games": user_games,
+                "user_mods": user_mods,
+                "easy_prefs": self._export_easy_prefs(),
+                "pro_settings": pro_snap,
+            }
 
     def _validate_merge_caps(self, easy: dict[str, Any]) -> None:
         store = self._engine.get_easy_prefs_store()
@@ -361,21 +275,49 @@ class ConfigBackupService:
                 "does not exist in resulting profiles"
             )
 
+    def _curated_mod_ids_by_fold(self) -> dict[str, str]:
+        out = dict(_bundled_mod_ids_by_fold())
+        cat = self._catalog
+        if cat is None:
+            return out
+        with getattr(cat, "_lock", contextlib.nullcontext()):
+            for bucket in (getattr(cat, "_bundled_mods", ()), getattr(cat, "_synced_mods", ())):
+                for mod in bucket:
+                    mid = getattr(mod, "id", None)
+                    if isinstance(mid, str) and mid:
+                        out[mid.casefold()] = mid
+        return out
+
+    def _validate_mod_store_collisions(self, mods: list[ModCatalogEntry]) -> None:
+        if not mods:
+            return
+        curated = self._curated_mod_ids_by_fold()
+        for mod in mods:
+            if (cur_id := curated.get(mod.id.casefold())) is not None:
+                raise ValueError(
+                    f"user_mods entry {mod.id!r} cannot override curated bundled/synced mod "
+                    f"{cur_id!r}"
+                )
+
     def _validate_bundle(
         self, raw_bundle: Mapping[str, Any], *, mode: BackupImportMode
     ) -> tuple[
-        list[ProfileConfigModel],
-        list[GameCatalogEntry],
-        list[ModCatalogEntry],
-        dict[str, Any],
-        dict[str, Any],
+        list[ProfileConfigModel], list[GameCatalogEntry], list[ModCatalogEntry],
+        dict[str, Any], dict[str, Any],
     ]:
         _check_bundle_size_and_keys(raw_bundle)
         profs = _validate_profiles_list(raw_bundle.get("profiles", []))
         self._validate_profile_store_collisions(profs, mode=mode)
         games = _validate_games_list(raw_bundle.get("user_games", []))
         mods = _validate_mods_list(raw_bundle.get("user_mods", []))
+        self._validate_mod_store_collisions(mods)
         easy = _validate_easy_prefs(raw_bundle.get("easy_prefs"))
+        if isinstance(dp := easy.get("desktop_prefs"), Mapping):
+            cur_dp = (
+                None if mode == "replace"
+                else self._export_easy_prefs(tolerate_corrupt=True).get("desktop_prefs")
+            )
+            _resolve_effective_desktop_prefs(cur_dp, dp, mode=mode)
         raw_pro = raw_bundle.get("pro_settings")
         if raw_pro is not None and not isinstance(raw_pro, Mapping):
             raise ValueError("pro_settings must be a JSON object")
@@ -398,6 +340,13 @@ class ConfigBackupService:
                 if key in _EASY_LIST_KEYS:
                     if sorted(cur_easy.get(key) or ()) != sorted(easy.get(key) or ()):
                         changed.append(key)
+                elif key == "desktop_prefs":
+                    cur_dp = cur_easy.get("desktop_prefs") or _default_desktop_prefs()
+                    eff_dp = _resolve_effective_desktop_prefs(
+                        cur_dp, easy.get("desktop_prefs"), mode="replace"
+                    )
+                    if cur_dp != eff_dp:
+                        changed.append(key)
                 else:
                     eff = easy.get(key) if easy.get(key) is not None else None
                     if cur_easy.get(key) != eff:
@@ -408,6 +357,12 @@ class ConfigBackupService:
                 cur_set = set(cur_easy.get(key) or ())
                 if not set(val).issubset(cur_set):
                     changed.append(key)
+            elif key == "desktop_prefs":
+                if isinstance(val, Mapping):
+                    cur_dp = cur_easy.get("desktop_prefs") or _default_desktop_prefs()
+                    eff_dp = _resolve_effective_desktop_prefs(cur_dp, val, mode="merge")
+                    if cur_dp != eff_dp:
+                        changed.append(key)
             elif val is not None and cur_easy.get(key) != val:
                 changed.append(key)
         return changed
@@ -442,10 +397,19 @@ class ConfigBackupService:
                 k for k in ("default_profile_id", *PRO_SUBSYSTEM_KEYS)
                 if k in pro and cur_pro.get(k) != pro[k]
             )
+        mod_diff: dict[str, Any] = _diff_id_sets(cur_m, {m.id for m in mods}, mode=mode)
+        mod_diff["incoming_urls"] = [
+            {
+                "id": m.id, "repo": m.repo, "page_url": m.page_url,
+                "release_api_url": m.release_api_url, "trust": m.trust,
+                "pinned_sha256": m.pinned_sha256,
+            }
+            for m in sorted(mods, key=lambda x: x.id)
+        ]
         return {
             "profiles": _diff_id_sets(cur_p, {p.id for p in profs}, mode=mode),
             "user_games": _diff_id_sets(cur_g, {g.id for g in games}, mode=mode),
-            "user_mods": _diff_id_sets(cur_m, {m.id for m in mods}, mode=mode),
+            "user_mods": mod_diff,
             "easy_prefs": {"changed_keys": changed_easy},
             "pro_settings": {"changed_sections": changed_pro},
         }
@@ -589,6 +553,8 @@ class ConfigBackupService:
             ctrl = getattr(self._engine, "_easy_ctrl", None)
             if ctrl is not None and hasattr(ctrl, "reset_local_state_without_haptics"):
                 ctrl.reset_local_state_without_haptics()
+        if "desktop_prefs" in easy or mode == "replace":
+            self._refresh_live_tray()
 
     @staticmethod
     def _merge_easy_list_key(
@@ -631,6 +597,11 @@ class ConfigBackupService:
                 doc["chords_enabled"] = easy["chords_enabled"]
             elif mode == "replace":
                 doc.pop("chords_enabled", None)
+            if isinstance(dp := easy.get("desktop_prefs"), Mapping):
+                cur_dp = _extract_desktop_prefs(doc) if mode == "merge" else None
+                doc["desktop_prefs"] = _resolve_effective_desktop_prefs(cur_dp, dp, mode=mode)
+            elif mode == "replace":
+                doc.pop("desktop_prefs", None)
             for key in _EASY_LIST_KEYS:
                 self._merge_easy_list_key(doc, easy, key, mode)
             store._write_doc_locked(doc, is_corrupt=is_corrupt)
@@ -656,8 +627,7 @@ class ConfigBackupService:
             self._sync_active_profile_locked()
             return {}
         incoming_pro = {k: v for k, v in pro.items() if k != "schema_version"}
-        merged = {**store.load(), **incoming_pro}
-        store.save_snapshot(merged, preserve_extras=True)
+        merged = store.merge_snapshot(pro, preserve_extras=True)
         cur_def = getattr(self._engine, "default_profile_id", None)
         inc_def = incoming_pro.get("default_profile_id")
         def_changed = isinstance(inc_def, str) and inc_def != cur_def
@@ -735,6 +705,16 @@ class ConfigBackupService:
             "haptics_baseline": hap_base,
         }
 
+    def _snapshot_catalog_raw_for_journal(
+        self, *, mode: BackupImportMode
+    ) -> list[tuple[pathlib.Path | None, bytes | None, bool]]:
+        cat_dir = getattr(self._catalog, "_dir", None) if self._catalog is not None else None
+        return _bj.snapshot_catalog_raw_files(
+            cat_dir if isinstance(cat_dir, pathlib.Path) else None,
+            max_bytes=MAX_CATALOG_JSON_BYTES,
+            tolerate_errors=(mode == "replace"),
+        )
+
     def _capture_rollback_state(self, *, mode: BackupImportMode = "merge") -> dict[str, Any]:
         pro_store = resolve_engine_settings_store(self._engine)
         easy_store = self._engine.get_easy_prefs_store()
@@ -755,10 +735,15 @@ class ConfigBackupService:
         for p in self._export_portable_profiles():
             with contextlib.suppress(KeyError):
                 profs.append(self._engine.get_profile(str(p["id"])))
+        prof_store = getattr(self._engine, "_profiles", None)
+        snap_profs_fn = getattr(prof_store, "snapshot_raw_files", None)
+        prof_raw: dict[str, bytes] = snap_profs_fn() if callable(snap_profs_fn) else {}
         return {
             "profs": profs,
+            "prof_raw": prof_raw,
             "games": self._catalog.list_user_games() if self._catalog is not None else [],
             "mods": self._catalog.list_user_mods() if self._catalog is not None else [],
+            "catalog_raw_slots": self._snapshot_catalog_raw_for_journal(mode=mode),
             "pro_live": snapshot_engine_pro_settings(self._engine),
             "pro_files": pro_files,
             "pro_corrupt": pro_corrupt,
@@ -821,10 +806,51 @@ class ConfigBackupService:
                 easy_ctrl.reset_local_state_without_haptics()
         self._restore_manual_lab_slots(snap)
 
+    def _restore_profiles_rollback(self, snap: dict[str, Any]) -> None:
+        profs: list[ProfileConfigModel] = snap["profs"]
+        prof_raw: dict[str, bytes] = snap.get("prof_raw") or {}
+        incoming_ids = {p.id for p in profs}
+        self._prune_replaced_profiles(incoming_ids, preserve_manual_lab=True, flush=False)
+        prof_store = getattr(self._engine, "_profiles", None)
+        restore_raw = getattr(prof_store, "restore_raw_file", None)
+        for prof in profs:
+            raw_bytes = prof_raw.get(prof.id)
+            if isinstance(raw_bytes, bytes) and callable(restore_raw):
+                restore_raw(prof.id, raw_bytes)
+            else:
+                self._engine.save_custom_profile(prof)
+        cur_def = getattr(self._engine, "default_profile_id", None)
+        if isinstance(cur_def, str) and cur_def in incoming_ids:
+            self._refresh_default_slot_in_place(cur_def, flush=False)
+
+    def _begin_replace_journal(
+        self, rb_snap: dict[str, Any], profs: list[ProfileConfigModel]
+    ) -> pathlib.Path | None:
+        jroot = self._resolve_journal_root()
+        if jroot is None:
+            return None
+        prof_dir = getattr(getattr(self._engine, "_profiles", None), "_dir", None)
+        pro_store = resolve_engine_settings_store(self._engine)
+        easy_store = self._engine.get_easy_prefs_store()
+        main_raw, bak_raw = rb_snap["pro_files"]
+        slots: list[tuple[pathlib.Path | None, bytes | None, bool]] = [
+            *rb_snap.get("catalog_raw_slots", ()),
+            (pro_store.path, main_raw, bool(rb_snap.get("pro_corrupt"))),
+            (pro_store._bak_path, bak_raw, bool(rb_snap.get("pro_corrupt"))),
+            (easy_store.path, rb_snap["easy_raw"], bool(rb_snap.get("easy_corrupt"))),
+        ]
+        return _bj.begin_backup_journal(
+            jroot,
+            profiles_dir=prof_dir if isinstance(prof_dir, pathlib.Path) else None,
+            prior_profiles=rb_snap.get("prof_raw") or {},
+            incoming_profile_ids=[p.id for p in profs],
+            single_file_slots=slots,
+        )
+
     def _rollback_apply(self, snap: dict[str, Any]) -> None:
         self._restore_manual_lab_slots(snap)
         with contextlib.suppress(OSError, ValueError, RuntimeError, KeyError):
-            self._apply_profiles(snap["profs"], "replace", preserve_manual_lab=True, flush=False)
+            self._restore_profiles_rollback(snap)
         if self._catalog is not None:
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 self._catalog.import_user_entries(snap["games"], snap["mods"], replace=True)
@@ -845,6 +871,7 @@ class ConfigBackupService:
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 easy_store.restore_raw_bytes(snap["easy_raw"])
         self._restore_live_runtime_rollback(snap)
+        self._refresh_live_tray()
         with contextlib.suppress(OSError, ValueError, RuntimeError):
             self._sync_active_profile_locked()
             if (live_hap := snap.get("live_haptics_cfg")) is not None:
@@ -872,12 +899,14 @@ class ConfigBackupService:
             raise ValueError(f"mode must be 'merge' or 'replace', got {mode!r}")
         if type(dry_run) is not bool:
             raise ValueError(f"dry_run must be bool, got {type(dry_run).__name__}")
-        lock_ctx = _engine_backup_lock(self._engine) if not dry_run else contextlib.nullcontext()
-        with lock_ctx:
+        with _engine_backup_lock(self._engine):
             profs, games, mods, easy, pro = self._validate_bundle(raw_bundle, mode=mode)
             diff = self._build_diff(profs, games, mods, easy, pro, mode=mode)
             if not dry_run:
                 rb_snap = self._capture_rollback_state(mode=mode)
+                journal_path = (
+                    self._begin_replace_journal(rb_snap, profs) if mode == "replace" else None
+                )
                 try:
                     self._apply_profiles(profs, mode)
                     if self._catalog is not None:
@@ -888,18 +917,15 @@ class ConfigBackupService:
                     self._apply_easy_prefs(easy, mode)
                     self._reconcile_post_easy_pro_state(easy, pro, applied_pro, mode)
                 except BaseException:
-                    self._rollback_apply(rb_snap)
+                    try:
+                        self._rollback_apply(rb_snap)
+                    finally:
+                        _bj.clear_backup_journal(journal_path)
                     raise
+                _bj.clear_backup_journal(journal_path)
         return {
-            "mode": mode,
-            "dry_run": dry_run,
-            "applied": not dry_run,
-            "diff": diff,
-            "counts": {
-                "profiles": len(profs),
-                "user_games": len(games),
-                "user_mods": len(mods),
-            },
+            "mode": mode, "dry_run": dry_run, "applied": not dry_run, "diff": diff,
+            "counts": {"profiles": len(profs), "user_games": len(games), "user_mods": len(mods)},
         }
 
 

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
+/* DS5SenseLink v0.8.4 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
 "use strict";
 const $ = (id) => document.getElementById(id);
 const LOOPBACK_MODE_LABELS = {
@@ -518,6 +518,9 @@ function connectWebSocket() {
       window.DSB.csrfToken = null;
       const reqEpoch = wsTelemetryEpoch;
       apiJson("/api/state").then((snap) => { if (wsTelemetryEpoch === reqEpoch) renderSnapshot(snap); }).catch(() => {});
+    }
+    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("dsb:ws-open", { detail: { reconnect: isReconnect } }));
     }
   });
   ws.addEventListener("message", (evt) => {

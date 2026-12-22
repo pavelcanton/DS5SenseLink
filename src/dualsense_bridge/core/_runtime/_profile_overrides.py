@@ -710,6 +710,129 @@ def update_led_effects_preserving_baseline(host: Any, patch: Mapping[str, Any]) 
     return out
 
 
+def hydrate_engine_persisted_state(host: Any, ps_mod: Any) -> None:
+    """Hydrate Pro settings (flush=False) BEFORE Easy Mode prefs to avoid clobbering or early TX."""
+    try:
+        pro_doc = ps_mod.resolve_engine_settings_store(host).load()
+    except (OSError, ValueError, RuntimeError):
+        pro_doc = {}
+    if pro_doc:
+        ps_mod.apply_pro_settings_live(host, pro_doc, flush=False)
+    else:
+        host._restore_default_profile_haptics_dsp()
+    from dualsense_bridge.core._runtime._easy_prefs import hydrate_engine_prefs
+    hydrate_engine_prefs(host, flush=False, skip_pro_sections=frozenset(pro_doc))
+
+
+def poll_easy_pending_no_flush(host: Any, *, now: float | None = None) -> bool:
+    """Poll EasyPresetController pending trigger release without flushing or blocking."""
+    easy_ctrl = getattr(host, "_easy_ctrl", None)
+    if easy_ctrl is not None and callable(
+        poll_rel := getattr(easy_ctrl, "poll_pending_release", None)
+    ):
+        try:
+            return bool(poll_rel(now=now, flush=False, nonblocking_op=True))
+        except TypeError:
+            try:
+                return bool(poll_rel(now=now, flush=False))
+            except TypeError:
+                return bool(poll_rel(now=now))
+    return False
+
+
+def _prepare_engine_flush_locked(
+    host: Any, clean_now: float | None
+) -> tuple[Any, Any, OutputCommand, OutputCommand] | None:
+    if host._flush_blocked(clean_now):
+        return None
+    tx = host._transport
+    resolved = host._arbiter.resolve(now=clean_now)
+    host._audio.a2t_hold.sync_gate(
+        resolved.active_layers, l2=host._latest_input.l2, r2=host._latest_input.r2,
+        yield_active=host._policy.yield_active)
+    eff_cmd = host._apply_output_overlays(
+        resolved.command, active_source=resolved.active_source)
+    wire_cmd = (
+        replace(eff_cmd, enable_rumble=True)
+        if host._needs_stop_rumble_locked(eff_cmd) else eff_cmd
+    )
+    return tx, resolved, eff_cmd, wire_cmd
+
+
+def _commit_engine_flush_locked(
+    host: Any, tx: Any, resolved: Any, eff_cmd: OutputCommand, wire_cmd: OutputCommand,
+    raw: bytes, *, note: str, record: bool, clean_now: float | None,
+) -> None:
+    if host._transport is not tx:
+        return
+    unlatched = host._fw2.on_output_flushed(wire_cmd)
+    host._last_raw_tx, host._tx_count = raw, host._tx_count + 1
+    host._last_sent_command = (
+        replace(eff_cmd, motor_power_reduction=resolved.command.motor_power_reduction)
+        if unlatched else eff_cmd
+    )
+    host._motors_active = wire_cmd.motor_left > 0 or wire_cmd.motor_right > 0
+    host._record_fw3_flush_wiretap(resolved, wire_cmd, raw, note=note, now=clean_now)
+    if record and host._recorder.is_recording:
+        host._recorder.capture(wire_cmd, note=note or resolved.active_source, now=clean_now)
+
+
+def flush_engine_output(
+    host: Any, *, clean_now: float | None, note: str, record: bool
+) -> bytes:
+    """Resolve arbitration layers, send wire report under _wire_io_lock (off _flush_lock)."""
+    if host._flush_blocked(clean_now):
+        return b""
+    poll_easy_pending_no_flush(host, now=clean_now)
+    with host._wire_io_lock:
+        with host._flush_lock:
+            prep = _prepare_engine_flush_locked(host, clean_now)
+        if prep is None:
+            return b""
+        tx, resolved, eff_cmd, wire_cmd = prep
+        raw: bytes = tx.send_output(wire_cmd)
+        with host._flush_lock:
+            _commit_engine_flush_locked(
+                host, tx, resolved, eff_cmd, wire_cmd, raw,
+                note=note, record=record, clean_now=clean_now)
+        return raw
+
+
+def panic_reset_engine(host: Any, *, flush: bool = True) -> dict[str, Any]:
+    """Atomically disarm MOD_UDP/TELEMETRY/A2T, Easy pending swaps, triggers & live haptics."""
+    easy_cleared = False
+    if (ec := getattr(host, "_easy_ctrl", None)) is not None and callable(
+        cancel := getattr(ec, "cancel_pending_disarm", None)
+    ):
+        easy_cleared = bool(cancel())
+    host._audio.cancel_active_burst()
+    live_st = host.stop_live_haptics()
+    off_trigger = TriggerEffect(mode="off")
+    disarm_cmd = OutputCommand(
+        left_trigger=off_trigger, right_trigger=off_trigger,
+        motor_left=0, motor_right=0, enable_rumble=False, preserve_audio_haptics=True,
+    )
+    with host._policy.lock, host._manual_lock:
+        host._replay_gen += 1
+        host._arbiter.clear_layer("MOD_UDP")
+        host._arbiter.clear_layer("TELEMETRY")
+        host._arbiter.clear_layer("AUDIO_TRIGGER")
+        host._audio._audio_trigger.clear_active()
+        host._audio.a2t_hold.clear()
+        host._reactive_triggers.reset()
+        host._fw3.reset_trigger_detents()
+        host._arbiter.set_layer("MANUAL_LAB", disarm_cmd, label="panic_reset")
+    raw = host._flush_output_safe(note="panic_reset") if flush else b""
+    return {
+        "disarmed": True,
+        "cleared_layers": ["MOD_UDP", "TELEMETRY", "AUDIO_TRIGGER"],
+        "easy_pending_cleared": easy_cleared,
+        "live_haptics_running": bool(live_st.running),
+        "wire_hex": raw.hex(),
+        "yield_active": bool(host._policy.yield_active),
+    }
+
+
 __all__ = [
     "HapticsDspOverrideModel",
     "ReactiveTriggersOverrideModel",
@@ -720,8 +843,12 @@ __all__ = [
     "clear_manual_layer",
     "disarm_and_close_host_transport",
     "evaluate_physical_wake_recovery",
+    "flush_engine_output",
     "handle_physical_disconnect_locked",
+    "hydrate_engine_persisted_state",
     "maybe_run_bt_wake_followup",
+    "panic_reset_engine",
+    "poll_easy_pending_no_flush",
     "replay_engine_recording",
     "resolve_effective_profile_id",
     "run_teardown_steps_ordered",

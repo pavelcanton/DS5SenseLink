@@ -39,6 +39,7 @@ _LOAD_LIBRARY_SEARCH_SYSTEM32: int = 0x00000800
 _FILE_NAME_NORMALIZED: int = 0x0
 _MAX_FINAL_PATH_CHARS: int = 32_768
 _GET_FINAL_PATH_FN: Callable[..., int] | None = None
+_GET_LONG_PATH_FN: Callable[..., int] | None = None
 
 _UNICODE_LINE_BREAK_RE = re.compile(r"[\x85\u2028\u2029]+")
 _CTRL_CHARS_RE = re.compile(
@@ -114,21 +115,9 @@ _SQ_JSON_OPEN_RE = re.compile(r"[ \t]*[\[{]")
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {
-        "con",
-        "prn",
-        "aux",
-        "nul",
-        "conin$",
-        "conout$",
-        "clock$",
-        *(f"com{i}" for i in range(10)),
-        *(f"lpt{i}" for i in range(10)),
-        "com\u00b9",
-        "com\u00b2",
-        "com\u00b3",
-        "lpt\u00b9",
-        "lpt\u00b2",
-        "lpt\u00b3",
+        "con", "prn", "aux", "nul", "conin$", "conout$", "clock$",
+        *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10)),
+        "com\u00b9", "com\u00b2", "com\u00b3", "lpt\u00b9", "lpt\u00b2", "lpt\u00b3",
     }
 )
 _MISSING_MANIFEST: object = object()
@@ -260,6 +249,39 @@ def _get_win32_final_path_fn() -> Callable[..., int]:
     return _GET_FINAL_PATH_FN
 
 
+def _get_win32_long_path_fn() -> Callable[..., int]:
+    global _GET_LONG_PATH_FN
+    if _GET_LONG_PATH_FN is None:
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            raise OSError("WinDLL unavailable on this platform")
+        kernel32: Any = win_dll(
+            "kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+        )
+        fn: Any = kernel32.GetLongPathNameW
+        fn.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        fn.restype = ctypes.c_uint32
+        _GET_LONG_PATH_FN = fn
+    return _GET_LONG_PATH_FN
+
+
+def _to_win32_long_path(path_str: str) -> str:
+    try:
+        get_long = _get_win32_long_path_fn()
+    except OSError:
+        return path_str
+    buf = ctypes.create_unicode_buffer(max(512, len(path_str) + 256))
+    needed = int(get_long(path_str, buf, len(buf)))
+    if 0 < needed < len(buf):
+        return buf.value
+    if len(buf) <= needed <= _MAX_FINAL_PATH_CHARS:
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        needed = int(get_long(path_str, buf, len(buf)))
+        if 0 < needed < len(buf):
+            return buf.value
+    return path_str
+
+
 def _verify_open_handle_path(fd: int, expected_path: pathlib.Path) -> None:
     """Verify an open file descriptor's OS canonical path matches expected_path (TOCTOU guard)."""
     if os.name != "nt" or sys.platform != "win32":
@@ -297,7 +319,7 @@ def _verify_open_handle_path(fd: int, expected_path: pathlib.Path) -> None:
             )
 
     actual_norm = os.path.normcase(os.path.normpath(_strip_win32_extended_prefix(buf.value)))
-    expected_abs = os.path.abspath(str(expected_path))
+    expected_abs = _to_win32_long_path(os.path.abspath(str(expected_path)))
     expected_norm = os.path.normcase(
         os.path.normpath(_strip_win32_extended_prefix(expected_abs))
     )
@@ -397,14 +419,7 @@ def _parse_finite_json_float(token: str) -> float:
     return val
 
 
-def read_bounded_json_file(
-    path: pathlib.Path,
-    *,
-    max_bytes: int = MAX_MANIFEST_BYTES,
-    label: str = "JSON manifest",
-) -> Any:
-    """Safely read and parse a bounded, non-symlink UTF-8 JSON file (handle-verified)."""
-    _reject_unsafe_win32_path(path, label=label)
+def _read_bounded_once(path: pathlib.Path, *, max_bytes: int, label: str) -> bytes:
     if _check_symlink_or_junction(path) or _has_symlink_or_junction_ancestor(path):
         raise ValueError(f"Refusing to read symlink/junction {label}")
     with path.open("rb") as fh:
@@ -418,6 +433,30 @@ def read_bounded_json_file(
         raw = fh.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError(f"Oversized {label}: exceeds {max_bytes} bytes")
+    return raw
+
+
+def read_bounded_json_file(
+    path: pathlib.Path,
+    *,
+    max_bytes: int = MAX_MANIFEST_BYTES,
+    label: str = "JSON manifest",
+) -> Any:
+    """Safely read and parse a bounded, non-symlink UTF-8 JSON file (handle-verified)."""
+    import time
+
+    _reject_unsafe_win32_path(path, label=label)
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            raw = _read_bounded_once(path, max_bytes=max_bytes, label=label)
+            break
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerr in _RETRYABLE_WINERRORS):
+                raise
+            time.sleep(delay)
+    else:
+        raw = _read_bounded_once(path, max_bytes=max_bytes, label=label)
     try:
         parsed = json.loads(
             raw.decode("utf-8-sig", errors="strict"),
@@ -948,27 +987,12 @@ def stage_artifact_commit_atomic(
 
 
 __all__ = [
-    "MAX_MANIFEST_BYTES",
-    "_FILE_ATTRIBUTE_REPARSE_POINT",
-    "_FILE_NAME_NORMALIZED",
-    "_IO_REPARSE_TAG_MOUNT_POINT",
-    "_LOAD_LIBRARY_SEARCH_SYSTEM32",
-    "_MAX_FINAL_PATH_CHARS",
-    "_REPARSE_TAG_NAME_SURROGATE_BIT",
-    "_get_win32_final_path_fn",
-    "_has_symlink_or_junction_ancestor",
-    "_is_junction_path",
-    "_is_symlink_or_junction",
-    "_lstat_reparse_state",
-    "_make_writable",
-    "_parse_finite_json_float",
-    "_reject_json_constant",
-    "_strip_win32_extended_prefix",
-    "_verify_open_handle_path",
-    "atomic_write_bytes",
-    "atomic_write_json",
-    "read_bounded_json_file",
-    "scrub_url_secrets",
-    "scrub_windows_paths",
-    "stage_artifact_commit_atomic",
+    "MAX_MANIFEST_BYTES", "_FILE_ATTRIBUTE_REPARSE_POINT", "_FILE_NAME_NORMALIZED",
+    "_IO_REPARSE_TAG_MOUNT_POINT", "_LOAD_LIBRARY_SEARCH_SYSTEM32", "_MAX_FINAL_PATH_CHARS",
+    "_REPARSE_TAG_NAME_SURROGATE_BIT", "_get_win32_final_path_fn",
+    "_has_symlink_or_junction_ancestor", "_is_junction_path", "_is_symlink_or_junction",
+    "_lstat_reparse_state", "_make_writable", "_parse_finite_json_float",
+    "_reject_json_constant", "_strip_win32_extended_prefix", "_verify_open_handle_path",
+    "atomic_write_bytes", "atomic_write_json", "read_bounded_json_file",
+    "scrub_url_secrets", "scrub_windows_paths", "stage_artifact_commit_atomic",
 ]

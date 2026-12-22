@@ -421,6 +421,25 @@ def assert_safe_cpython_runtime(
     return ver
 
 
+def write_release_legal_notices(
+    dist_dir: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Write companion LICENSE, NOTICE, and THIRD_PARTY_LICENSES.txt files alongside built .exe."""
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from dualsense_bridge.legal import write_legal_bundle
+
+    if _has_symlink_or_junction_component(dist_dir):
+        raise ValueError(f"Refusing symlink or junction release dir: {_display_path(dist_dir)}")
+    project_license = REPO_ROOT / "LICENSE"
+    if _has_symlink_or_junction_component(project_license) or not project_license.is_file():
+        raise FileNotFoundError(
+            f"Project LICENSE missing or unsafe: {_display_path(project_license)}"
+        )
+    return write_legal_bundle(dist_dir, project_license=project_license)
+
+
 def build_executable(
     *,
     onedir: bool = False,
@@ -462,6 +481,13 @@ def build_executable(
     )
     if not exe_path.is_file():
         raise FileNotFoundError(f"Expected built executable not found: {_display_path(exe_path)}")
+
+    lic_out, notice_out, tpl_out = write_release_legal_notices(exe_path.parent)
+    print(
+        f"[build] Wrote companion release legal notices: "
+        f"{_display_path(lic_out)}, {_display_path(notice_out)}, {_display_path(tpl_out)}",
+        flush=True,
+    )
 
     size_bytes = exe_path.stat().st_size
     digest = compute_sha256(exe_path)
@@ -834,13 +860,16 @@ def _request_http_shutdown(base_url: str) -> None:
     if port is None or port == _RUDESKTOP_PORT:
         return
     origin = f"http://{host}:{port}"
-    with contextlib.suppress(OSError, http.client.HTTPException, ValueError):
+    with contextlib.suppress(
+        OSError, http.client.HTTPException, ValueError, AttributeError, TypeError
+    ):
         conn = http.client.HTTPConnection(host, port, timeout=2.0)
         try:
             conn.request("GET", "/api/state", headers={"Origin": origin, "Connection": "close"})
             resp = conn.getresponse()
             doc = json.loads(resp.read(262_144).decode("utf-8"))
-            token = doc.get("data", {}).get("csrf_token", "") if isinstance(doc, dict) else ""
+            data = doc.get("data") if isinstance(doc, dict) else None
+            token = data.get("csrf_token", "") if isinstance(data, dict) else ""
         finally:
             conn.close()
         if not isinstance(token, str) or not token:

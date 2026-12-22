@@ -416,7 +416,8 @@ def _smart_mods_for(
 def _game_yield_flags(gid: str, pt_mode: str, mods: list[_ObjDict], y_set: set[str]) -> _ObjDict:
     rec = pt_mode == "direct_hid_mod_yield" or any(
         m.get("bridge_mode") == "direct_hid_yield" for m in mods)
-    return {"direct_hid_yield_enabled": gid in y_set, "recommends_direct_hid_yield": rec}
+    return {"direct_hid_yield_enabled": gid.strip().casefold() in y_set,
+            "recommends_direct_hid_yield": rec}
 def _manual_user_game_row(
     row: Mapping[str, object], mods: list[_ObjDict], y_set: set[str]
 ) -> _ObjDict:
@@ -443,7 +444,7 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
     staged_ids = {str(r["mod_id"]) for r in dl.list_staged() if r.get("mod_id")}
     arb = engine.get_snapshot().get("arbitration", {})
     y_games = arb.get("direct_hid_yield_games", []) if isinstance(arb, Mapping) else []
-    y_set = {str(x) for x in y_games}
+    y_set = {str(x).strip().casefold() for x in y_games if str(x).strip()}
     hmap = {s.mod_id: s for s in inst.verify_installed_health(
         catalog=cat, direct_hid_yield_games=y_games, dsx_udp_running=dsx_is_running(app))}
     user_rows = [r for r in mgr.list_games_dicts() if r.get("source") == "user" and r.get("id")]

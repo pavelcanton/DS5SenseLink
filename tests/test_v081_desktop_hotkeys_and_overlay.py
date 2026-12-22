@@ -472,7 +472,7 @@ def test_tray_callbacks_and_build_tray_state_desktop_prefs(
 def test_manifest_and_desktop_prefs_api_with_live_tray_sync(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert __version__ == "0.8.3"
+    assert __version__ == "0.8.4"
     engine, app = _make_app(tmp_path, monkeypatch)
 
     class _RecordingTrayBackend(NullTrayBackend):
@@ -801,18 +801,11 @@ docListeners.keydown({
 });
 assert.strictEqual(prevented, true);
 assert.strictEqual(stopped, true);
-assert.strictEqual(apiCalls.length, 3);
+// BUG-018: atomic /api/panic-reset (falls back to 3 legacy calls only on 404/empty)
+assert.strictEqual(apiCalls.length, 1);
 assert.strictEqual(
   JSON.stringify(apiCalls[0]),
-  JSON.stringify(["/api/triggers", "POST", { side: "left", trigger: { mode: "off" } }])
-);
-assert.strictEqual(
-  JSON.stringify(apiCalls[1]),
-  JSON.stringify(["/api/triggers", "POST", { side: "right", trigger: { mode: "off" } }])
-);
-assert.strictEqual(
-  JSON.stringify(apiCalls[2]),
-  JSON.stringify(["/api/output", "POST", { motor_left: 0, motor_right: 0 }])
+  JSON.stringify(["/api/panic-reset", "POST", {}])
 );
 
 // C) ru_errors.js translates every new v0.8.1 RU string cleanly to English

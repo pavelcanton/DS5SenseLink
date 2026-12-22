@@ -226,6 +226,34 @@ def verify_orphan_backup_affinity_locked(
             )
 
 
+def _read_prior_planned_created(
+    safe_id: str,
+    target_root: pathlib.Path,
+    preserved: dict[str, pathlib.Path],
+    pending_path: pathlib.Path,
+    read_manifest_fn: Callable[[pathlib.Path, str], dict[str, object]],
+    *,
+    max_files: int = 1024,
+) -> dict[str, pathlib.Path]:
+    """Read validated prior planned_created_files from pending_install.json (excl. preserved)."""
+    if not pending_path.is_file():
+        return {}
+    prev_data = read_manifest_fn(pending_path, f"pending install marker for {safe_id!r}")
+    raw_prev = prev_data.get("planned_created_files", [])
+    if not isinstance(raw_prev, list) or len(raw_prev) > max_files:
+        return {}
+    prior: dict[str, pathlib.Path] = {}
+    for raw_rel in raw_prev:
+        if not isinstance(raw_rel, str):
+            continue
+        rel = _validate_zip_member_relpath(raw_rel, target_root)
+        fold = rel.as_posix().casefold()
+        if fold in preserved:
+            continue
+        prior[fold] = rel
+    return prior
+
+
 def _compute_planned_created_files(
     safe_id: str,
     target_root: pathlib.Path,
@@ -254,6 +282,22 @@ def _compute_planned_created_files(
     return planned_created
 
 
+def _merge_pending_created_marker(
+    planned_created: Sequence[str],
+    prior_created: dict[str, pathlib.Path],
+    target_root: pathlib.Path,
+    is_sym: Callable[[pathlib.Path], bool],
+) -> list[str]:
+    planned_folds = {p.casefold() for p in planned_created}
+    pending = list(planned_created)
+    for fold, rel in prior_created.items():
+        if fold not in planned_folds:
+            cand = _resolve_within_root(target_root, rel, "Pending created check")
+            if not is_sym(cand) and cand.exists():
+                pending.append(rel.as_posix())
+    return pending
+
+
 def prepare_install_backup_dir_locked(
     safe_id: str, target_root: pathlib.Path, zip_fh: BinaryIO, backup_dir: pathlib.Path,
     backup_files_dir: pathlib.Path, manifest_path: pathlib.Path, *, max_uncompressed_bytes: int,
@@ -262,7 +306,7 @@ def prepare_install_backup_dir_locked(
     is_sym: Callable[[pathlib.Path], bool], rmtree_fn: Callable[[pathlib.Path], None],
     write_json: Callable[[pathlib.Path, dict[str, Any]], None],
     read_manifest_fn: Callable[[pathlib.Path, str], dict[str, object]],
-) -> tuple[dict[str, pathlib.Path], pathlib.Path]:
+) -> tuple[dict[str, pathlib.Path], pathlib.Path, dict[str, pathlib.Path]]:
     """Validate backup_dir affinity & persist pending_install.json prior to ZIP extraction."""
     pending_path = backup_dir / "pending_install.json"
     if is_sym(manifest_path) or is_sym(backup_files_dir) or is_sym(pending_path):
@@ -273,16 +317,22 @@ def prepare_install_backup_dir_locked(
         members = inspect_fn(zf, target_root, max_uncompressed_bytes=max_uncompressed_bytes)
     zip_fh.seek(0)
     planned_files = [rel.as_posix() for _info, rel in members]
-    zip_folds = {p.casefold() for p in planned_files}
     preserved: dict[str, pathlib.Path] = {}
+    prior_created: dict[str, pathlib.Path] = {}
     if backup_dir.exists():
         preserved = collect_preserved_fn(backup_files_dir, target_root)
         verify_orphan_backup_affinity_locked(
-            safe_id, target_root, backup_dir, preserved, zip_folds,
+            safe_id, target_root, backup_dir, preserved, {p.casefold() for p in planned_files},
             is_sym=is_sym, read_manifest_fn=read_manifest_fn,
+        )
+        prior_created = _read_prior_planned_created(
+            safe_id, target_root, preserved, pending_path, read_manifest_fn
         )
     planned_created = _compute_planned_created_files(
         safe_id, target_root, members, preserved, pending_path, read_manifest_fn
+    )
+    pending_created = _merge_pending_created_marker(
+        planned_created, prior_created, target_root, is_sym
     )
     if backup_dir.exists() and not preserved:
         rmtree_fn(backup_dir)
@@ -290,13 +340,11 @@ def prepare_install_backup_dir_locked(
     write_json(
         pending_path,
         {
-            "mod_id": safe_id,
-            "target_dir": str(target_root),
-            "planned_files": planned_files,
-            "planned_created_files": planned_created,
+            "mod_id": safe_id, "target_dir": str(target_root),
+            "planned_files": planned_files, "planned_created_files": pending_created,
         },
     )
-    return preserved, pending_path
+    return preserved, pending_path, prior_created
 
 
 def manifest_order_key(data: dict[str, object], fallback_id: str) -> tuple[int, float, str]:
@@ -353,7 +401,7 @@ def safe_resolve_manifest_target_dir(raw_target: object) -> pathlib.Path | None:
     if ":" in after_drive or any(ch in _WIN_ILLEGAL_ZIP_CHARS for ch in after_drive):
         return None
     raw_path = pathlib.Path(stripped)
-    if not raw_path.is_absolute():
+    if not raw_path.is_absolute() or _is_symlink_or_junction(raw_path):
         return None
     try:
         resolved = raw_path.resolve()

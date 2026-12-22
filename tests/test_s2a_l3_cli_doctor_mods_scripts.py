@@ -1848,8 +1848,9 @@ def test_proto_004_dsx_trigger_threshold_preserves_adaptive_trigger_effect() -> 
             }
         ).encode("utf-8")
         res = _dsx_codec.process_dsx_packet(pkt, eng)
-        assert res.applied_count == 2
-        assert res.errors == ()
+        # PROTO-002: Type 4 TriggerThreshold reports unsupported no-op without applied_count
+        assert res.applied_count == 1
+        assert len(res.errors) == 1 and "threshold" in res.errors[0].lower()
         left_trig = eng.get_snapshot()["output"]["left_trigger"]
         assert left_trig["mode"] == "bow"
         assert left_trig["position"] == 1
@@ -1860,8 +1861,8 @@ def test_proto_004_dsx_trigger_threshold_preserves_adaptive_trigger_effect() -> 
         # Standalone TriggerThreshold=0 on Right MUST NOT apply constant resistance
         pkt2 = json.dumps({"instructions": [{"type": 4, "parameters": [0, 2, 0]}]}).encode("utf-8")
         res2 = _dsx_codec.process_dsx_packet(pkt2, eng)
-        assert res2.applied_count == 1
-        assert res2.errors == ()
+        assert res2.applied_count == 0
+        assert len(res2.errors) == 1 and "threshold" in res2.errors[0].lower()
         right_trig = eng.get_snapshot()["output"]["right_trigger"]
         assert right_trig["mode"] == "off"
 

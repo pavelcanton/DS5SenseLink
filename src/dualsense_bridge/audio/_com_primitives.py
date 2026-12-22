@@ -10,6 +10,7 @@ import math
 import re
 import sys
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -27,37 +28,19 @@ AUDCLNT_E_ENDPOINT_CREATE_FAILED: int = 0x8889000F
 AUDCLNT_E_SERVICE_NOT_RUNNING: int = 0x88890010
 AUDCLNT_E_RESOURCES_INVALIDATED: int = 0x88890026
 E_NOTFOUND: int = 0x80070490
-_INVALIDATED_HRESULTS: frozenset[int] = frozenset(
-    {
-        AUDCLNT_E_DEVICE_INVALIDATED,
-        AUDCLNT_E_ENDPOINT_CREATE_FAILED,
-        AUDCLNT_E_SERVICE_NOT_RUNNING,
-        AUDCLNT_E_RESOURCES_INVALIDATED,
-        E_NOTFOUND,
-    }
-)
+_INVALIDATED_HRESULTS: frozenset[int] = frozenset({
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_E_RESOURCES_INVALIDATED, E_NOTFOUND,
+})
 _RECOVERABLE_WIN32_ERRORS: frozenset[int] = frozenset(
     {6, 21, 22, 31, 55, 121, 258, 433, 995, 1117, 1167}
 )
 _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
-    "88890004",
-    "8889000f",
-    "88890010",
-    "88890026",
-    "80070490",
-    "no active dualsense wasapi render endpoint",
-    "win32 error 6",
-    "win32 error 21",
-    "win32 error 22",
-    "win32 error 31",
-    "win32 error 55",
-    "win32 error 121",
-    "win32 error 258",
-    "win32 error 433",
-    "win32 error 995",
-    "win32 error 1117",
-    "win32 error 1167",
-    "hid device is not open",
+    "88890004", "8889000f", "88890010", "88890026", "80070490",
+    "no active dualsense wasapi render endpoint", "hid device is not open",
+    "win32 error 6", "win32 error 21", "win32 error 22", "win32 error 31",
+    "win32 error 55", "win32 error 121", "win32 error 258", "win32 error 433",
+    "win32 error 995", "win32 error 1117", "win32 error 1167",
 )
 _RECOVERABLE_ERROR_RE = re.compile(
     r"(?<![0-9a-f])(?:0x)?(?:88890004|8889000f|88890010|88890026|80070490)(?![0-9a-f])"
@@ -92,7 +75,7 @@ _AUDIO_DIR_SEG = (
 _AUDIO_NO_DOT = r"[^\s\\/\"',;:|<>?*().]+"
 _AUDIO_EXT_LEAF = (
     rf"(?:{_AUDIO_NO_DOT}[ \t]+){{0,5}}(?:{_AUDIO_SEG_CH}+|{_AUDIO_PAR_TOK})"
-    rf"(?:[ \t]*{_AUDIO_PAR_TOK})?\.[A-Za-z0-9]{{1,8}}"
+    rf"(?:[ \t]*{_AUDIO_PAR_TOK})?\.[A-Za-z0-9]{{1,8}}(?![A-Za-z0-9_{{}}])"
 )
 _AUDIO_PATH_RE = re.compile(
     rf"(?<![A-Za-z0-9]){_AUDIO_PATH_PREFIX}(?:{_AUDIO_DIR_SEG})*(?:{_AUDIO_EXT_LEAF}|{_AUDIO_SEG_CH}*)",
@@ -112,32 +95,18 @@ _AUDIO_WASAPI_GUID_RE = re.compile(
     re.IGNORECASE,
 )
 
-COINIT_MULTITHREADED = 0x0
-CLSCTX_ALL = 0x17
-E_RENDER = 0
-E_CAPTURE = 1
-E_CONSOLE = 0
-E_COMMUNICATIONS = 2
-DEVICE_STATE_ACTIVE = 0x00000001
-STGM_READ = 0x00000000
-
-AUDCLNT_SHAREMODE_SHARED = 0
+COINIT_MULTITHREADED, CLSCTX_ALL = 0x0, 0x17
+E_RENDER, E_CAPTURE, E_CONSOLE, E_COMMUNICATIONS = 0, 1, 0, 2
+DEVICE_STATE_ACTIVE, STGM_READ, AUDCLNT_SHAREMODE_SHARED = 0x00000001, 0x00000000, 0
 AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
 AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 WASAPI_LOOPBACK_CAPTURE_FLAGS = 0x88060000
-WASAPI_RENDER_FLAGS = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-WASAPI_RENDER_LEGACY_FLAGS = 0x00000000
+WASAPI_RENDER_FLAGS, WASAPI_RENDER_LEGACY_FLAGS = AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0x00000000
 AUDCLNT_BUFFERFLAGS_SILENT = 0x00000002
-
-WAVE_FORMAT_PCM = 0x0001
-WAVE_FORMAT_IEEE_FLOAT = 0x0003
-WAVE_FORMAT_EXTENSIBLE = 0xFFFE
-
-VT_LPWSTR = 31
-WAIT_OBJECT_0 = 0
-CAPTURE_WAIT_TIMEOUT_MS = 10
+WAVE_FORMAT_PCM, WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_EXTENSIBLE = 0x0001, 0x0003, 0xFFFE
+VT_LPWSTR, WAIT_OBJECT_0, CAPTURE_WAIT_TIMEOUT_MS = 31, 0, 10
 
 RenderSampleFormat = Literal["float32", "pcm16"]
 
@@ -198,20 +167,16 @@ class PropertyKey(ctypes.Structure):
 
 
 PKEY_MMDEVICE_INSTANCE_ID = PropertyKey(
-    make_guid(0xB3F8FA53, 0x0004, 0x438E, (0x90, 0x03, 0x51, 0xA4, 0x6E, 0x13, 0x9B, 0xFC)),
-    2,
+    make_guid(0xB3F8FA53, 0x0004, 0x438E, (0x90, 0x03, 0x51, 0xA4, 0x6E, 0x13, 0x9B, 0xFC)), 2
 )
 PKEY_MMDEVICE_INTERFACE_PATH = PropertyKey(
-    make_guid(0x233164C8, 0x1B2C, 0x4C7D, (0xBC, 0x68, 0xB6, 0x71, 0x68, 0x7A, 0x25, 0x67)),
-    1,
+    make_guid(0x233164C8, 0x1B2C, 0x4C7D, (0xBC, 0x68, 0xB6, 0x71, 0x68, 0x7A, 0x25, 0x67)), 1
 )
 PKEY_DEVICE_INSTANCE_ID = PropertyKey(
-    make_guid(0x78C34FC8, 0x104A, 0x4ACA, (0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57)),
-    256,
+    make_guid(0x78C34FC8, 0x104A, 0x4ACA, (0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57)), 256
 )
 PKEY_DEVICE_FRIENDLY_NAME = PropertyKey(
-    make_guid(0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0)),
-    14,
+    make_guid(0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0)), 14
 )
 
 
@@ -219,12 +184,9 @@ class PropVariant(ctypes.Structure):
     """Minimal 64-bit-safe PROPVARIANT for reading VT_LPWSTR properties."""
 
     _fields_ = [
-        ("vt", wintypes.WORD),
-        ("wReserved1", wintypes.WORD),
-        ("wReserved2", wintypes.WORD),
-        ("wReserved3", wintypes.WORD),
-        ("pwszVal", ctypes.c_void_p),
-        ("_pad", ctypes.c_void_p),
+        ("vt", wintypes.WORD), ("wReserved1", wintypes.WORD),
+        ("wReserved2", wintypes.WORD), ("wReserved3", wintypes.WORD),
+        ("pwszVal", ctypes.c_void_p), ("_pad", ctypes.c_void_p),
     ]
 
 
@@ -233,12 +195,9 @@ class WaveFormatEx(ctypes.Structure):
 
     _pack_ = 1
     _fields_ = [
-        ("wFormatTag", wintypes.WORD),
-        ("nChannels", wintypes.WORD),
-        ("nSamplesPerSec", wintypes.DWORD),
-        ("nAvgBytesPerSec", wintypes.DWORD),
-        ("nBlockAlign", wintypes.WORD),
-        ("wBitsPerSample", wintypes.WORD),
+        ("wFormatTag", wintypes.WORD), ("nChannels", wintypes.WORD),
+        ("nSamplesPerSec", wintypes.DWORD), ("nAvgBytesPerSec", wintypes.DWORD),
+        ("nBlockAlign", wintypes.WORD), ("wBitsPerSample", wintypes.WORD),
         ("cbSize", wintypes.WORD),
     ]
 
@@ -366,9 +325,9 @@ def sanitize_audio_error(err: BaseException | str, fallback: str = "Audio error"
     text = _AUDIO_CTRL_RE.sub(" ", raw)
     text = _AUDIO_QUOTED_DQ_RE.sub('"<path>"', text)
     text = _AUDIO_QUOTED_SQ_RE.sub("'<path>'", text)
-    text = _AUDIO_PATH_RE.sub("<path>", text)
-    text = _AUDIO_PNP_RE.sub("<path>", text)
     text = _AUDIO_WASAPI_GUID_RE.sub("<endpoint-id>", text)
+    text = _AUDIO_PNP_RE.sub("<path>", text)
+    text = _AUDIO_PATH_RE.sub("<path>", text)
     cleaned = _AUDIO_MAC_RE.sub("<mac>", text).strip()
     return cleaned[:180] if cleaned else fallback
 
@@ -420,27 +379,133 @@ def _raise_wasapi_hr(action: str, hr: int) -> NoReturn:
     raise OSError(msg)
 
 
+_CO_DEFERRED_LOCK = threading.Lock()
+_PENDING_CO_UNINITS: dict[int, list[tuple[Any, str, weakref.ReferenceType[Any]]]] = {}
+_DEFERRED_CO_OBJS: weakref.WeakSet[Any] = weakref.WeakSet()
+_LIVE_COM_GUARD_TIDS: set[int] = set()
+_EXITED_COM_GUARD_TIDS: set[int] = set()
+_THREAD_COM_LOCAL = threading.local()
+_DEFER_TAG: Any = object()
+
+
+class _ThreadComLifecycleGuard:
+    """Thread-local guard running deferred CoUninitialize() on the owning thread at exit."""
+    __slots__ = ("_tid",)
+    def __init__(self, tid: int) -> None: self._tid = tid
+    def __del__(self, _is_finalizing: Any = sys.is_finalizing) -> None:
+        if callable(_is_finalizing) and _is_finalizing():
+            return
+        fn = globals().get("_drain_deferred_co_uninits")
+        if callable(fn):
+            fn(expected_tid=self._tid, thread_exiting=True)
+def _ensure_thread_com_guard(tid: int) -> None:
+    if getattr(_THREAD_COM_LOCAL, "tid", None) != tid:
+        _THREAD_COM_LOCAL.tid = tid
+        _THREAD_COM_LOCAL.guard = _ThreadComLifecycleGuard(tid)
+    with _CO_DEFERRED_LOCK:
+        _LIVE_COM_GUARD_TIDS.add(tid)
+        _EXITED_COM_GUARD_TIDS.discard(tid)
+def _clear_deferred_co_target(obj_ref: weakref.ReferenceType[Any]) -> bool:
+    target = obj_ref()
+    if target is None:
+        return True
+    lock = getattr(target, "_close_lock", None)
+    with lock if lock is not None else contextlib.nullcontext():
+        if not target._co_init:
+            return False
+        target._co_init = False
+        target._co_init_tid = None
+        target._ole32 = None
+    with _CO_DEFERRED_LOCK:
+        _DEFERRED_CO_OBJS.discard(target)
+    return True
+def _drain_deferred_co_uninits(
+    *, expected_tid: int | None = None, thread_exiting: bool = False
+) -> int:
+    if threading is None or _CO_DEFERRED_LOCK is None or _PENDING_CO_UNINITS is None:
+        return 0
+    cur_tid = threading.get_ident()
+    if expected_tid is not None and cur_tid != expected_tid:
+        return 0
+    with _CO_DEFERRED_LOCK:
+        pending = _PENDING_CO_UNINITS.pop(cur_tid, None)
+        if thread_exiting:
+            _LIVE_COM_GUARD_TIDS.discard(cur_tid)
+            if len(_EXITED_COM_GUARD_TIDS) > 256:
+                _EXITED_COM_GUARD_TIDS.clear()
+            _EXITED_COM_GUARD_TIDS.add(cur_tid)
+    drained = 0
+    for ole32_obj, label, obj_ref in pending or ():
+        if not _clear_deferred_co_target(obj_ref):
+            continue
+        try:
+            ole32_obj.CoUninitialize()
+            drained += 1
+        except Exception as exc:
+            logger.debug("%s: deferred CoUninitialize() failed: %s", label, exc)
+    return drained
+
+
+def drain_thread_com_uninits() -> int:
+    """Run any COM CoUninitialize() calls deferred to the current thread."""
+    return _drain_deferred_co_uninits()
+
+
 def _co_init_mta(ole32: Any) -> bool:
+    cur_tid = threading.get_ident()
+    _drain_deferred_co_uninits(expected_tid=cur_tid)
     hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
     if not _hr_failed(hr):
+        _ensure_thread_com_guard(cur_tid)
         return True
     if (hr & 0xFFFFFFFF) == RPC_E_CHANGED_MODE:
         return False
     _raise_wasapi_hr("CoInitializeEx", hr)
 
 
+def _enqueue_deferred_co_uninit(
+    real_ole: Any, obj_ref: weakref.ReferenceType[Any], co_init_tid: int | None, label: str
+) -> None:
+    cur_tid, queued = threading.get_ident(), False
+    with _CO_DEFERRED_LOCK:
+        target = obj_ref()
+        if target is not None and target not in _DEFERRED_CO_OBJS:
+            return
+        if co_init_tid is not None and (
+            co_init_tid in _LIVE_COM_GUARD_TIDS
+            or (
+                co_init_tid not in _EXITED_COM_GUARD_TIDS
+                and any(t.ident == co_init_tid for t in threading.enumerate())
+            )
+        ):
+            _PENDING_CO_UNINITS.setdefault(co_init_tid, []).append((real_ole, label, obj_ref))
+            queued = True
+        elif target is not None:
+            _DEFERRED_CO_OBJS.discard(target)
+    msg = (
+        "%s: deferred CoUninitialize() to owning thread (init_tid=%s, close_tid=%s)"
+        if queued
+        else "%s: skipping CoUninitialize() on cross-thread close() (init_tid=%s, close_tid=%s)"
+    )
+    (logger.debug if queued else logger.warning)(msg, label, co_init_tid, cur_tid)
+
+
 def _co_uninit_if_same_thread(ole32: Any, co_init_tid: int | None, label: str) -> None:
-    """Call CoUninitialize() only on the thread that originally called CoInitializeEx()."""
+    """Call CoUninitialize() strictly on the thread that originally called CoInitializeEx()."""
+    if isinstance(ole32, tuple) and len(ole32) == 3 and ole32[0] is _DEFER_TAG:
+        _enqueue_deferred_co_uninit(ole32[1], ole32[2], co_init_tid, label)
+        return
     cur_tid = threading.get_ident()
     if co_init_tid is None or co_init_tid == cur_tid:
-        ole32.CoUninitialize()
-    else:
-        logger.warning(
-            "%s: skipping CoUninitialize() on cross-thread close() (init_tid=%s, close_tid=%s)",
-            label,
-            co_init_tid,
-            cur_tid,
-        )
+        try:
+            ole32.CoUninitialize()
+        finally:
+            _drain_deferred_co_uninits(expected_tid=cur_tid)
+        return
+    logger.warning(
+        "%s: skipping CoUninitialize() on cross-thread close() (init_tid=%s, close_tid=%s)",
+        label, co_init_tid, cur_tid,
+    )
 
 
 def _vtable_func(com_ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
@@ -598,24 +663,28 @@ def _drain_wasapi_io_locked(obj: Any) -> None:
 
 
 def _claim_same_thread_co_init_locked(obj: Any, label: str) -> tuple[Any, bool, int | None]:
-    """Claim COM MTA uninit ownership strictly on the thread that called CoInitializeEx."""
+    """Claim COM MTA uninit ownership; cross-thread close() defers teardown to owning thread."""
     if not obj._co_init:
         return None, False, None
-    cur_tid = threading.get_ident()
-    co_tid = obj._co_init_tid
-    if co_tid is None or co_tid == cur_tid:
-        ole32 = obj._ole32
-        obj._co_init = False
-        obj._co_init_tid = None
-        obj._ole32 = None
-        return ole32, True, co_tid
-    logger.warning(
-        "%s: skipping CoUninitialize() on cross-thread close() (init_tid=%s, close_tid=%s)",
-        label,
-        co_tid,
-        cur_tid,
-    )
-    return None, False, None
+    cur_tid, co_tid, ole32 = threading.get_ident(), obj._co_init_tid, obj._ole32
+    if co_tid is not None and co_tid != cur_tid:
+        with _CO_DEFERRED_LOCK:
+            if obj in _DEFERRED_CO_OBJS:
+                return None, False, None
+            _DEFERRED_CO_OBJS.add(obj)
+        return (_DEFER_TAG, ole32, weakref.ref(obj)), True, co_tid
+    with _CO_DEFERRED_LOCK:
+        _DEFERRED_CO_OBJS.discard(obj)
+        if (entries := _PENDING_CO_UNINITS.get(cur_tid)) is not None:
+            kept = [item for item in entries if item[2]() is not obj]
+            if kept:
+                _PENDING_CO_UNINITS[cur_tid] = kept
+            else:
+                _PENDING_CO_UNINITS.pop(cur_tid, None)
+    obj._co_init = False
+    obj._co_init_tid = None
+    obj._ole32 = None
+    return ole32, True, co_tid
 
 
 def _stop_and_release_wasapi(

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — RU/EN i18n Engine, Russian Microcopy, Error Translator & Formatters (Strict CSP) */
+/* DS5SenseLink v0.8.4 — RU/EN i18n Engine, Russian Microcopy, Error Translator & Formatters (Strict CSP) */
 "use strict";
 
 (function () {
@@ -113,42 +113,21 @@
     COMPETING_HID_APPS: { title: "Competing Gamepad / Controller Utility Detected", summary: "Another controller mapper or utility is running and may conflict with DualSense HID access.", recommendation: "Close competing gamepad apps (DS4Windows, DSX, reWASD, DualSenseX, OpenDS) or pause them while using DS5SenseLink." },
   };
   const PATTERN_RU = [
-    [/csrf/i, ERROR_CODE_RU.CSRF_INVALID],
-    [/builtin.*protect|cannot delete.*builtin/i, ERROR_CODE_RU.PROFILE_BUILTIN_PROTECTED],
-    [/already exists|duplicate.*profile/i, ERROR_CODE_RU.PROFILE_ALREADY_EXISTS],
-    [/already installed/i, ERROR_CODE_RU.MOD_ALREADY_INSTALLED],
-    [/manual install/i, ERROR_CODE_RU.MANUAL_INSTALL_REQUIRED],
-    [/anti-?cheat/i, "Архив ZIP заблокирован: содержит защищённый каталог или файл античита (EasyAntiCheat / BattlEye)."],
-    [/program files|protected.*dir|protected.*path|system.*dir|appdata/i, ERROR_CODE_RU.PROTECTED_PROGRAM_FILES],
-    [/port\s*3240|rudesktop/i, ERROR_CODE_RU.PORT_FORBIDDEN],
-    [/empty 0-byte/i, "Скачанный файл пуст (0 байт) — проверьте соединение и повторите попытку."],
-    [/missing sha-?256|unverified.*github zip/i, "Релиз GitHub не содержит проверочную SHA-256 подпись — автоустановка заблокирована для безопасности."],
-    [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH],
-    [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.INVALID_ZIP],
-    [/not staged|no staged/i, ERROR_CODE_RU.MOD_NOT_STAGED],
-    [/unavailable in mock/i, ERROR_CODE_RU.HARDWARE_REQUIRED],
-    [/only active in --mock|only available in mock|mock.*only/i, ERROR_CODE_RU.MOCK_ONLY],
-    [/real hardware|hardware.*connected|mock transport/i, ERROR_CODE_RU.MOCK_MODE_CONFLICT],
-    [/unsafe url|non-allowlisted|must target api\.github\.com/i, ERROR_CODE_RU.UNSAFE_URL],
-    [/scan directory not found/i, ERROR_CODE_RU.SCAN_DIR_NOT_FOUND],
-    [/game not found/i, ERROR_CODE_RU.GAME_NOT_FOUND],
-    [/unsupported media/i, ERROR_CODE_RU.UNSUPPORTED_MEDIA_TYPE],
-    [/too large|exceeds maximum/i, ERROR_CODE_RU.PAYLOAD_TOO_LARGE],
-    [/steam_app_id/i, ERROR_CODE_RU.UNKNOWN_STEAM_APP_ID],
-    [/failed to fetch|networkerror|load failed/i, "Нет связи с локальным сервером DS5SenseLink — проверьте, что программа запущена."],
-    [/unexpected non-json|invalid json/i, "Сервер вернул неожиданный ответ. Обновите страницу."],
+    [/csrf/i, ERROR_CODE_RU.CSRF_INVALID], [/builtin.*protect|cannot delete.*builtin/i, ERROR_CODE_RU.PROFILE_BUILTIN_PROTECTED],
+    [/already exists|duplicate.*profile/i, ERROR_CODE_RU.PROFILE_ALREADY_EXISTS], [/already installed/i, ERROR_CODE_RU.MOD_ALREADY_INSTALLED],
+    [/manual install/i, ERROR_CODE_RU.MANUAL_INSTALL_REQUIRED], [/anti-?cheat/i, "Архив ZIP заблокирован: содержит защищённый каталог или файл античита (EasyAntiCheat / BattlEye)."],
+    [/program files|protected.*dir|protected.*path|system.*dir|appdata/i, ERROR_CODE_RU.PROTECTED_PROGRAM_FILES], [/port\s*3240|rudesktop/i, ERROR_CODE_RU.PORT_FORBIDDEN],
+    [/empty 0-byte/i, "Скачанный файл пуст (0 байт) — проверьте соединение и повторите попытку."], [/missing sha-?256|unverified.*github zip/i, "Релиз GitHub не содержит проверочную SHA-256 подпись — автоустановка заблокирована для безопасности."],
+    [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH], [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.INVALID_ZIP],
+    [/not staged|no staged/i, ERROR_CODE_RU.MOD_NOT_STAGED], [/unavailable in mock/i, ERROR_CODE_RU.HARDWARE_REQUIRED],
+    [/only active in --mock|only available in mock|mock.*only/i, ERROR_CODE_RU.MOCK_ONLY], [/real hardware|hardware.*connected|mock transport/i, ERROR_CODE_RU.MOCK_MODE_CONFLICT],
+    [/unsafe url|non-allowlisted|must target api\.github\.com/i, ERROR_CODE_RU.UNSAFE_URL], [/scan directory not found/i, ERROR_CODE_RU.SCAN_DIR_NOT_FOUND],
+    [/game not found/i, ERROR_CODE_RU.GAME_NOT_FOUND], [/unsupported media/i, ERROR_CODE_RU.UNSUPPORTED_MEDIA_TYPE],
+    [/too large|exceeds maximum/i, ERROR_CODE_RU.PAYLOAD_TOO_LARGE], [/steam_app_id/i, ERROR_CODE_RU.UNKNOWN_STEAM_APP_ID],
+    [/failed to fetch|networkerror|load failed/i, "Нет связи с локальным сервером DS5SenseLink — проверьте, что программа запущена."], [/unexpected non-json|invalid json/i, "Сервер вернул неожиданный ответ. Обновите страницу."],
     [/rate.?limit|too many requests/i, ERROR_CODE_RU.RATE_LIMITED],
   ];
-
-  const GRADE_RU = {
-    insufficient_data: "Недостаточно данных (< 50 кадров)",
-    excellent: "Отлично",
-    good: "Хорошо",
-    warn: "Есть замечания",
-    degraded: "Требует внимания",
-    fair: "Удовлетворительно",
-    poor: "Требует внимания",
-  };
+  const GRADE_RU = { insufficient_data: "Недостаточно данных (< 50 кадров)", excellent: "Отлично", good: "Хорошо", warn: "Есть замечания", degraded: "Требует внимания", fair: "Удовлетворительно", poor: "Требует внимания" };
   const PROFILE_RU = {
     default: ["Сбалансированный (по умолчанию)", "Нейтральные курки, синяя подсветка PS, аудио-хаптика сохранена."],
     fps_shooter: ["Шутер (тактическая винтовка)", "Чёткий упор прицела на L2 и резкий спуск на R2."],
@@ -163,29 +142,12 @@
     action_rpg: ["Экшен-RPG (GoW / Ведьмак / FFXVI / Expedition 33)", "Упор блока/парирования на L2 и весомый удар на R2."],
     melee_souls: ["Souls и тяжёлый ближний бой (Elden Ring / Wukong)", "Чёткая стена парирования на L2 и заряженный удар на R2."],
   };
-  const PRESET_RU = {
-    off: "Выкл", fps_hair_trigger: "Короткий спуск (FPS)", heavy_rifle: "Тяжёлая винтовка",
-    smg_burst: "Очередь ПП", bow_draw: "Натяжение лука", racing_brake: "Педаль тормоза",
-    racing_abs: "Вибрация ABS", horse_gallop: "Галоп", returnal_dual_stage: "Двойной спуск (Returnal)",
-  };
-  const TRIG_MODE_RU = {
-    off: "выкл", feedback: "упор", weapon: "спуск", vibration: "вибрация",
-    bow: "лук", galloping: "галоп", machine: "пулемёт",
-  };
-  const SOURCE_RU = {
-    DEFAULT: "По умолчанию", MANUAL_LAB: "Ручной", GAME_PROFILE: "Профиль игры",
-    MOD_UDP: "Мод DSX", TELEMETRY: "Телеметрия", AUDIO_TRIGGER: "Звук→курки",
-  };
-  const VERDICT_RU = {
-    recommended: "Рекомендуем", fallback: "Запасной", acceptable: "Допустимо",
-    avoid: "Избегать", tradeoff: "С оговорками",
-  };
+  const PRESET_RU = { off: "Выкл", fps_hair_trigger: "Короткий спуск (FPS)", heavy_rifle: "Тяжёлая винтовка", smg_burst: "Очередь ПП", bow_draw: "Натяжение лука", racing_brake: "Педаль тормоза", racing_abs: "Вибрация ABS", horse_gallop: "Галоп", returnal_dual_stage: "Двойной спуск (Returnal)" };
+  const TRIG_MODE_RU = { off: "выкл", feedback: "упор", weapon: "спуск", vibration: "вибрация", bow: "лук", galloping: "галоп", machine: "пулемёт" };
+  const SOURCE_RU = { DEFAULT: "По умолчанию", MANUAL_LAB: "Ручной", GAME_PROFILE: "Профиль игры", MOD_UDP: "Мод DSX", TELEMETRY: "Телеметрия", AUDIO_TRIGGER: "Звук→курки" };
+  const VERDICT_RU = { recommended: "Рекомендуем", fallback: "Запасной", acceptable: "Допустимо", avoid: "Избегать", tradeoff: "С оговорками" };
   const LEVEL_RU = { ok: "ОК", info: "ИНФО", warn: "ВНИМАНИЕ", error: "ОШИБКА" };
-
-  const PRESET_EN = {
-    off: "Off", fps_hair_trigger: "Hair Trigger (FPS)", heavy_rifle: "Heavy Rifle", smg_burst: "SMG Burst",
-    bow_draw: "Bow Draw", racing_brake: "Brake Pedal", racing_abs: "ABS Pulse", horse_gallop: "Gallop", returnal_dual_stage: "Dual-Stage (Returnal)",
-  };
+  const PRESET_EN = { off: "Off", fps_hair_trigger: "Hair Trigger (FPS)", heavy_rifle: "Heavy Rifle", smg_burst: "SMG Burst", bow_draw: "Bow Draw", racing_brake: "Brake Pedal", racing_abs: "ABS Pulse", horse_gallop: "Gallop", returnal_dual_stage: "Dual-Stage (Returnal)" };
   const SOURCE_EN = { DEFAULT: "Default", MANUAL_LAB: "Manual", GAME_PROFILE: "Game Profile", MOD_UDP: "DSX Mod", TELEMETRY: "Telemetry", AUDIO_TRIGGER: "Audio→Triggers" };
   const hasCyrillic = (str) => /[А-Яа-яЁё]/.test(String(str || ""));
   const own = (obj, k) => (obj && Object.prototype.hasOwnProperty.call(obj, k) ? obj[k] : undefined);
@@ -534,48 +496,48 @@
     "Загрузчик · базовый ASI-загрузчик": "Loader · Core ASI Loader", "Загрузчик · для модов GTA V Legacy": "Loader · For GTA V Legacy Mods", "Компаньон · альтернативная утилита": "Companion · Alternative Tool", "Компаньон · для Assetto Corsa (CSP)": "Companion · Assetto Corsa (CSP)", "Компаньон · для донгла Pico 2 W": "Companion · Pico 2 W Dongle", "⭐ Рекомендуем · курки и HD-вибрация": "⭐ Recommended · Triggers & HD Haptics",
     "⭐ Рекомендуем · курки и вибрация": "⭐ Recommended · Triggers & Haptics", "⭐ Рекомендуем · луки, магия и щиты": "⭐ Recommended · Bows, Magic & Shields", "⭐ Рекомендуем · оружие и вождение": "⭐ Recommended · Weapons & Driving", "⭐ Рекомендуем · резак и весь арсенал": "⭐ Recommended · Cutter & Full Arsenal", "⭐ Рекомендуем · стволы и модули": "⭐ Recommended · Weapons & Mods",
     "⭐ Рекомендуем · тонкая настройка Forza": "⭐ Recommended · Forza Fine-Tuning", "⭐ Рекомендуем · фикс отвала вибрации": "⭐ Recommended · Haptics Drop Fix", "Указать путь к папке игры вручную (опционально)": "Specify game folder path manually (optional)",
-    "Применить": "Apply", "Добавить папку": "Add Folder", "Сохранить игру": "Save Game", "Название": "Title", "Имя .exe": ".exe Name", "Ожидание": "Standby", "Версия": "Version", "Тип файла": "File Type", "Сим. L2": "Sim L2", "Сим. R2": "Sim R2", "С оговорками": "Tradeoff", "Рекомендуем": "Recommended", "Запасной": "Fallback", "Допустимо": "Acceptable", "Избегать": "Avoid",
-    "выкл": "off", "упор": "feedback", "спуск": "weapon", "вибрация": "vibration", "лук": "bow", "галоп": "gallop", "пулемёт": "machine", "Выкл": "Off", "Упор": "Resist", "Спуск": "Weapon", "Вибр.": "Vib", "Лук": "Bow", "Галоп": "Gallop", "Пулем.": "Machine", "Свободен": "Free", "Стена": "Wall", "Выстрел": "Fired", "Вибрация": "Vibrating",
-    "+ Добавить свою игру (автономная или портативная установка)": "+ Add Custom Game (standalone or portable install)", "BT: PS + Create (3с)": "BT: PS + Create (3s)", "DS5Dongle · Сброс BT: PS 10с": "DS5Dongle · BT Reset: PS 10s", "USB-C: HD-вибрация": "USB-C: HD Haptics", "Дополнительные папки пока не добавлены.": "No custom folders added yet.",
-    "Конфликтов не обнаружено — звук Windows, Steam Input и USB/BT работают штатно.": "No conflicts detected — Windows audio, Steam Input & USB/BT look healthy.", "Мост только ищет .exe игр для чтения (глубина до 4–5 папок, включая Unreal Engine, без системных и сетевых папок).": "Bridge only scans game .exe files read-only (depth 4–5 incl. Unreal Engine, skipping system & network folders).",
-    "Подключите DualSense по USB-C, через DS5Dongle или Bluetooth — мост подхватит его сам.": "Connect DualSense via USB-C, DS5Dongle, or Bluetooth — the bridge detects it automatically.", "Подключите геймпад DualSense": "Connect DualSense Controller", "📁 Свои папки с играми (если игра не в Steam / Epic)": "📁 Custom Game Folders (non-Steam / non-Epic)",
-    "DualSense не подключён": "DualSense Disconnected", "🧪 Включить Mock-симулятор": "🧪 Enable Mock Simulator", "Контроллер DualSense не подключён — ожидание USB-C / DS5Dongle / Bluetooth…": "DualSense controller not connected — waiting for USB-C / DS5Dongle / Bluetooth…",
-    "Режим ожидания DualSense: подключите контроллер (или включите Mock-симулятор) для теста актуаторов.": "DualSense Standby: connect a controller (or enable Mock Simulator) to test actuators.", "Steam Input и нативный DualSense SDK (STEAM_INPUT_CONFLICT)": "Steam Input & Native DualSense SDK (STEAM_INPUT_CONFLICT)", "Конфликтов со Special K и PadWave не обнаружено.": "No Special K or PadWave conflicts detected.",
-    "Конфликтующие HID-программы для DualSense (COMPETING_HID_APPS)": "Competing DualSense HID Apps (COMPETING_HID_APPS)", "Конфликтующие HID-ремапперы DualSense не обнаружены.": "No competing DualSense HID remappers detected.", "Маршрутизация звука Windows по умолчанию (AUDIO_DEFAULT_HIJACK)": "Windows Default Audio Routing (AUDIO_DEFAULT_HIJACK)",
-    "Попроцессный захват звука (WASAPI) (OS_AUDIO_LOOPBACK)": "Per-Process Audio Capture (WASAPI) (OS_AUDIO_LOOPBACK)", "Порт DSX UDP 6969 (DSX_UDP_PORT)": "DSX UDP Port 6969 (DSX_UDP_PORT)", "Совместимость со Special K и PadWave (SPECIAL_K_PADWAVE_CONFLICT)": "Special K & PadWave Compatibility (SPECIAL_K_PADWAVE_CONFLICT)",
-    "Устройства звука Windows по умолчанию не перехвачены контроллером DualSense.": "Windows default audio devices are not hijacked by DualSense.", "Сохранить свой мод": "Save Custom Mod", "ID игр (через запятую, опц.)": "Game IDs (comma-separated, opt.)", "SHA-256 (опц., 64 hex)": "SHA-256 (opt., 64 hex)", "Источник (HTTPS allowlist)": "Source (HTTPS allowlist)",
-    "Название мода": "Mod Name", "Папка игры (ручной ввод)": "Game Folder (manual path)", "Репозиторий / идентификатор": "Repository / Identifier", "Ссылка релиза / API (HTTPS)": "Release / API URL (HTTPS)", "Страница мода (HTTPS)": "Mod Page URL (HTTPS)",
-    "Нейтральные курки, синяя подсветка PS, аудио-хаптика сохранена.": "Neutral triggers, PS blue lightbar, audio haptics preserved.", "Чёткий упор прицела на L2 и резкий спуск на R2.": "Crisp ADS resistance on L2 and sharp rifle break on R2.", "Прогрессивная педаль тормоза на L2 и вибрация ABS 28 Гц на R2.": "Progressive brake pedal on L2 and 28 Hz ABS pulse on R2.",
-    "Плавный фокус на L2 и натяжение тетивы со срывом на R2.": "Smooth focus on L2 and bow draw with snap release on R2.", "Плотный прицел на L2 и автоматическая отдача ПП на R2.": "Firm ADS on L2 and automatic SMG kick on R2.", "Упругий выстрел паутиной на R2 и мягкий рывок на L2.": "Elastic web-shoot on R2 and smooth web-pull on L2.",
-    "Устойчивый прицел на L2 и чёткий лук/револьвер на R2 (для BT).": "Steady aim on L2 and crisp bow/revolver break on R2 (BT).", "Тяжёлый прицел Dead-Eye на L2 и спуск револьвера на R2.": "Heavy Dead-Eye aim on L2 and revolver trigger on R2.", "Прогрессивный тормоз/прицел на L2 и упругий газ/стрельба на R2.": "Progressive brake/aim on L2 and springy throttle/fire on R2.",
-    "Тяжёлый напряжённый прицел на L2 и чёткий выстрел на R2.": "Heavy tense aim on L2 and crisp shot break on R2.", "Упор блока/парирования на L2 и весомый удар на R2.": "Block/parry resistance on L2 and weighty strike on R2.", "Чёткая стена парирования на L2 и заряженный удар на R2.": "Crisp parry wall on L2 and charged heavy strike on R2.",
-    "5 режимов ощущений": "5 feel presets", "JSON записи Trigger Lab": "Trigger Lab recording JSON", "Быстрые фильтры модов": "Quick mod filters", "Веб-настройка DS5Dongle (откроется в новой вкладке)": "DS5Dongle web config (opens in new tab)", "DS5Dongle v0.8.0 на GitHub (откроется в новой вкладке)": "DS5Dongle v0.8.0 on GitHub (opens in new tab)",
-    "Выбрать ZIP-архив NexusMods": "Choose NexusMods ZIP archive", "Готовый URL для OBS Browser Source": "Ready OBS Browser Source URL", "График Audio-to-Trigger Peak vs EMA и порога": "Audio-to-Trigger Peak vs EMA & threshold chart", "График кривой силы триггеров": "Trigger force curve chart", "Демо курок L2": "Demo trigger L2", "Демо курок R2": "Demo trigger R2",
-    "Диагностика конфликтов ПК": "PC conflict diagnostics", "Журнал событий F8-Wiretap": "F8-Wiretap event log", "Зона загрузки ZIP-архивов NexusMods": "NexusMods ZIP upload dropzone", "Игры и DualSense-моды": "Games & DualSense Mods", "Имя EXE файла игры": "Game EXE filename", "Имя записи": "Recording name", "Индикатор оборотов и тормоза": "RPM & brake gauge",
-    "Интерактивная схема DualSense": "Interactive DualSense diagram", "Интерактивный редактор сопротивления триггера по 10 зонам (0..8). Стрелки ←/→ выбирают зону, ↑/↓ или 0–8 задают силу, Ctrl+Z/Y отмена.": "Interactive 10-zone trigger force painter (0..8). Use ←/→ for zone, ↑/↓ or 0–8 for force, Ctrl+Z/Y undo.",
-    "История уведомлений": "Notification stack", "Источник экспорта рецепта": "Recipe export source", "Код настроек из ссылки": "Trigger code from link", "Код настроек курков": "Trigger recipe code", "Код рецепта DSB1:/DSB2:": "DSB1:/DSB2: recipe code", "Конструктор URL для OBS Overlay": "OBS Overlay URL builder",
-    "Круговой график калибровки и смещения центра левого и правого стиков": "Left & right stick calibration and center drift circular chart", "Обучение новой игры": "Learn new game", "Осциллограф стерео VCM и BT 0x32": "Stereo VCM & BT 0x32 oscilloscope", "Открыть настроенный OBS HUD (откроется в новой вкладке)": "Open configured OBS HUD (opens in new tab)",
-    "Поиск по установленным играм": "Search installed games", "Превью текущего цвета Lightbar": "Current Lightbar color preview", "Предложение DualSense-мода": "DualSense mod suggestion", "Предпросмотр Zero-PII паспорта контроллера": "Zero-PII controller passport preview", "Пресет A для L2": "Preset A for L2", "Пресет B для R2": "Preset B for R2",
-    "Простой режим DS5SenseLink": "DS5SenseLink Simple Mode", "Путь к папке с играми": "Game folder path", "Разделы панели управления": "Control panel sections", "Режим интерфейса": "UI Mode", "Режим ощущений для игры": "Feel preset for game", "Рекомендации Health Lab": "Health Lab recommendations",
-    "Слоты контроллеров P1–P4": "Controller slots P1–P4", "Справка и словарь терминов": "Help & glossary", "Справка управления с дивана": "Couch Mode guide", "Сторона редактора кривой": "Curve editor side", "Схема контроллера DualSense": "DualSense controller diagram", "Уровень системной громкости Windows": "Windows system volume level",
-    "Файл резервной копии конфигурации": "Config backup file", "Фильтр библиотеки игр": "Game library filter", "Ход курка L2": "L2 trigger travel", "Ход курка R2": "R2 trigger travel", "Целевой мод для ZIP-архива NexusMods": "Target mod for NexusMods ZIP",
-    "ID профиля (напр. my_fps_v2)": "Profile ID (e.g. my_fps_v2)", "RDR2, GTA, DS5Dongle, иконки…": "RDR2, GTA, DS5Dongle, icons…", "https://github.com/owner/repo/releases или nexusmods.com": "https://github.com/owner/repo/releases or nexusmods.com", "owner/repo или nexus:game/id": "owner/repo or nexus:game/id",
-    "Введите CFI-ZCT2W, AK8CFIZCT2 или серийник напр. G523...": "Enter CFI-ZCT2W, AK8CFIZCT2, or serial e.g. G523...", "Вставьте код настроек…": "Paste trigger code…", "Выберите игру выше или введите путь к папке": "Select a game above or enter folder path", "Запишите несколько изменений триггера для экспорта JSON.": "Record trigger changes to export JSON.",
-    "Кратко об установке": "Short install notes", "Мой мод DualSense": "My DualSense Mod", "Нажмите «Экспорт DSB1:/DSB2:» или вставьте код вида DSB1:... / DSB2:...": "Click Export DSB1:/DSB2: or paste a DSB1:... / DSB2:... code", "Название профиля (опц.)": "Profile name (opt.)", "Например: D:\\Games": "e.g. D:\\Games",
-    "Поиск по играм и лаунчерам…": "Search games & launchers…", "Пусто = авто-проверка": "Empty = auto-verify", "напр. 0,1,2,3,4,5,6,7,8,8": "e.g. 0,1,2,3,4,5,6,7,8,8", "напр. Silent Hill f": "e.g. Silent Hill f", "напр. Родные курки по USB-C": "e.g. Native USB-C triggers",
-    "Включить или остановить живую аудио-хаптику": "Start or stop live audio-to-haptics", "Включить или остановить живую аудио-хаптику по звуку игры": "Start or stop live game audio-to-haptics", "Вставить чужой код настроек курков": "Paste a shared trigger code", "Скопировать код настроек курков": "Copy trigger recipe code",
-    "Диагностика ПК, проверка конфликтов Steam и звука, тест дрейфа стиков (Alt+9)": "PC diagnostics, Steam/audio conflict checks & stick drift test (Alt+9)", "Доступно только при реальном подключении DualSense по Bluetooth": "Available only with a real Bluetooth DualSense connection",
-    "Каталог игр, привязка профилей к .exe и выбор авто-уступки для каждой игры (Alt+5)": "Game catalog, .exe profile bindings & per-game Auto-Yield (Alt+5)", "Локальная связь браузера с программой DS5SenseLink (не геймпад)": "Local browser link to DS5SenseLink service (not controller)",
-    "Локальный мост для модов формата DSX (UDP 6969) и журнал входящих пакетов (Alt+7)": "Local DSX mod bridge (UDP 6969) & packet log (Alt+7)", "Нажмите для ручной паузы или возобновления моста": "Click to pause or resume the bridge", "Отменить (Ctrl+Z)": "Undo (Ctrl+Z)", "Повторить (Ctrl+Y)": "Redo (Ctrl+Y)",
-    "Переключить тему (Shift+клик — Авто по системе)": "Toggle theme (Shift+click for system Auto)", "Подключите DualSense для теста отдачи в руках": "Connect DualSense to test haptics in hand", "Поставить мост на паузу или возобновить": "Pause or resume the bridge",
-    "Преобразование звука игры в HD-вибрацию DualSense, эквалайзер и фильтр микрофона (Alt+3)": "Game audio to DualSense HD haptics, EQ & mic gate (Alt+3)", "Простая справка и горячие клавиши (?)": "Simple help & hotkeys (?)", "Справка и горячие клавиши (?)": "Help & hotkeys (?)",
-    "Простой режим: автоподстройка под игры и моды в 1 клик": "Simple mode: auto game profiles & 1-click mods", "Расширенный режим: графики курков, эквалайзер, телеметрия и диагностика": "Pro mode: trigger curves, EQ, telemetry & diagnostics",
-    "Прямая телеметрия автосимуляторов (Forza, F1, Assetto Corsa, BeamNG): педали и тахометр (Alt+4)": "Live racing sim telemetry (Forza, F1, Assetto Corsa, BeamNG): pedals & RPM (Alt+4)", "Расширенный менеджер модов DualSense: скачивание, проверка SHA-256, установка и откат (Alt+6)": "Advanced DualSense Mod Hub: download, SHA-256 check, install & rollback (Alt+6)",
-    "Ручная настройка сопротивления курков L2/R2 на графике, рисование кривых и запись (Alt+2)": "Manual L2/R2 trigger resistance curves, painter & recorder (Alt+2)", "Советы по выбору кабеля USB-C, адаптера DS5Dongle и совместимости DualSense на ПК (Alt+8)": "USB-C cable, DS5Dongle & PC DualSense compatibility guide (Alt+8)",
-    "Состояние геймпада, живая схема кнопок, подсветка, заряд и правила авто-уступки играм (Alt+1)": "Controller status, live diagram, lightbar, battery & Auto-Yield rules (Alt+1)", "Экстренный стоп курков и вибрации (Alt+0 / Shift+Esc)": "Emergency stop triggers & rumble (Alt+0 / Shift+Esc)",
-    "Недоступно в режиме ожидания: подключите DualSense": "Unavailable in Standby: connect DualSense", "Мост поставлен на паузу.": "Bridge paused.", "Работа моста возобновлена.": "Bridge resumed.", "Точно очистить?": "Confirm clear?", "Точно откатить все моды?": "Confirm rollback all?", "Подтвердить?": "Confirm?", "— выбрать пресет —": "— select preset —",
+    "Применить": "Apply", "Добавить папку": "Add Folder", "Сохранить игру": "Save Game", "Название": "Title", "Имя .exe": ".exe Name", "Ожидание": "Standby", "Версия": "Version", "Тип файла": "File Type", "Сим. L2": "Sim L2", "Сим. R2": "Sim R2", "выкл": "off", "упор": "feedback", "спуск": "weapon", "вибрация": "vibration", "лук": "bow", "галоп": "gallop", "пулемёт": "machine", "Спуск": "Weapon", "Вибр.": "Vib", "Лук": "Bow", "Галоп": "Gallop", "Пулем.": "Machine",
+    "+ Добавить свою игру (автономная или портативная установка)": "+ Add Custom Game (standalone or portable install)", "BT: PS + Create (3с)": "BT: PS + Create (3s)", "DS5Dongle · Сброс BT: PS 10с": "DS5Dongle · BT Reset: PS 10s", "USB-C: HD-вибрация": "USB-C: HD Haptics", "Дополнительные папки пока не добавлены.": "No custom folders added yet.", "Конфликтов не обнаружено — звук Windows, Steam Input и USB/BT работают штатно.": "No conflicts detected — Windows audio, Steam Input & USB/BT look healthy.",
+    "Мост только ищет .exe игр для чтения (глубина до 4–5 папок, включая Unreal Engine, без системных и сетевых папок).": "Bridge only scans game .exe files read-only (depth 4–5 incl. Unreal Engine, skipping system & network folders).", "Подключите DualSense по USB-C, через DS5Dongle или Bluetooth — мост подхватит его сам.": "Connect DualSense via USB-C, DS5Dongle, or Bluetooth — the bridge detects it automatically.", "Подключите геймпад DualSense": "Connect DualSense Controller", "📁 Свои папки с играми (если игра не в Steam / Epic)": "📁 Custom Game Folders (non-Steam / non-Epic)",
+    "DualSense не подключён": "DualSense Disconnected", "🧪 Включить Mock-симулятор": "🧪 Enable Mock Simulator", "Контроллер DualSense не подключён — ожидание USB-C / DS5Dongle / Bluetooth…": "DualSense controller not connected — waiting for USB-C / DS5Dongle / Bluetooth…", "Режим ожидания DualSense: подключите контроллер (или включите Mock-симулятор) для теста актуаторов.": "DualSense Standby: connect a controller (or enable Mock Simulator) to test actuators.",
+    "Steam Input и нативный DualSense SDK (STEAM_INPUT_CONFLICT)": "Steam Input & Native DualSense SDK (STEAM_INPUT_CONFLICT)", "Конфликтов со Special K и PadWave не обнаружено.": "No Special K or PadWave conflicts detected.", "Конфликтующие HID-программы для DualSense (COMPETING_HID_APPS)": "Competing DualSense HID Apps (COMPETING_HID_APPS)", "Конфликтующие HID-ремапперы DualSense не обнаружены.": "No competing DualSense HID remappers detected.", "Маршрутизация звука Windows по умолчанию (AUDIO_DEFAULT_HIJACK)": "Windows Default Audio Routing (AUDIO_DEFAULT_HIJACK)",
+    "Попроцессный захват звука (WASAPI) (OS_AUDIO_LOOPBACK)": "Per-Process Audio Capture (WASAPI) (OS_AUDIO_LOOPBACK)", "Порт DSX UDP 6969 (DSX_UDP_PORT)": "DSX UDP Port 6969 (DSX_UDP_PORT)", "Совместимость со Special K и PadWave (SPECIAL_K_PADWAVE_CONFLICT)": "Special K & PadWave Compatibility (SPECIAL_K_PADWAVE_CONFLICT)", "Устройства звука Windows по умолчанию не перехвачены контроллером DualSense.": "Windows default audio devices are not hijacked by DualSense.", "Сохранить свой мод": "Save Custom Mod", "ID игр (через запятую, опц.)": "Game IDs (comma-separated, opt.)", "SHA-256 (опц., 64 hex)": "SHA-256 (opt., 64 hex)", "Источник (HTTPS allowlist)": "Source (HTTPS allowlist)",
+    "Название мода": "Mod Name", "Папка игры (ручной ввод)": "Game Folder (manual path)", "Репозиторий / идентификатор": "Repository / Identifier", "Ссылка релиза / API (HTTPS)": "Release / API URL (HTTPS)", "Страница мода (HTTPS)": "Mod Page URL (HTTPS)", "Нейтральные курки, синяя подсветка PS, аудио-хаптика сохранена.": "Neutral triggers, PS blue lightbar, audio haptics preserved.", "Чёткий упор прицела на L2 и резкий спуск на R2.": "Crisp ADS resistance on L2 and sharp rifle break on R2.", "Прогрессивная педаль тормоза на L2 и вибрация ABS 28 Гц на R2.": "Progressive brake pedal on L2 and 28 Hz ABS pulse on R2.",
+    "Плавный фокус на L2 и натяжение тетивы со срывом на R2.": "Smooth focus on L2 and bow draw with snap release on R2.", "Плотный прицел на L2 и автоматическая отдача ПП на R2.": "Firm ADS on L2 and automatic SMG kick on R2.", "Упругий выстрел паутиной на R2 и мягкий рывок на L2.": "Elastic web-shoot on R2 and smooth web-pull on L2.", "Устойчивый прицел на L2 и чёткий лук/револьвер на R2 (для BT).": "Steady aim on L2 and crisp bow/revolver break on R2 (BT).", "Тяжёлый прицел Dead-Eye на L2 и спуск револьвера на R2.": "Heavy Dead-Eye aim on L2 and revolver trigger on R2.", "Прогрессивный тормоз/прицел на L2 и упругий газ/стрельба на R2.": "Progressive brake/aim on L2 and springy throttle/fire on R2.",
+    "Тяжёлый напряжённый прицел на L2 и чёткий выстрел на R2.": "Heavy tense aim on L2 and crisp shot break on R2.", "Упор блока/парирования на L2 и весомый удар на R2.": "Block/parry resistance on L2 and weighty strike on R2.", "Чёткая стена парирования на L2 и заряженный удар на R2.": "Crisp parry wall on L2 and charged heavy strike on R2.", "5 режимов ощущений": "5 feel presets", "JSON записи Trigger Lab": "Trigger Lab recording JSON", "Быстрые фильтры модов": "Quick mod filters", "Веб-настройка DS5Dongle (откроется в новой вкладке)": "DS5Dongle web config (opens in new tab)", "DS5Dongle v0.8.0 на GitHub (откроется в новой вкладке)": "DS5Dongle v0.8.0 on GitHub (opens in new tab)",
+    "Выбрать ZIP-архив NexusMods": "Choose NexusMods ZIP archive", "Готовый URL для OBS Browser Source": "Ready OBS Browser Source URL", "График Audio-to-Trigger Peak vs EMA и порога": "Audio-to-Trigger Peak vs EMA & threshold chart", "График кривой силы триггеров": "Trigger force curve chart", "Демо курок L2": "Demo trigger L2", "Демо курок R2": "Demo trigger R2", "Диагностика конфликтов ПК": "PC conflict diagnostics", "Журнал событий F8-Wiretap": "F8-Wiretap event log", "Зона загрузки ZIP-архивов NexusMods": "NexusMods ZIP upload dropzone", "Игры и DualSense-моды": "Games & DualSense Mods", "Имя EXE файла игры": "Game EXE filename", "Имя записи": "Recording name", "Индикатор оборотов и тормоза": "RPM & brake gauge",
+    "Интерактивная схема DualSense": "Interactive DualSense diagram", "Интерактивный редактор сопротивления триггера по 10 зонам (0..8). Стрелки ←/→ выбирают зону, ↑/↓ или 0–8 задают силу, Ctrl+Z/Y отмена.": "Interactive 10-zone trigger force painter (0..8). Use ←/→ for zone, ↑/↓ or 0–8 for force, Ctrl+Z/Y undo.", "История уведомлений": "Notification stack", "Источник экспорта рецепта": "Recipe export source", "Код настроек из ссылки": "Trigger code from link", "Код настроек курков": "Trigger recipe code", "Код рецепта DSB1:/DSB2:": "DSB1:/DSB2: recipe code", "Конструктор URL для OBS Overlay": "OBS Overlay URL builder",
+    "Круговой график калибровки и смещения центра левого и правого стиков": "Left & right stick calibration and center drift circular chart", "Обучение новой игры": "Learn new game", "Осциллограф стерео VCM и BT 0x32": "Stereo VCM & BT 0x32 oscilloscope", "Открыть настроенный OBS HUD (откроется в новой вкладке)": "Open configured OBS HUD (opens in new tab)", "Поиск по установленным играм": "Search installed games", "Превью текущего цвета Lightbar": "Current Lightbar color preview", "Предложение DualSense-мода": "DualSense mod suggestion", "Предпросмотр Zero-PII паспорта контроллера": "Zero-PII controller passport preview", "Пресет A для L2": "Preset A for L2", "Пресет B для R2": "Preset B for R2",
+    "Простой режим DS5SenseLink": "DS5SenseLink Simple Mode", "Путь к папке с играми": "Game folder path", "Разделы панели управления": "Control panel sections", "Режим интерфейса": "UI Mode", "Режим ощущений для игры": "Feel preset for game", "Рекомендации Health Lab": "Health Lab recommendations", "Слоты контроллеров P1–P4": "Controller slots P1–P4", "Справка и словарь терминов": "Help & glossary", "Справка управления с дивана": "Couch Mode guide", "Сторона редактора кривой": "Curve editor side", "Схема контроллера DualSense": "DualSense controller diagram", "Уровень системной громкости Windows": "Windows system volume level",
+    "Файл резервной копии конфигурации": "Config backup file", "Фильтр библиотеки игр": "Game library filter", "Ход курка L2": "L2 trigger travel", "Ход курка R2": "R2 trigger travel", "Целевой мод для ZIP-архива NexusMods": "Target mod for NexusMods ZIP", "ID профиля (напр. my_fps_v2)": "Profile ID (e.g. my_fps_v2)", "RDR2, GTA, DS5Dongle, иконки…": "RDR2, GTA, DS5Dongle, icons…", "https://github.com/owner/repo/releases или nexusmods.com": "https://github.com/owner/repo/releases or nexusmods.com", "owner/repo или nexus:game/id": "owner/repo or nexus:game/id",
+    "Введите CFI-ZCT2W, AK8CFIZCT2 или серийник напр. G523...": "Enter CFI-ZCT2W, AK8CFIZCT2, or serial e.g. G523...", "Вставьте код настроек…": "Paste trigger code…", "Выберите игру выше или введите путь к папке": "Select a game above or enter folder path", "Запишите несколько изменений триггера для экспорта JSON.": "Record trigger changes to export JSON.", "Кратко об установке": "Short install notes", "Мой мод DualSense": "My DualSense Mod", "Нажмите «Экспорт DSB1:/DSB2:» или вставьте код вида DSB1:... / DSB2:...": "Click Export DSB1:/DSB2: or paste a DSB1:... / DSB2:... code", "Название профиля (опц.)": "Profile name (opt.)", "Например: D:\\Games": "e.g. D:\\Games",
+    "Поиск по играм и лаунчерам…": "Search games & launchers…", "Пусто = авто-проверка": "Empty = auto-verify", "напр. 0,1,2,3,4,5,6,7,8,8": "e.g. 0,1,2,3,4,5,6,7,8,8", "напр. Silent Hill f": "e.g. Silent Hill f", "напр. Родные курки по USB-C": "e.g. Native USB-C triggers", "Включить или остановить живую аудио-хаптику": "Start or stop live audio-to-haptics", "Включить или остановить живую аудио-хаптику по звуку игры": "Start or stop live game audio-to-haptics", "Вставить чужой код настроек курков": "Paste a shared trigger code", "Скопировать код настроек курков": "Copy trigger recipe code",
+    "Диагностика ПК, проверка конфликтов Steam и звука, тест дрейфа стиков (Alt+9)": "PC diagnostics, Steam/audio conflict checks & stick drift test (Alt+9)", "Доступно только при реальном подключении DualSense по Bluetooth": "Available only with a real Bluetooth DualSense connection", "Каталог игр, привязка профилей к .exe и выбор авто-уступки для каждой игры (Alt+5)": "Game catalog, .exe profile bindings & per-game Auto-Yield (Alt+5)", "Локальная связь браузера с программой DS5SenseLink (не геймпад)": "Local browser link to DS5SenseLink service (not controller)",
+    "Локальный мост для модов формата DSX (UDP 6969) и журнал входящих пакетов (Alt+7)": "Local DSX mod bridge (UDP 6969) & packet log (Alt+7)", "Нажмите для ручной паузы или возобновления моста": "Click to pause or resume the bridge", "Отменить (Ctrl+Z)": "Undo (Ctrl+Z)", "Повторить (Ctrl+Y)": "Redo (Ctrl+Y)", "Переключить тему (Shift+клик — Авто по системе)": "Toggle theme (Shift+click for system Auto)", "Подключите DualSense для теста отдачи в руках": "Connect DualSense to test haptics in hand", "Поставить мост на паузу или возобновить": "Pause or resume the bridge",
+    "Преобразование звука игры в HD-вибрацию DualSense, эквалайзер и фильтр микрофона (Alt+3)": "Game audio to DualSense HD haptics, EQ & mic gate (Alt+3)", "Простая справка и горячие клавиши (?)": "Simple help & hotkeys (?)", "Справка и горячие клавиши (?)": "Help & hotkeys (?)", "Простой режим: автоподстройка под игры и моды в 1 клик": "Simple mode: auto game profiles & 1-click mods", "Расширенный режим: графики курков, эквалайзер, телеметрия и диагностика": "Pro mode: trigger curves, EQ, telemetry & diagnostics",
+    "Прямая телеметрия автосимуляторов (Forza, F1, Assetto Corsa, BeamNG): педали и тахометр (Alt+4)": "Live racing sim telemetry (Forza, F1, Assetto Corsa, BeamNG): pedals & RPM (Alt+4)", "Расширенный менеджер модов DualSense: скачивание, проверка SHA-256, установка и откат (Alt+6)": "Advanced DualSense Mod Hub: download, SHA-256 check, install & rollback (Alt+6)", "Ручная настройка сопротивления курков L2/R2 на графике, рисование кривых и запись (Alt+2)": "Manual L2/R2 trigger resistance curves, painter & recorder (Alt+2)", "Советы по выбору кабеля USB-C, адаптера DS5Dongle и совместимости DualSense на ПК (Alt+8)": "USB-C cable, DS5Dongle & PC DualSense compatibility guide (Alt+8)",
+    "Состояние геймпада, живая схема кнопок, подсветка, заряд и правила авто-уступки играм (Alt+1)": "Controller status, live diagram, lightbar, battery & Auto-Yield rules (Alt+1)", "Экстренный стоп курков и вибрации (Alt+0 / Shift+Esc)": "Emergency stop triggers & rumble (Alt+0 / Shift+Esc)", "Недоступно в режиме ожидания: подключите DualSense": "Unavailable in Standby: connect DualSense", "Мост поставлен на паузу.": "Bridge paused.", "Работа моста возобновлена.": "Bridge resumed.", "Точно очистить?": "Confirm clear?", "Точно откатить все моды?": "Confirm rollback all?", "Подтвердить?": "Confirm?",
     "Норма": "Normal", "Пауза": "Paused", "Ручник": "Handbrake", "Перекл.": "Shift", "Игры не найдены (запустите скан)": "No games found (run scan)", "Установленные игры из каталога не найдены (или находятся в нестандартных папках).": "No catalog games found (or installed in custom folders).", "Активен демо-режим; подключите DualSense для тактильной проверки": "Demo mode active; connect DualSense for tactile testing", "Выбрать .zip": "Choose .zip", "Файл не выбран": "No file chosen", "Поиск по .exe или названию…": "Filter by .exe or title…", "Поиск запущенного процесса": "Search running process", "Совпадений не найдено.": "No matches found.", "Подходящих запущенных игровых процессов не обнаружено.": "No suitable running game processes found.", "Запущенных игр не найдено.": "No running games found.", "— Сила F0..F8 по зонам Z0..Z9": "— Force F0..F8 across zones Z0..Z9", "VCM L ↑ · VCM R ↓ (4с) · BT 0x32": "VCM L ↑ · VCM R ↓ (4s) · BT 0x32", "DSX UDP-сервер выключен (--udp-port 0 или порт занят). Перезапустите DS5SenseLink с активным UDP-портом, чтобы включить тесты.": "DSX UDP server is off (--udp-port 0 or port busy). Restart DS5SenseLink with an active UDP port to enable tests.", "Слой: Авто": "Source: Auto", "Слой: Шутер": "Source: FPS", "Слой: Гонки": "Source: Race", "Слой: Сюжет": "Source: Story", "Слой: Эко": "Source: Eco", "Тема: Авто (ОС) — нажмите для переключения": "Theme: Auto (OS) — click to switch",
     "✓ BDM-060 (CFI-ZCT2W, AK8CFIZCT2) — Рекомендуемая ревизия #1 (12–15 ч, DS5Dongle v0.8.0 OK)": "✓ BDM-060 (CFI-ZCT2W, AK8CFIZCT2) — Recommended #1 revision (12–15 h, DS5Dongle v0.8.0 OK)", "✓ BDM-050 (CFI-ZCT1W, AK8CFIZCT1B) — Отличный запасной вариант (8–12 ч)": "✓ BDM-050 (CFI-ZCT1W, AK8CFIZCT1B) — Great fallback option (8–12 h)", "○ BDM-040 (CFI-ZCT1W, AK8CFIZCT1B) — Допустимо, усиленные триггеры (7–10 ч)": "○ BDM-040 (CFI-ZCT1W, AK8CFIZCT1B) — Acceptable, reinforced triggers (7–10 h)", "○ BDM-030 (CFI-ZCT1W, AK8CFIZCT1A) — Допустимо, усиленные триггеры (7–10 ч)": "○ BDM-030 (CFI-ZCT1W, AK8CFIZCT1A) — Acceptable, reinforced triggers (7–10 h)", "✕ BDM-020 (CFI-ZCT1W, AK8CFIZCT1A) — Избегать (слабые пружины, ранний дрифт)": "✕ BDM-020 (CFI-ZCT1W, AK8CFIZCT1A) — Avoid (weak springs, early drift)", "✕ BDM-010 (CFI-ZCT1W, AK8CFIZCT1) — Избегать (первая ревизия, слабые пружины, ранний дрифт)": "✕ BDM-010 (CFI-ZCT1W, AK8CFIZCT1) — Avoid (first revision, weak springs, early drift)", "⚠ DualSense Edge (CFI-ZCP1, AK8CFIZCP1) — 5–6 ч батарея, открытые баги DS5Dongle (#269/#285/#292)": "⚠ DualSense Edge (CFI-ZCP1, AK8CFIZCP1) — 5–6 h battery, open DS5Dongle bugs (#269/#285/#292)", "✓ FCC AK8CFIZCT1B = BDM-040 / BDM-050 (CFI-ZCT1W) — уточните по 2-му символу серийника ('4' или '5')": "✓ FCC AK8CFIZCT1B = BDM-040 / BDM-050 (CFI-ZCT1W) — check 2nd serial char ('4' or '5')", "○ FCC AK8CFIZCT1A = BDM-020 / BDM-030 (CFI-ZCT1W) — уточните по 2-му символу серийника ('2' — избегать, '3' — допустимо)": "○ FCC AK8CFIZCT1A = BDM-020 / BDM-030 (CFI-ZCT1W) — check 2nd serial char ('2' = avoid, '3' = acceptable)", "✕ FCC AK8CFIZCT1 (без суффикса A/B) = BDM-010 (CFI-ZCT1W) — Избегать (ранняя ревизия)": "✕ FCC AK8CFIZCT1 (no A/B suffix) = BDM-010 (CFI-ZCT1W) — Avoid (early revision)", "○ Модель CFI-ZCT1W (BDM-010..050) — введите FCC ID (AK8CFIZCT1/1A/1B) или серийный номер (2-й символ 1–5)": "○ Model CFI-ZCT1W (BDM-010..050) — enter FCC ID (AK8CFIZCT1/1A/1B) or serial (2nd char 1–5)", "Укажите модель (CFI-ZCT2W / BDM-050), FCC ID (AK8CFIZCT1B/2) или серийный номер (напр. G523…)": "Enter model (CFI-ZCT2W / BDM-050), FCC ID (AK8CFIZCT1B/2), or serial (e.g. G523…)",
+    "Своя папка": "Custom Folder", "ПК": "PC", "✨ Есть DualSense-мод": "✨ DualSense Mod Available", "🛡 Подготовить к онлайну": "🛡 Prepare for Online", "Готово к автоподстройке": "Ready for auto-adapt", "Авто-уступка игре (для прямого мода DualSense)": "Auto-Yield to game (for direct DualSense mod)", "Эмулятор (гироскоп + курки)": "Emulator (Gyro + Triggers)", "Вестерн (RDR2)": "Western (RDR2)", "Авто · Вестерн (RDR2)": "Auto · Western (RDR2)", "Хоррор": "Survival Horror", "Авто · Хоррор": "Auto · Survival Horror", "Авто · Лук и приключения": "Auto · Bow & Adventure", "Стелс и экшен": "Stealth & Action", "Авто · Стелс и экшен": "Auto · Stealth & Action", "Ближний бой": "Melee Combat", "Авто · Ближний бой": "Auto · Melee Combat", "Экшен / RPG": "Action / RPG", "Авто · Экшен / RPG": "Auto · Action / RPG",
+    "Включён авто-профиль «Вестерн (RDR2)» — револьверы, лук и лассо подстраиваются сами.": "Auto-profile \"Western (RDR2)\" enabled — revolvers, bow & lasso adapt automatically.", "DS5SenseLink сам подстраивает курки и вибрацию под эту игру": "DS5SenseLink automatically tunes triggers & haptics for this game", "У игры есть своя поддержка DualSense по USB: при запуске мост сам уступит ей геймпад (авто-уступка), чтобы не было конфликтов": "Native USB DualSense support: the bridge automatically yields on launch to avoid conflicts", "Передаёт в эмулятор движения гироскопа и сопротивление курков": "Streams gyroscope motion & trigger resistance to the emulator", "Встроенная автоподстройка уже работает сама. Скопируйте команду, если хотите переключать режим из Playnite или bat-скрипта.": "Built-in auto-adapt already works automatically. Copy this command to switch presets from Playnite or a batch script.",
+    "🆕 Обнаружена новая игра": "🆕 New Game Detected", "Выберите тип игры в 1 клик — DS5SenseLink запомнит её для автонастройки.": "Choose game type in 1 click — DS5SenseLink will remember it for auto-adapt.", "🎮 Родной DualSense (USB)": "🎮 Native DualSense (USB)", "✕ Не игра": "✕ Not a Game", "✨ Доступен DualSense-мод": "✨ DualSense Mod Available", "Базовый профиль уже активен. Можно установить проверенный мод для полных эффектов в игре:": "Base profile is already active. You can install a verified mod for full in-game effects:", "Установить в 1 клик (SHA-256)": "1-Click Install (SHA-256)", "Не напоминать": "Don't Remind", "Открыть GitHub ↗": "Open GitHub ↗", "GitHub (вручную) ↗": "GitHub (Manual) ↗", "Установить (SHA-256)": "Install (SHA-256)", "📁 Выбрать .zip": "📁 Choose .zip", "Восстановить": "Repair", "Установить": "Install", "Обновление": "Update",
+    "SHA-256 вычислен": "SHA-256 computed", "✓ Файлы целы": "✓ Files Intact", "⚠ Бэкап повреждён": "⚠ Backup Corrupt", "⚠ Бэкап повреждён — проверьте файлы игры в Steam/Epic": "⚠ Backup corrupt — verify game files in Steam/Epic", "⚠ Требуется проверка файлов": "⚠ File verification required", "Резервная копия повреждена — выполните проверку целостности файлов игры в Steam или Epic Games перед входом в Online.": "Backup is corrupt — verify game file integrity in Steam or Epic Games before entering Online.", "⚠ Включён Steam Input — отключите в свойствах игры, чтобы заработали родные курки.": "⚠ Steam Input is enabled — disable it in game properties for native triggers.", "Скопировать steam:// ссылку": "Copy steam:// link", "По фильтру ничего не найдено.": "No games match the current filter.", "Что добавляет:": "What it adds:", "Сводка отзывов и нюансы:": "Community summary & notes:", "Подключение:": "Connection:", "В паре с:": "Pair with:", "Что добавляет и отзывы игроков": "What it adds & player feedback", "Требует:": "Requires:", "Зависимости мода": "Mod dependencies", "Ставить отдельно не нужно, если выбранный DualSense-мод их не требует — смотрите блок «Требует» на карточке мода.": "No need to install separately unless your chosen DualSense mod lists it under Requires.", "папка игры": "game folder",
+    "курки оружия": "weapon triggers", "нативная вибрация USB": "native USB haptics", "авто-уступка игре (без конфликтов)": "auto-yield to game (zero conflicts)", "адаптивные курки": "adaptive triggers", "работает через встроенный мост": "works via built-in bridge", "иконки кнопок PlayStation": "PlayStation button icons", "телеметрия тормоза и газа": "brake & throttle telemetry", "вибрация дороги": "road vibration", "служебный загрузчик модов": "helper mod loader", "помощник для DualSense": "DualSense helper", "снижает просадки FPS": "reduces FPS drops", "стабильная вибрация без отвалов": "stable haptics without drops", "вибрация DualSense": "DualSense haptics", "иконки PlayStation": "PlayStation icons",
+    "Код настроек": "Recipe code", "Команда для Playnite / скрипта": "Playnite / script command", "Параметры звука Windows": "Windows Sound settings", "Свойства игры Steam": "Steam game properties", "Ссылка Steam": "Steam link", "Проверка целостности Steam": "Steam file verification", "📜 Лицензии": "📜 Licenses", "Открыть /api/legal/notices ↗": "Open /api/legal/notices ↗", "Лицензии и уведомления OSS": "OSS Licenses & Notices", "📜 Лицензия проекта и уведомления сторонних библиотек (LICENSE / NOTICE / THIRD_PARTY_LICENSES)": "📜 Project License & Third-Party Notices (LICENSE / NOTICE / THIRD_PARTY_LICENSES)", "Тексты лицензий (LICENSE / NOTICE / THIRD_PARTY_LICENSES.txt) недоступны.": "License texts (LICENSE / NOTICE / THIRD_PARTY_LICENSES.txt) unavailable.", "Загрузка лицензий…": "Loading licenses…",
+    "Библиотека игр и состояние модов обновлены.": "Game library & mod status refreshed.", "Настройки курков из кода успешно применены!": "Trigger settings from recipe applied!", "Код настроек должен начинаться с префикса DSB1: или DSB2:": "Recipe code must start with DSB1: or DSB2:", "Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён.": "Support bundle dualsense-support-bundle.json (Zero-PII) saved.", "Включена автоматическая тема по настройкам Windows.": "Automatic OS theme enabled.", "Напоминание о моде скрыто для этой игры.": "Mod reminder hidden for this game.", "Локальная папка игр добавлена.": "Local game folder added.", "Папка удалена из сканирования.": "Folder removed from scanning.", "Откатить мод?": "Rollback mod?", "Откатить все моды?": "Rollback all mods?", "Удалить свою игру?": "Delete custom game?", "Удалить папку из сканирования?": "Remove folder from scan?", "Профиль по умолчанию сброшен.": "Default profile reset.",
+    "Разное усилие на курке R2 для револьверов, винтовок, дробовиков и тугого натяжения лука": "Per-weapon R2 trigger resistance for revolvers, rifles, shotguns & tight bow draw", "Натяжение лассо, отдача при стрельбе и ощутимые удары в рукопашных драках": "Lasso tension, gunfire recoil & tactile punches in melee brawls", "Вибрация копыт коня, езды в повозке, погоды и сердцебиения при низком здоровье": "Haptics for horse hooves, wagon rides, weather & low-health heartbeat", "Меняет все подсказки кнопок в меню и бою на аккуратные иконки PlayStation (✕/○/□/△)": "Replaces all menu & combat prompts with crisp PlayStation icons (✕/○/□/△)", "Не влияет на производительность и не конфликтует с мостом": "Zero performance impact and no bridge conflicts", "Полностью совместим с модами курков OldKrab и RDR2 DSX Rumble": "Fully compatible with OldKrab and RDR2 DSX Rumble trigger mods",
+    "Сопротивление курков при стрельбе из разного оружия": "Weapon-specific adaptive trigger resistance", "Усиленная вибрация при стрельбе, скачке на коне и столкновениях": "Enhanced vibration for shooting, horseback riding & impacts", "Настройка силы эффектов прямо в игре через встроенное меню по клавише F11": "Tune effect strength in-game via built-in F11 menu", "Работает через встроенный мост программы — проще переживает патчи игры": "Works via the built-in bridge — survives game patches more easily", "Отдельные настраиваемые кривые сопротивления курков для каждого типа оружия": "Custom adaptive trigger curves per weapon class", "Усиленное ощущение переключения передач, газа и тормоза в автомобилях": "Enhanced gear shift, throttle & brake feel in vehicles", "Работает через встроенный мост программы — даже по Bluetooth": "Works via the built-in bridge — even over Bluetooth", "Безопасный локальный импорт .zip с резервной копией и откатом в 1 клик": "Safe local .zip import with backup & 1-click rollback",
+    "Адаптивные курки для огнестрельного оружия, лука и прицеливания": "Adaptive triggers for firearms, bow & aiming", "Упругое сопротивление педалей газа и тормоза при вождении": "Springy throttle & brake pedal resistance while driving", "Гибкая настройка эффектов в игре через меню NativeUI": "In-game effect tuning via NativeUI menu", "Работает через встроенный мост программы без платных приложений": "Works via the built-in bridge with no paid apps", "Отдельные профили нажатия курков для пистолетов, автоматов, снайперских винтовок и дробовиков": "Dedicated trigger profiles for pistols, rifles, snipers & shotguns", "Подсветка геймпада меняется под цвет Майкла, Франклина, Тревора и мигает при погоне полиции": "Lightbar matches Michael, Franklin & Trevor and flashes during police chases", "Встроенное меню настроек внутри игры по клавише F10": "Built-in in-game settings menu on F10",
+    "Собственное ощущение на курке R2 для всех форм оружия: «Захват», «Осколок», «Вращение», «Пробой», «Заряд» и «Всплеск»": "Unique R2 trigger feel for all Service Weapon forms: Grip, Shatter, Spin, Pierce, Charge & Surge", "Чёткий щелчок спуска и ощущение пустой обоймы при разряженном оружии": "Crisp trigger break and empty-clip click when out of ammo", "Отдельные профили сопротивления курка R2 для плазменного резака, импульсной винтовки, труборезов и другого оружия": "Dedicated R2 trigger profiles for Plasma Cutter, Pulse Rifle, Ripper & more", "Ощутимый «пустой щелчок» курка, когда в обойме закончились патроны": "Tactile empty-clip click when ammo runs out", "Разная тяжесть спуска для дробовика, супердробовика, пулемёта, рельсотрона и BFG": "Distinct trigger weight for Shotgun, Super Shotgun, Chaingun, Gauss Cannon & BFG", "Отдельные ощущения на курках для модификаций и альтернативных режимов стрельбы": "Distinct trigger feel for weapon mods & alt-fire modes",
+    "Нарастающее натяжение тетивы на курке при стрельбе из лука и арбалета": "Progressive bowstring & crossbow draw tension on trigger", "Отдельное ощущение при зарядке заклинаний и удержании блока щитом": "Distinct trigger feel while charging spells & holding shield block", "Адаптивные курки для лука, магии и ближнего боя в Skyrim SE": "Adaptive triggers for bow, magic & melee in Skyrim SE", "Адаптивные курки для огнестрельного и энергетического оружия Fallout 4": "Adaptive triggers for ballistic & energy weapons in Fallout 4", "Удерживает родную хаптику, курки и динамик геймпада активными всю игровую сессию": "Keeps native DualSense haptics, triggers & speaker active all session", "Убирает баг порта, из-за которого приходилось шевелить мышью или сворачивать игру": "Fixes the PC port bug that forced mouse nudges or alt-tabbing", "Не изменяет файлы игры и полностью безопасна для сохранений": "Does not modify game files and is completely save-safe",
+    "Реалистичная пульсация ABS на левом курке (L2) при блокировке колёс": "Realistic ABS pulse on L2 during wheel lockup", "Сопротивление и дрожь пробуксовки на правом курке (R2) при разгоне": "Wheelspin resistance & rumble on R2 under acceleration", "Тонкая настройка кривых педалей и дорожной отдачи под свой стиль вождения": "Fine-tune pedal curves & road feedback to your driving style", "Не трогает файлы игры — безопасно для онлайна, работает по Data Out телеметрии": "Never touches game files — online-safe via Data Out telemetry", "Улучшенная помощь в рулении с геймпада и гироскопом в Assetto Corsa": "Improved gamepad & gyro steering assist in Assetto Corsa", "Прогрессивные курки газа и тормоза с пульсацией ABS и отсечкой оборотов": "Progressive throttle & brake triggers with ABS pulse & rev limiter", "Вибрация двигателя, поребриков, пробуксовки и неровностей трассы": "Engine, curb, wheelspin & track surface haptics",
+    "Полная родная 4-канальная вибрация и курки Sony без провода — ПК видит геймпад как подключённый по USB": "Full wireless Sony 4-ch HD haptics & triggers — PC sees a native USB DualSense", "Поддерживает свежие ревизии DualSense (включая CFI-ZCT2W / BDM-060) и DualSense Edge": "Supports latest DualSense revisions (incl. CFI-ZCT2W / BDM-060) & DualSense Edge", "Работает в играх с жёсткими античитами без установки драйверов в Windows": "Works in strict anti-cheat games with zero Windows drivers", "Простая прошивка копированием одного файла .uf2 на плату": "Simple flashing by copying one .uf2 file onto the board", "Подгружает .asi-плагины и скрипты при запуске игры": "Loads .asi plugins and scripts on game launch", "Открытый проект ThirteenAG с высокой репутацией в сообществе": "Trusted open-source ThirteenAG community loader", "Требуется для dualsense4GTA5, DualSenseV и RDR2 DSX Rumble": "Required for dualsense4GTA5, DualSenseV & RDR2 DSX Rumble", "Поддерживает Skyrim Special Edition и Anniversary Edition": "Supports Skyrim Special Edition & Anniversary Edition",
+    "Открытый код (MIT) и безопасная установка из .zip с откатом": "Open-source (MIT) with safe .zip install & rollback", "Открытый код (MIT) и установка из .zip с откатом в 1 клик": "Open-source (MIT) with 1-click rollback .zip install", "Открытый исходный код (MIT) и простой мастер установки": "Open-source (MIT) with simple installer wizard", "Открытый исходный код (MIT) и понятный мастер установки": "Open-source (MIT) with straightforward installer wizard", "Открытый исходный код (MIT) от автора популярного мода для Control": "Open-source (MIT) by the author of the popular Control mod", "Прямое управление геймпадом без лишних программ в фоне": "Direct controller access without extra background apps", "Прямая работа с геймпадом без сторонних платных приложений": "Direct controller support without paid third-party apps", "Работает автономно без сторонних программ-посредников": "Runs standalone without third-party middleware", "Работает через встроенный мост DS5SenseLink": "Works via the built-in DS5SenseLink bridge",
+    "Работает тихо в фоне с минимальной нагрузкой на систему": "Runs quietly in the background with minimal overhead", "Не изменяет файлы игры — запускается как внешнее приложение": "Does not modify game files — runs as an external app", "USB HD-вибрация выстрелов и окружения без сторонних эмуляторов": "USB HD haptics for gunshots & environment without emulators", "Детальная HD-вибрация по USB и динамическая подсветка геймпада": "Detailed USB HD haptics & dynamic controller lightbar", "Динамическая подсветка геймпада под игровые события": "Dynamic controller lightbar synced to game events", "Работает напрямую с InputNext без платных приложений": "Works directly with InputNext without paid apps", "Позволяет запускать C#-моды внутри GTA V (Legacy)": "Enables C# script mods in GTA V (Legacy)", "Позволяет запускать сторонние C#-моды внутри Red Dead Redemption 2": "Enables third-party C# script mods in Red Dead Redemption 2", "Необходим для работы dualsense4GTA5 и DualSenseV": "Required for dualsense4GTA5 & DualSenseV",
+    "Для OldKrab и RDR2 DSX Rumble v1.8.2 (чистый C++ .asi) не требуется": "Not needed for OldKrab or RDR2 DSX Rumble v1.8.2 (pure C++ .asi)", "Для DualSense-модов каталога отдельно не требуется (DualSenseV вшивает её сам)": "Not needed separately for catalog DualSense mods (bundled in DualSenseV)", "Проверенная временем открытая библиотека сообщества (Zlib)": "Battle-tested open-source community library (Zlib)", "Открытая и лёгкая библиотека (MIT)": "Lightweight open-source library (MIT)", "Полностью открытый исходный код под лицензией MIT": "Fully open-source under the MIT license", "Полностью бесплатный открытый проект без подписок": "Completely free open-source project without subscriptions", "Отображает удобные меню настроек сторонних C#-модов прямо поверх игры": "Renders in-game menus for third-party C# mods", "Удобная панель настроек прямо внутри игры": "Convenient in-game settings overlay", "Поддерживает современные версии скриптовых модов RDR2": "Supports modern RDR2 script mods", "Поддержка подключения как по USB, так и по Bluetooth": "Supports both USB and Bluetooth connections",
+    "Передача адаптивных курков, HD-вибрации по USB и подсветки геймпада": "Adaptive triggers, USB HD haptics & lightbar output", "Прямая поддержка DualSense и DualSense Edge без программ-эмуляторов": "Native DualSense & DualSense Edge support without emulators", "Контроль целостности файлов по списку SHA256SUMS": "File integrity verification via SHA256SUMS", "Подсветка геймпада реагирует на здоровье, розыск и события в мире": "Lightbar reacts to health, wanted level & world events", "Базовый агент управления курками DualSense для ПК": "Core DualSense PC adaptive trigger agent", "Поддержка клиент-серверных профилей для разработчиков и энтузиастов": "Client-server profile support for developers & enthusiasts", "Гибкие профили настроек в текстовых файлах TOML": "Flexible TOML text configuration profiles", "Отдельный открытый мост (MIT) для экспериментов с вибрацией и курками": "Standalone open-source bridge (MIT) for haptics & trigger experiments", "Графическая оболочка на Windows для настройки адаптера Pico 2 W": "Windows GUI for configuring the Pico 2 W adapter",
+    "Гибкая настройка мёртвых зон, подсветки, звука и уровня заряда": "Customizable deadzones, lightbar, audio & battery settings", "Частые обновления с поддержкой кнопки микрофона и режимов совместимости": "Frequent updates with mic button & compatibility mode support", "Эмуляция геймпада Xbox 360 и DualShock 4 для старых игр": "Xbox 360 & DualShock 4 emulation for older games", "Настройка тачпада как мыши, гироскопа и пользовательских курков": "Touchpad-as-mouse, gyro & custom trigger controls",
   };
 
   const EN_RX = [
@@ -603,10 +565,19 @@
     [/^([0-9–-]+)\s*ч\s*·\s*(.+)$/i, (_m, h, rest) => `${h} h · ${translateTextToEn(rest)}`], [/^База:\s*встроенная\s*·\s*\+(\d+)\s*игр\s*\/\s*\+(\d+)\s*модов$/i, "Catalog: Built-in · +$1 games / +$2 mods"],
     [/^S\/N:\s*<скрыто>$/i, "S/N: <redacted>"], [/^([0-9.]+)\s*Гц$/i, "$1 Hz"], [/^([0-9.]+)\s*\/\s*([0-9.]+)\s*\/\s*([0-9.]+)\s*мс$/i, "$1 / $2 / $3 ms"], [/^([0-9.]+)\s*мс$/i, "$1 ms"],
     [/^Mute \+ Options \(1\.5с\)$/i, "Mute + Options (1.5s)"], [/^D-Pad \/ Стик · (.+)$/i, "D-Pad / Stick · $1"],
-    [/^(.+?)\s*—\s*Релиз GitHub \(откроется в новой вкладке\)$/i, "$1 — GitHub Release (opens in new tab)"], [/^(.+?)\s*—\s*Открыть NexusMods \(откроется в новой вкладке\)$/i, "$1 — Open NexusMods (opens in new tab)"],
-    [/^(Активировать|Клонировать|Удалить)\s*—\s*(.+)$/i, (_m, v, rest) => `${v === "Активировать" ? "Activate" : v === "Клонировать" ? "Clone" : "Delete"} — ${translateTextToEn(rest)}`],
-    [/^Переключить на (светлую|тёмную) тему$/i, (_m, t) => `Switch to ${t === "светлую" ? "light" : "dark"} theme`],
-    [/^(L2|R2):\s*Ожидание\s*·\s*(S\d+)$/i, "$1: Standby · $2"], [/^Сборка Windows\s+(\d+)\s+поддерживает попроцессный WASAPI loopback-захват\.$/i, "Windows Build $1 supports per-process WASAPI loopback capture."],
+    [/^(.+?)\s*—\s*Релиз GitHub \(откроется в новой вкладке\)$/i, "$1 — GitHub Release (opens in new tab)"], [/^(.+?)\s*—\s*Открыть NexusMods \(откроется в новой вкладке\)$/i, "$1 — Open NexusMods (opens in new tab)"], [/^(.+?)\s*\(откроется в новой вкладке\)$/i, (_m, r) => `${translateTextToEn(r)} (opens in new tab)`],
+    [/^(Активировать|Клонировать|Удалить|Откатить|Сбросить|Восстановить|Обновить|Установить \(SHA-256\)|📁 Выбрать \.zip|🛡 Подготовить к онлайну|Выбрать в Mod Hub|GitHub \(вручную\) ↗)\s*—\s*(.+)$/i, (_m, v, rest) => `${own(EN_EXACT, v) || v} — ${translateTextToEn(rest)}`],
+    [/^Переключить на (светлую|тёмную) тему$/i, (_m, t) => `Switch to ${t === "светлую" ? "light" : "dark"} theme`], [/^Применить режим «(.+)»$/i, (_m, p) => `Apply "${translateTextToEn(p)}" mode`], [/^Установит вместе с зависимостями:\s*(.+)$/i, "Installs with dependencies: $1"],
+    [/^DualSense-моды\s*\((\d+)\)(\s*·\s*⚠\s*проверьте файлы)?$/i, (_m, n, w) => `DualSense Mods (${n})${w ? " · ⚠ check files" : ""}`], [/^Вспомогательные загрузчики\s*\((\d+)\)$/i, "Helper Loaders ($1)"], [/^🔧\s*Вспомогательные загрузчики\s*\((\d+)\)\s*—\s*нужны только для отдельных модов$/i, "🔧 Helper Loaders ($1) — only needed by specific mods"],
+    [/^Установлен:\s*(.+)$/i, "Installed: $1"], [/^Игра:\s*(.+?)\s*·\s*файлов:\s*(\d+)(?:,\s*бэкапов:\s*(\d+))?\.?$/i, (_m, g, f, b) => `Game: ${g === "папка игры" ? "game folder" : g} · files: ${f}${b ? `, backups: ${b}` : ""}.`], [/^(SHA-256:\s*[a-f0-9]+)\s*·\s*Ручной запуск\/прошивка пользователем$/i, "$1 · Manual launch/flash by user"],
+    [/^⚠\s*После патча пропало:\s*(\d+)$/i, "⚠ Missing after patch: $1"], [/^⚠\s*Пропало файлов:\s*(\d+)$/i, "⚠ Missing files: $1"], [/^(.+?)\s*\(нужно установить\)$/i, "$1 (install required)"], [/^✨\s*Доступен DualSense-мод:\s*(.+)$/i, "✨ DualSense Mod Available: $1"],
+    [/^Обнаружена нераспознанная игра\s+(.+?)\.\s*Выберите режим в 1 клик:$/i, "Unrecognized game $1 detected. Choose a mode in 1 click:"], [/^✓\s*(.+)$/, (_m, p) => { const tr = translateTextToEn(p); return tr !== p ? `✓ ${tr}` : _m; }],
+    [/^(.+?):\s*скопировано в буфер обмена\.$/i, (_m, l) => `${translateTextToEn(l)}: copied to clipboard.`], [/^(Код настроек|Команда для Playnite \/ скрипта|Параметры звука Windows|Свойства игры Steam|Ссылка Steam|Проверка целостности Steam):\s*(.+)$/i, (_m, l, r) => `${translateTextToEn(l)}: ${r}`],
+    [/^Применён режим «(.+)» для (.+)\.$/i, (_m, p, g) => `Applied "${translateTextToEn(p)}" mode for ${g}.`], [/^Включён авто-профиль «(.+)» для (.+) — курки подстраиваются автоматически\.$/i, (_m, p, g) => `Auto-profile "${translateTextToEn(p)}" enabled for ${g} — triggers adapt automatically.`],
+    [/^Запомнили (.+) → (.+)\.$/i, "Remembered $1 → $2."], [/^Авто-уступка прямому моду для «(.+)» (включена|отключена)\.$/i, (_m, g, s) => `Direct-mod Auto-Yield for "${g}" ${s === "включена" ? "enabled" : "disabled"}.`], [/^(Установлено|Обновлено):\s*(.+?)(\s*\(Авто-уступка игре включена\))?\.$/i, (_m, a, id, y) => `${a === "Обновлено" ? "Updated" : "Installed"}: ${id}${y ? " (Auto-Yield enabled)" : ""}.`],
+    [/^Откачено модов:\s*(\d+),\s*восстановлено файлов:\s*(\d+)\.$/i, "Rolled back mods: $1, restored files: $2."], [/^Откат (.+?):\s*удалено (\d+),\s*восстановлено (\d+)\.$/i, "Rollback $1: removed $2, restored $3."], [/^Мод (.+?) откачен из резервной копии\.$/i, "Mod $1 rolled back from backup."], [/^Игра «(.+)» (добавлена в библиотеку|удалена из библиотеки)\.$/i, (_m, g, a) => `Game "${g}" ${a.startsWith("добавлена") ? "added to library" : "removed from library"}.`],
+    [/^Найдено игр:\s*(\d+)$/i, "Games found: $1"], [/^Показано модов:\s*(\d+)$/i, "Mods shown: $1"],
+    [/^(L2|R2):\s*([^·]+?)\s*·\s*(S\d+)$/i, (_m, s, m, loc) => `${s}: ${translateTextToEn(m.trim())} · ${loc}`], [/^Сборка Windows\s+(\d+)\s+поддерживает попроцессный WASAPI loopback-захват\.$/i, "Windows Build $1 supports per-process WASAPI loopback capture."],
     [/^(L2|R2):\s*([^·]+?)\s*·\s*([^(]+?)\s*\((S\d+)\)$/i, (_m, s, mode, st, loc) => `${s}: ${translateTextToEn(mode)} · ${translateTextToEn(st)} (${loc})`],
     [/^Конфликтов Steam Input для нативных игр не найдено \(глобально:\s*(.+)\)\.$/i, (_m, g) => `No Steam Input conflicts for native games (global: ${g === "неизвестно" ? "unknown" : g === "вкл" ? "on" : g === "выкл" ? "off" : g}).`],
     [/^Локальный UDP\s+(\S+)\s+свободен для модов DSX(.*)$/i, "Local UDP $1 is available for DSX mods$2"], [/^Сторона\s+(LEFT|RIGHT)\s*·\s*Зона\s+(\d+)\s*=\s*(.+)$/i, "Side $1 · Zone $2 = $3"],
@@ -651,7 +622,8 @@
     return raw;
   }
 
-  const origTextMap = new WeakMap(), origAttrMap = new WeakMap();
+  const origTextMap = new WeakMap(), origAttrMap = new WeakMap(), lastTrTextMap = new WeakMap(), lastTrAttrMap = new WeakMap();
+  const I18N_ATTRS = ["placeholder", "title", "aria-label"];
   let domObserver = null, rafPending = false, origDocTitle = "";
 
   function isSkippedEl(el) {
@@ -662,7 +634,50 @@
     }
     return false;
   }
-
+  function translateTextNodeEn(node) {
+    const cv = node.nodeValue || "";
+    if (!hasCyrillic(cv)) {
+      if (origTextMap.has(node) && lastTrTextMap.get(node) !== cv) { origTextMap.delete(node); lastTrTextMap.delete(node); }
+      return;
+    }
+    if (!origTextMap.has(node) || lastTrTextMap.get(node) !== cv) origTextMap.set(node, cv);
+    const nv = translateTextToEn(cv);
+    lastTrTextMap.set(node, nv);
+    if (nv !== cv) node.nodeValue = nv;
+  }
+  function hasCyrillicAttr(el) {
+    if (!el || el.nodeType !== 1 || typeof el.getAttribute !== "function") return false;
+    for (let i = 0; i < I18N_ATTRS.length; i += 1) { const v = el.getAttribute(I18N_ATTRS[i]); if (v && hasCyrillic(v)) return true; }
+    return false;
+  }
+  function hasDescendantCyrillicAttr(el) {
+    if (!el || !el.querySelectorAll) return false;
+    const list = el.querySelectorAll("[placeholder],[title],[aria-label]");
+    for (let i = 0; i < list.length; i += 1) { if (hasCyrillicAttr(list[i])) return true; }
+    return false;
+  }
+  function applyElAttrs(el, lang) {
+    if (!el || el.nodeType !== 1 || isSkippedEl(el) || typeof el.getAttribute !== "function") return;
+    let saved = origAttrMap.get(el), last = lastTrAttrMap.get(el);
+    if (lang === "en") {
+      for (let i = 0; i < I18N_ATTRS.length; i += 1) {
+        const a = I18N_ATTRS[i], val = el.getAttribute(a);
+        if (!val) continue;
+        if (!hasCyrillic(val)) {
+          if (saved && Object.prototype.hasOwnProperty.call(saved, a) && (!last || last[a] !== val)) { delete saved[a]; if (last) delete last[a]; }
+          continue;
+        }
+        if (!saved) { saved = {}; origAttrMap.set(el, saved); }
+        if (!last) { last = {}; lastTrAttrMap.set(el, last); }
+        if (!Object.prototype.hasOwnProperty.call(saved, a) || last[a] !== val) saved[a] = val;
+        const tr = translateTextToEn(val); last[a] = tr;
+        if (tr !== val) el.setAttribute(a, tr);
+      }
+    } else if (saved) {
+      Object.entries(saved).forEach(([a, orig]) => { if (el.getAttribute(a) !== orig) el.setAttribute(a, orig); });
+      origAttrMap.delete(el); lastTrAttrMap.delete(el);
+    }
+  }
   function applyNodeLang(root, lang) {
     if (!root || typeof document === "undefined") return;
     if (typeof document.createTreeWalker === "function") {
@@ -670,51 +685,25 @@
       let node = tw.nextNode();
       while (node) {
         if (!isSkippedEl(node.parentNode)) {
-          if (lang === "en") {
-            const curVal = node.nodeValue || "";
-            if (hasCyrillic(curVal)) {
-              origTextMap.set(node, curVal);
-              const nextVal = translateTextToEn(curVal);
-              if (nextVal !== curVal) node.nodeValue = nextVal;
-            }
-          } else if (origTextMap.has(node)) {
+          if (lang === "en") translateTextNodeEn(node);
+          else if (origTextMap.has(node)) {
             const orig = origTextMap.get(node);
             if (node.nodeValue !== orig) node.nodeValue = orig;
-            origTextMap.delete(node);
+            origTextMap.delete(node); lastTrTextMap.delete(node);
           }
         }
         node = tw.nextNode();
       }
     }
-    const attrs = ["placeholder", "title", "aria-label"];
+    if (root.nodeType === 1) applyElAttrs(root, lang);
     const els = root.querySelectorAll ? root.querySelectorAll("[placeholder],[title],[aria-label]") : [];
-    for (let i = 0; i < els.length; i += 1) {
-      const el = els[i];
-      if (isSkippedEl(el)) continue;
-      let saved = origAttrMap.get(el);
-      if (lang === "en") {
-        attrs.forEach((a) => {
-          const val = el.getAttribute(a);
-          if (val && hasCyrillic(val)) {
-            if (!saved) { saved = {}; origAttrMap.set(el, saved); }
-            saved[a] = val;
-            const tr = translateTextToEn(val);
-            if (tr !== val) el.setAttribute(a, tr);
-          }
-        });
-      } else if (saved) {
-        Object.entries(saved).forEach(([a, orig]) => { if (el.getAttribute(a) !== orig) el.setAttribute(a, orig); });
-        origAttrMap.delete(el);
-      }
-    }
+    for (let i = 0; i < els.length; i += 1) applyElAttrs(els[i], lang);
   }
-
   function applyDomLanguage(lang) {
     if (typeof document === "undefined" || !document.documentElement) return;
     document.documentElement.setAttribute("data-lang", lang); document.documentElement.setAttribute("lang", lang);
     if (!origDocTitle && document.title) origDocTitle = document.title;
-    if (lang === "en") document.title = translateTextToEn(origDocTitle || document.title);
-    else if (origDocTitle) document.title = origDocTitle;
+    if (lang === "en") document.title = translateTextToEn(origDocTitle || document.title); else if (origDocTitle) document.title = origDocTitle;
     if (document.body) applyNodeLang(document.body, lang);
     const btn = document.getElementById("dsb-lang-toggle");
     if (btn) {
@@ -725,7 +714,6 @@
     const obsLang = document.getElementById("obs-b-lang");
     if (obsLang && obsLang.value !== lang) { obsLang.value = lang; obsLang.dispatchEvent(new Event("change", { bubbles: true })); }
   }
-
   function syncObserver() {
     if (domObserver) { domObserver.disconnect(); domObserver = null; }
     if (currentLang !== "en" || typeof MutationObserver !== "function" || !document.body) return;
@@ -735,18 +723,17 @@
       for (let i = 0; i < records.length; i += 1) {
         const r = records[i];
         if (r.type === "characterData" && r.target && r.target.nodeType === 3 && !isSkippedEl(r.target.parentNode)) {
-          const cv = r.target.nodeValue || "";
-          if (hasCyrillic(cv)) { origTextMap.set(r.target, cv); const nv = translateTextToEn(cv); if (nv !== cv) r.target.nodeValue = nv; }
+          translateTextNodeEn(r.target);
         } else if (r.addedNodes && r.addedNodes.length) {
           for (let j = 0; j < r.addedNodes.length; j += 1) {
             const an = r.addedNodes[j];
-            if (an.nodeType === 3 && !isSkippedEl(an.parentNode) && hasCyrillic(an.nodeValue || "")) {
-              origTextMap.set(an, an.nodeValue); const nv = translateTextToEn(an.nodeValue); if (nv !== an.nodeValue) an.nodeValue = nv;
-            } else if (an.nodeType === 1 && !isSkippedEl(an) && hasCyrillic(an.textContent || "")) {
-              if (an.childNodes.length === 1 && an.firstChild.nodeType === 3 && !an.hasAttribute("placeholder") && !an.hasAttribute("title") && !an.hasAttribute("aria-label")) {
-                const cv = an.firstChild.nodeValue || "";
-                if (hasCyrillic(cv)) { origTextMap.set(an.firstChild, cv); const nv = translateTextToEn(cv); if (nv !== cv) an.firstChild.nodeValue = nv; }
-              } else pendingRoots.add(an);
+            if (an.nodeType === 3 && !isSkippedEl(an.parentNode)) {
+              if (hasCyrillic(an.nodeValue || "")) translateTextNodeEn(an);
+            } else if (an.nodeType === 1 && !isSkippedEl(an)) {
+              const hasTxt = hasCyrillic(an.textContent || ""), selfAttr = hasCyrillicAttr(an);
+              if (hasTxt && !selfAttr && an.childNodes.length === 1 && an.firstChild.nodeType === 3) translateTextNodeEn(an.firstChild);
+              else if (!hasTxt && selfAttr && (!an.childNodes || !an.childNodes.length)) applyElAttrs(an, "en");
+              else if (hasTxt || selfAttr || hasDescendantCyrillicAttr(an)) pendingRoots.add(an);
             }
           }
         }

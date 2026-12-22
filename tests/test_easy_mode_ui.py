@@ -1120,7 +1120,8 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
                 '#easy-games-list [data-game-id="rdr2"] .badge'
             ).all_text_contents()
             assert "v1.4.0" in rdr2_badges and "NexusMods" in rdr2_badges
-            assert "Актуальная" in rdr2_badges
+            # SEC-002 pinned ultimate_asi_loader from floating "latest" to immutable tag v10.1.4
+            assert "v10.1.4" in rdr2_badges
             for bad_v in ("vv", "vlatest", "vNexusMods", "vR12"):
                 assert not any(bad_v in b for b in rdr2_badges), (
                     f"Garbled badge {bad_v} in {rdr2_badges}"

@@ -372,7 +372,8 @@ class _RollbackStubInstaller(ModInstaller):
     def list_installed(self) -> list[dict[str, object]]:
         return list(self._manifests)
 
-    def uninstall_mod(self, mod_id: str) -> dict[str, object]:
+    def uninstall_mod(self, mod_id: str, *, force: bool = False) -> dict[str, object]:
+        _ = force
         if mod_id == "mod_fail":
             raise ValueError("simulated uninstall error")
         return {"mod_id": mod_id, "restored_files": True}

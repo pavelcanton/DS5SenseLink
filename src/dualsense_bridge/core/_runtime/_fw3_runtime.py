@@ -273,7 +273,8 @@ class Fw3RuntimeCoordinator:
         p = primary_device_path
         with self._lock:
             gen, sgen, stopping = self._scan_gen, self._stop_gen, self._stopping
-        if stopping or (y := _chk_yield(yield_active, is_yielding)):
+        y = False if stopping else _chk_yield(yield_active, is_yielding)
+        if stopping or y:
             return self._abort_status(p, y)
         enum_fn = self._device_enumerator or enumerate_dualsense_hid_devices
         devs: Sequence[DeviceInfo] = (

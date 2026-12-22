@@ -6,8 +6,6 @@ import asyncio
 import contextlib
 import json
 import sys
-import threading
-import weakref
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
 
@@ -22,75 +20,58 @@ from pydantic import (
     model_validator,
 )
 
+import dualsense_bridge.core._runtime._easy_prefs as _ep
+import dualsense_bridge.core._runtime._pro_settings as _ps
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_live as _rl
 from dualsense_bridge import __version__
-from dualsense_bridge.core._runtime._config_backup import (
-    BackupImportMode,
-    ConfigBackupService,
-)
-from dualsense_bridge.core._runtime._easy_prefs import (
-    DEFAULT_GLOBAL_HOTKEYS,
-    DEFAULT_UI_OPEN_MODE,
-    HOTKEY_ACTIONS,
-    UiOpenMode,
-)
-from dualsense_bridge.core._runtime._pro_settings import (
-    resolve_engine_settings_store,
-    snapshot_engine_pro_settings,
-)
+from dualsense_bridge.core._runtime._config_backup import BackupImportMode, ConfigBackupService
+from dualsense_bridge.core._runtime._easy_prefs import UiOpenMode
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.win32_tray import build_tray_state
 from dualsense_bridge.doctor.checks import run_diagnostics
 from dualsense_bridge.doctor.report_export import build_support_bundle
+from dualsense_bridge.legal import format_legal_bundle_text, load_legal_documents
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
 from dualsense_bridge.transport.base import ConnectionMode
 from dualsense_bridge.web._client_discovery import find_chromium_app_browser
-from dualsense_bridge.web.http_utils import (
-    StrictBool,
-    StrictOptBool,
-    compat_ok_json,
-    error_response_for,
-    parse_json_object,
-    reject_null_fields,
-    require_empty_json_object,
-    strict_json_response,
-    strict_optional_str,
-    strict_str,
-    validate_catalog_id,
-    validate_str_list,
-)
+from dualsense_bridge.web.http_utils import StrictBool, StrictOptBool
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
-from dualsense_bridge.web.routes_live import APP_DSX_KEY, APP_ENGINE_KEY
+
+DEFAULT_GLOBAL_HOTKEYS, DEFAULT_UI_OPEN_MODE = _ep.DEFAULT_GLOBAL_HOTKEYS, _ep.DEFAULT_UI_OPEN_MODE
+HOTKEY_ACTIONS = _ep.HOTKEY_ACTIONS
+apply_pro_settings_live = _ps.apply_pro_settings_live
+resolve_engine_settings_store = _ps.resolve_engine_settings_store
+snapshot_engine_pro_settings = _ps.snapshot_engine_pro_settings
+compat_ok_json, error_response_for = _hu.compat_ok_json, _hu.error_response_for
+parse_json_object, reject_null_fields = _hu.parse_json_object, _hu.reject_null_fields
+require_empty_json_object, strict_json_response = (
+    _hu.require_empty_json_object, _hu.strict_json_response,
+)
+strict_optional_str, strict_str = _hu.strict_optional_str, _hu.strict_str
+validate_catalog_id, validate_str_list = _hu.validate_catalog_id, _hu.validate_str_list
+APP_DSX_KEY, APP_ENGINE_KEY = _rl.APP_DSX_KEY, _rl.APP_ENGINE_KEY
+DualStoreSnapshot = _rl.DualStoreSnapshot
+get_policy_lock, restore_dual_stores, snapshot_dual_stores = (
+    _rl.get_policy_lock, _rl.restore_dual_stores, _rl.snapshot_dual_stores,
+)
 
 APP_TRAY_KEY: web.AppKey[Any] = web.AppKey("tray", Any)
 
-_WEB_APP_MANIFEST_BODY: str = json.dumps(
-    {
-        "name": "DS5SenseLink",
-        "short_name": "DS5SenseLink",
-        "description": (
-            "Local-first DualSense PC Workbench for adaptive triggers, audio haptics and DSX"
-        ),
-        "start_url": "/",
-        "scope": "/",
-        "display": "standalone",
-        "background_color": "#0b1120",
-        "theme_color": "#0b1120",
-        "icons": [{"src": "/static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}],
-    },
-    separators=(",", ":"),
-)
-
-
+_WEB_APP_MANIFEST_BODY: str = json.dumps({
+    "name": "DS5SenseLink", "short_name": "DS5SenseLink",
+    "description": (
+        "Local-first DualSense PC Workbench for adaptive triggers, audio haptics and DSX"
+    ),
+    "start_url": "/", "scope": "/", "display": "standalone",
+    "background_color": "#0b1120", "theme_color": "#0b1120",
+    "icons": [{"src": "/static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}],
+}, separators=(",", ":"))
 async def _handle_web_manifest(_request: web.Request) -> web.Response:
     return web.Response(
-        text=_WEB_APP_MANIFEST_BODY,
-        content_type="application/manifest+json",
-        charset="utf-8",
-        headers={"Cache-Control": "no-cache"},
-    )
-
-
+        text=_WEB_APP_MANIFEST_BODY, content_type="application/manifest+json",
+        charset="utf-8", headers={"Cache-Control": "no-cache"})
 def _get_tray_from_app(app: web.Application) -> Any:
     raw = app.get(APP_TRAY_KEY)
     return raw[0] if isinstance(raw, list) and raw else raw
@@ -194,14 +175,37 @@ async def _handle_settings_get(request: web.Request) -> web.Response:
     return compat_ok_json(settings=settings)
 
 
+def _rollback_pro_reset(
+    engine: Any,
+    prior_settings: dict[str, Any] | None,
+    prior_baselines: dict[str, Any],
+    disk_snap: DualStoreSnapshot,
+) -> None:
+    if prior_settings is not None:
+        with contextlib.suppress(OSError, ValueError, RuntimeError, AttributeError):
+            apply_pro_settings_live(engine, prior_settings, select_default=True, flush=True)
+    _ps.restore_engine_baselines(engine, prior_baselines)
+    restore_dual_stores(disk_snap)
+
+
 def _reset_pro_settings_and_easy_chords(engine: Any) -> dict[str, Any]:
-    settings: dict[str, Any] = engine.reset_pro_settings()
-    get_store = getattr(engine, "get_easy_prefs_store", None)
-    if callable(get_store):
-        clear_chords = getattr(get_store(), "clear_chords_enabled", None)
-        if callable(clear_chords):
-            clear_chords()
-    return settings
+    with get_policy_lock(engine):
+        prior_settings: dict[str, Any] | None = None
+        with contextlib.suppress(OSError, ValueError, RuntimeError, AttributeError):
+            prior_settings = snapshot_engine_pro_settings(engine)
+        prior_baselines = _ps.snapshot_engine_baselines(engine)
+        disk_snap = snapshot_dual_stores(engine)
+        try:
+            settings: dict[str, Any] = engine.reset_pro_settings()
+            get_store = getattr(engine, "get_easy_prefs_store", None)
+            if callable(get_store):
+                clear_chords = getattr(get_store(), "clear_chords_enabled", None)
+                if callable(clear_chords):
+                    clear_chords()
+        except BaseException:
+            _rollback_pro_reset(engine, prior_settings, prior_baselines, disk_snap)
+            raise
+        return settings
 
 
 async def _handle_settings_reset(request: web.Request) -> web.Response:
@@ -217,52 +221,33 @@ async def _handle_settings_reset(request: web.Request) -> web.Response:
 
 
 async def _handle_config_export(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
+    engine, mgr = request.app[APP_ENGINE_KEY], request.app.get(APP_CATALOG_MANAGER_KEY)
     try:
-        svc = ConfigBackupService(engine, mgr)
-        bundle = await asyncio.to_thread(svc.export_bundle)
+        bundle = await asyncio.to_thread(ConfigBackupService(engine, mgr).export_bundle)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return strict_json_response({"ok": True, "data": bundle})
-
-
 async def _handle_config_import(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
+    engine, mgr = request.app[APP_ENGINE_KEY], request.app.get(APP_CATALOG_MANAGER_KEY)
     try:
-        raw = await parse_json_object(request)
-        req = ConfigImportRequest.model_validate(raw)
-        svc = ConfigBackupService(engine, mgr)
+        req = ConfigImportRequest.model_validate(await parse_json_object(request))
         res = await asyncio.to_thread(
-            svc.import_bundle, req.bundle, mode=req.mode, dry_run=req.dry_run
-        )
-    except (
-        ValidationError,
-        UnsafeTriggerOpcodeError,
-        ValueError,
-        UnicodeDecodeError,
-        RecursionError,
-    ) as exc:
+            ConfigBackupService(engine, mgr).import_bundle,
+            req.bundle, mode=req.mode, dry_run=req.dry_run)
+    except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError,
+            RecursionError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return strict_json_response({"ok": True, "data": res})
-
-
 async def _handle_doctor_bundle(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
+    engine, mgr = request.app[APP_ENGINE_KEY], request.app.get(APP_CATALOG_MANAGER_KEY)
     if request.query:
         return error_response_for(ValueError("Unexpected query parameter"), status=400)
     try:
         games = mgr.games if mgr is not None else None
         bundle = await asyncio.to_thread(
-            _build_support_bundle_sync,
-            engine,
-            _running_dsx_port(request.app),
-            catalog_games=games,
-        )
+            _build_support_bundle_sync, engine, _running_dsx_port(request.app), catalog_games=games)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return strict_json_response({"ok": True, "data": bundle})
@@ -372,58 +357,24 @@ class ConnectionPolicyRequest(BaseModel):
         return self
 
 
-_POLICY_LOCKS_GUARD = threading.Lock()
-_POLICY_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
-_FALLBACK_POLICY_LOCK = threading.RLock()
+def _collect_legal_notices_sync() -> dict[str, str]:
+    docs = load_legal_documents()
+    return {
+        "license": docs.get("LICENSE", ""),
+        "notice": docs.get("NOTICE", ""),
+        "third_party_licenses": docs.get("THIRD_PARTY_LICENSES.txt", ""),
+        "combined": format_legal_bundle_text(docs),
+    }
 
 
-def get_policy_lock(engine: Any) -> threading.RLock:
-    """Return a reentrant per-engine serialization lock without private engine attributes."""
-    with _POLICY_LOCKS_GUARD:
-        try:
-            lock = _POLICY_LOCKS.get(engine)
-            if lock is None:
-                lock = threading.RLock()
-                _POLICY_LOCKS[engine] = lock
-            return lock
-        except TypeError:
-            return _FALLBACK_POLICY_LOCK
-
-
-DualStoreSnapshot = tuple[
-    Any, tuple[bytes | None, bytes | None] | None, Any, tuple[bytes | None] | None
-]
-
-
-def snapshot_dual_stores(engine: Any) -> DualStoreSnapshot:
-    """Snapshot raw bytes of settings.json & easy_prefs.json (None sentinel if unreadable)."""
-    pro_store: Any = None
-    pro_snap: tuple[bytes | None, bytes | None] | None = None
-    with contextlib.suppress(OSError, ValueError, RuntimeError):
-        cand = resolve_engine_settings_store(engine)
-        if hasattr(cand, "snapshot_raw_files"):
-            pro_snap = cand.snapshot_raw_files()
-            pro_store = cand
-    easy_store: Any = None
-    easy_snap: tuple[bytes | None] | None = None
-    if callable(get_ep := getattr(engine, "get_easy_prefs_store", None)):
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            cand_ep = get_ep()
-            if hasattr(cand_ep, "snapshot_raw_bytes"):
-                easy_snap = (cand_ep.snapshot_raw_bytes(),)
-                easy_store = cand_ep
-    return pro_store, pro_snap, easy_store, easy_snap
-
-
-def restore_dual_stores(snap: DualStoreSnapshot) -> None:
-    """Best-effort atomic restoration of captured settings.json & easy_prefs.json raw bytes."""
-    pro_store, pro_snap, easy_store, easy_snap = snap
-    if pro_store is not None and pro_snap is not None:
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            pro_store.restore_raw_files(pro_snap[0], pro_snap[1])
-    if easy_store is not None and easy_snap is not None:
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            easy_store.restore_raw_bytes(easy_snap[0])
+async def _handle_legal_notices(request: web.Request) -> web.Response:
+    if request.query:
+        return error_response_for(ValueError("Unexpected query parameter"), status=400)
+    try:
+        payload = await asyncio.to_thread(_collect_legal_notices_sync)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**payload)
 
 
 def persist_direct_hid_yield_games(engine: Any, snap: Mapping[str, Any] | None = None) -> None:
@@ -503,6 +454,39 @@ async def await_shielded_drain(fut: asyncio.Future[Any]) -> None:
         await asyncio.shield(fut)
     except asyncio.CancelledError:
         await await_shielded_drain(fut)
+        raise
+
+
+async def _rollback_fresh_install_body(
+    inst: Any, mod_id: str, inst_task: asyncio.Future[Any]
+) -> None:
+    installed = False
+    with contextlib.suppress(Exception):
+        installed = (await inst_task) is not None
+    if installed:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(inst.uninstall_mod, mod_id)
+
+
+async def install_staged_zip_shielded(
+    inst: Any, mod_id: str, target_dir: Any, *, game_id: str, expected_zip_sha256: str | None
+) -> Any:
+    """Run install_staged_zip shielded; drain and uninstall fresh mod on cancellation/abort."""
+    inst_task: asyncio.Future[Any] = asyncio.ensure_future(
+        asyncio.to_thread(
+            inst.install_staged_zip, mod_id, target_dir,
+            game_id=game_id, expected_zip_sha256=expected_zip_sha256,
+        )
+    )
+    try:
+        return await asyncio.shield(inst_task)
+    except BaseException:
+        failed_already = (
+            inst_task.done() and not inst_task.cancelled() and inst_task.exception() is not None
+        )
+        if not failed_already:
+            rb = asyncio.create_task(_rollback_fresh_install_body(inst, mod_id, inst_task))
+            await await_shielded_drain(rb)
         raise
 
 
@@ -597,7 +581,9 @@ def _persist_connection_policy_flags(
         get_store := getattr(engine, "get_easy_prefs_store", None)
     ):
         store = get_store()
-        em = store.load().get("easy_mode")
+        has_snap = hasattr(store, "snapshot_raw_bytes")
+        raw_ep = store.snapshot_raw_bytes() if has_snap else None
+        em = store.load().get("easy_mode") if (not has_snap or raw_ep is not None) else None
         if isinstance(em, dict) and em.get("auto_adapt") != req.auto_profile_enabled:
             store.save_easy_mode(
                 preset=str(em["preset"]),
@@ -733,20 +719,25 @@ class DsxConfigRequest(BaseModel):
 def _apply_dsx_config_sync(engine: Any, dsx: DsxUdpServer | None, ttl: float) -> dict[str, Any]:
     from dualsense_bridge.mods._dsx_codec import _validate_ttl_seconds
     validated = _validate_ttl_seconds(ttl)
-    prev_ttl = float(dsx.ttl_seconds if dsx is not None else engine.get_dsx_ttl_seconds())
-    if dsx is not None:
-        dsx.set_ttl_seconds(validated)
-    engine.set_dsx_ttl_seconds(validated)
-    try:
-        engine.persist_pro_feature_config("dsx_udp", {"ttl_seconds": validated})
-    except BaseException:
-        if dsx is not None:
-            dsx.set_ttl_seconds(prev_ttl)
-        engine.set_dsx_ttl_seconds(prev_ttl)
-        raise
-    stats = (dsx.get_stats() if dsx is not None
-             else {"running": False, "ttl_seconds": validated, "sticky_ttl": validated == 0.0})
-    return {"ttl_seconds": validated, "sticky_ttl": validated == 0.0, "stats": stats}
+    with get_policy_lock(engine):
+        prev_ttl = float(dsx.ttl_seconds if dsx is not None else engine.get_dsx_ttl_seconds())
+        disk_snap = snapshot_dual_stores(engine)
+        try:
+            if dsx is not None:
+                dsx.set_ttl_seconds(validated)
+            engine.set_dsx_ttl_seconds(validated)
+            engine.persist_pro_feature_config("dsx_udp", {"ttl_seconds": validated})
+        except BaseException:
+            if dsx is not None:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    dsx.set_ttl_seconds(prev_ttl)
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                engine.set_dsx_ttl_seconds(prev_ttl)
+            restore_dual_stores(disk_snap)
+            raise
+        stats = (dsx.get_stats() if dsx is not None
+                 else {"running": False, "ttl_seconds": validated, "sticky_ttl": validated == 0.0})
+        return {"ttl_seconds": validated, "sticky_ttl": validated == 0.0, "stats": stats}
 async def _handle_dsx_config(request: web.Request) -> web.Response:
     engine, dsx = request.app[APP_ENGINE_KEY], request.app.get(APP_DSX_KEY)
     try:
@@ -758,9 +749,10 @@ async def _handle_dsx_config(request: web.Request) -> web.Response:
         return error_response_for(exc, status=503)
     return strict_json_response({"ok": True, "data": data})
 def register_ops_routes(app: web.Application) -> None:
-    """Attach FEAT-001 settings reset, FEAT-002 support bundle, FEAT-003 backup & desktop prefs."""
+    """Attach FEAT-001 settings reset, FEAT-002 support bundle, backup, prefs & legal notices."""
     app[APP_TRAY_KEY] = [None]
     app.router.add_get("/manifest.webmanifest", _handle_web_manifest)
+    app.router.add_get("/api/legal/notices", _handle_legal_notices)
     app.router.add_get("/api/settings", _handle_settings_get)
     app.router.add_post("/api/settings/reset", _handle_settings_reset)
     app.router.add_get("/api/config/export", _handle_config_export)
@@ -772,9 +764,9 @@ def register_ops_routes(app: web.Application) -> None:
     app.router.add_post("/api/dsx/config", _handle_dsx_config)
 __all__ = [
     "APP_TRAY_KEY", "ConfigImportRequest", "ConnectionPolicyRequest", "DesktopPrefsRequest",
-    "DsxConfigRequest", "await_shielded_drain", "clear_yield_games_atomic", "get_policy_lock",
-    "persist_direct_hid_yield_games", "register_ops_routes", "restore_dual_stores",
-    "revert_yield_games_sync", "rollback_smart_yield", "snapshot_dual_stores",
-    "snapshot_engine_yield_folded", "sync_auto_profile_to_settings",
-    "toggle_and_persist_yield_game",
+    "DsxConfigRequest", "DualStoreSnapshot", "await_shielded_drain", "clear_yield_games_atomic",
+    "get_policy_lock", "install_staged_zip_shielded", "persist_direct_hid_yield_games",
+    "register_ops_routes", "restore_dual_stores", "revert_yield_games_sync",
+    "rollback_smart_yield", "snapshot_dual_stores", "snapshot_engine_yield_folded",
+    "sync_auto_profile_to_settings", "toggle_and_persist_yield_game",
 ]

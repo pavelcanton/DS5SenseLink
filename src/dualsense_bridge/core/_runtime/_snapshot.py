@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Collection, Sequence
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from dualsense_bridge.audio.dsp import MicDspConfig, MicDspTelemetry
 from dualsense_bridge.audio.haptics import HapticsConfig, HapticsMode
@@ -25,14 +25,13 @@ from dualsense_bridge.transport.base import (
 
 _DEFAULT_TRIGGER = TriggerEffect()
 _SCALAR_TYPES: frozenset[type[object]] = frozenset((int, float, str, bool, type(None), bytes))
+_SAFE_JSON_SCALARS: frozenset[type[object]] = frozenset((int, str, bool, type(None)))
 _DEFAULT_DONGLE_PUBLIC: dict[str, object] = {
     "detected": False, "feature_0xf7_supported": False, "feature_0xf8_supported": False,
     "feature_0xf9_supported": False, "firmware_version": "", "config_version": None,
     "rssi_dbm": None, "lock_volume": None, "trigger_reduce": None, "mic_select": None,
     "speaker_select": None, "mic_active": False, "speaker_active": False, "warnings": [],
 }
-
-
 def fast_copy_json_tree(value: Any) -> Any:
     """Fast recursive copy of JSON-primitive trees (avoids copy.deepcopy memo overhead)."""
     t = type(value)
@@ -49,8 +48,6 @@ def fast_copy_json_tree(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(fast_copy_json_tree(v) for v in value)
     return copy.deepcopy(value)
-
-
 def _finite_float(val: object, default: float = 0.0) -> float:
     """Normalize any numeric value to a strict-JSON finite float (rejecting bool/NaN/Inf)."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -62,27 +59,28 @@ def _finite_float(val: object, default: float = 0.0) -> float:
     if not math.isfinite(num):
         return default
     return 0.0 if num == 0.0 else num
-
-
 def _sanitize_json_value(value: Any) -> Any:
+    t = type(value)
+    if t in _SAFE_JSON_SCALARS:
+        return value
+    if t is float:
+        return 0.0 if (not math.isfinite(value) or value == 0.0) else value
+    if t is dict:
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if t is list or t is tuple:
+        return [_sanitize_json_value(item) for item in value]
     if isinstance(value, bool):
         return value
     if isinstance(value, float):
         return _finite_float(value)
     if isinstance(value, dict):
         return {k: _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_json_value(item) for item in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_sanitize_json_value(item) for item in value]
     return value
-
-
 def device_info_to_dict(info: DeviceInfo) -> dict[str, Any]:
     """Serialize DeviceInfo via its Zero-PII public dict representation."""
     return info.to_public_dict()
-
-
 def input_state_to_dict(inp: InputState) -> dict[str, Any]:
     """Serialize InputState directly without recursive dataclasses.asdict()."""
     t0, t1 = inp.touch_0, inp.touch_1
@@ -114,16 +112,12 @@ def trigger_effect_to_dict(eff: TriggerEffect) -> dict[str, Any]:
         "amplitude_a": eff.amplitude_a, "amplitude_b": eff.amplitude_b, "period": eff.period,
         "zones": list(eff.zones) if eff.zones is not None else None,
     }
-
-
 def loopback_to_dict(cap: LoopbackCapability) -> dict[str, Any]:
     """Serialize LoopbackCapability directly."""
     return {
         "os_build": cap.os_build, "mode": cap.mode,
         "process_loopback_supported": cap.process_loopback_supported, "warning": cap.warning,
     }
-
-
 def haptics_config_to_dict(cfg: HapticsConfig) -> dict[str, Any]:
     """Serialize HapticsConfig directly with strict finite-float normalization."""
     return {
@@ -162,8 +156,6 @@ def mic_telemetry_to_dict(tel: MicDspTelemetry) -> dict[str, Any]:
         "gate_gain_db": _finite_float(tel.gate_gain_db, -30.0),
         "gate_open": bool(tel.gate_open), "peak_level": _finite_float(tel.peak_level, 0.0),
     }
-
-
 def arbitration_to_dict(
     resolved: ResolvedArbitration, *, auto_profile_enabled: bool, foreground_exe: str | None,
     active_game: GameMetadata | None, connection_mode: ConnectionMode, yield_active: bool,
@@ -185,8 +177,6 @@ def arbitration_to_dict(
         "direct_hid_yield_games": sorted(direct_hid_yield_games),
         "force_profile_games": sorted(force_profile_games),
     }
-
-
 def recorder_to_dict(recorder: SessionRecorder) -> dict[str, Any]:
     """Serialize session recorder status directly."""
     rec = recorder.last_recording
@@ -195,23 +185,30 @@ def recorder_to_dict(recorder: SessionRecorder) -> dict[str, Any]:
         "last_recording_name": rec.name if rec else None,
         "last_recording_frames": len(rec.frames) if rec else 0,
     }
-
-
 class SnapshotOutputCache:
     """Memoizes immutable TriggerEffect curves, DeviceInfo, and LiveHapticsStatus dicts."""
     def __init__(self) -> None:
         self._device_cache: tuple[DeviceInfo | None, dict[str, Any]] = (None, {})
+        self._board_rev_cache: tuple[DeviceInfo | None, dict[str, Any] | None] = (None, None)
         self._live_cache: tuple[LiveHapticsStatus | None, dict[str, object]] = (None, {})
         self._left_curve: tuple[TriggerEffect | None, list[float], dict[str, Any]] = (None, [], {})
         self._right_curve: tuple[TriggerEffect | None, list[float], dict[str, Any]] = (None, [], {})
         self._wire_hex: tuple[bytes, str] = (b"", "")
-    def invalidate_device(self) -> None: self._device_cache = (None, {})
+    def invalidate_device(self) -> None:
+        self._device_cache = (None, {})
+        self._board_rev_cache = (None, None)
     def serialize_device(self, info: DeviceInfo) -> dict[str, Any]:
         cached_info, cached_dict = self._device_cache
         if info != cached_info:
             cached_dict = device_info_to_dict(info)
             self._device_cache = (info, cached_dict)
         return dict(cached_dict)
+    def serialize_board_revision(self, info: DeviceInfo) -> dict[str, Any] | None:
+        cached_info, cached_rev = self._board_rev_cache
+        if info != cached_info:
+            cached_rev = decode_device_board_revision(info)
+            self._board_rev_cache = (info, cached_rev)
+        return dict(cached_rev) if cached_rev is not None else None
     def serialize_live_haptics(self, status: LiveHapticsStatus) -> dict[str, object]:
         cached_status, cached_dict = self._live_cache
         if status != cached_status:
@@ -266,14 +263,10 @@ class SnapshotOutputCache:
             "motor_power_reduction": cmd.motor_power_reduction,
             "tx_count": tx_count, "last_wire_hex": wire_hex,
         }
-
-
 def audio_trigger_status_copy(status: dict[str, Any]) -> dict[str, Any]:
     """Return an isolated strict-JSON copy of an Audio-to-Trigger status dict."""
     copied: dict[str, Any] = _sanitize_json_value(status)
     return copied
-
-
 def _attach_optional_blocks(
     snap: dict[str, Any], blocks: Sequence[tuple[str, dict[str, Any] | None]], trusted: bool
 ) -> dict[str, Any]:
@@ -281,8 +274,6 @@ def _attach_optional_blocks(
         if block is not None:
             snap[key] = block if trusted else _sanitize_json_value(block)
     return snap
-
-
 def build_engine_snapshot(
     *, timestamp: float, cache: SnapshotOutputCache, device_info: DeviceInfo, connected: bool,
     is_mock: bool, latest_input: InputState, resolved: ResolvedArbitration,
@@ -300,8 +291,7 @@ def build_engine_snapshot(
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     l_mode = resolved.command.left_trigger.mode if resolved.command.left_trigger else "off"
     r_mode = resolved.command.right_trigger.mode if resolved.command.right_trigger else "off"
-    brev = board_revision if board_revision is not None else decode_device_board_revision(
-        device_info)
+    brev = cache.serialize_board_revision(device_info) if board_revision is None else board_revision
     dongle = (
         ds5_dongle if ds5_dongle is not None else {**_DEFAULT_DONGLE_PUBLIC, "warnings": []}
     )
@@ -339,8 +329,6 @@ class _AuxHost(Protocol):
     _fw3: Any
     _detents_baseline: Any
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig: ...
-
-
 class _EngineAuxMixin:
     """Thin stateless audio/FW3 read & config delegators mixed into DualSenseWorkbenchEngine."""
     def configure_haptics(
@@ -359,35 +347,30 @@ class _EngineAuxMixin:
         )
         return cfg
     def list_audio_processes(self: _AuxHost, *, limit: int = 128) -> list[dict[str, Any]]:
-        res: list[dict[str, Any]] = self._fw3.list_audio_processes(limit=limit)
-        return res
+        return cast(list[dict[str, Any]], self._fw3.list_audio_processes(limit=limit))
     def get_process_loopback_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.get_process_loopback_status()
-        return res
+        return cast(dict[str, Any], self._fw3.get_process_loopback_status())
     def get_trigger_detents_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.get_trigger_detents_status()
-        return res
+        return cast(dict[str, Any], self._fw3.get_trigger_detents_status())
     def update_trigger_detents_config(self: _AuxHost, patch: dict[str, Any]) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.update_trigger_detents_config(patch)
+        res = cast(dict[str, Any], self._fw3.update_trigger_detents_config(patch))
         self._detents_baseline = None
         return res
     def is_wiretap_enabled(self: _AuxHost) -> bool: return bool(self._fw3.wiretap_enabled)
     def get_wiretap_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.get_wiretap_status()
-        return res
+        return cast(dict[str, Any], self._fw3.get_wiretap_status())
     def set_wiretap_enabled(self: _AuxHost, enabled: bool) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.set_wiretap_enabled(enabled)
-        return res
+        return cast(dict[str, Any], self._fw3.set_wiretap_enabled(enabled))
     def clear_wiretap(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.clear_wiretap()
-        return res
+        return cast(dict[str, Any], self._fw3.clear_wiretap())
     def get_wiretap_events(
         self: _AuxHost, *, channel: WiretapChannel | None = None, since_seq: int = 0,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        res: list[dict[str, Any]] = self._fw3.get_wiretap_events(
-            channel=channel, since_seq=since_seq, limit=limit)
-        return res
+        return cast(
+            list[dict[str, Any]],
+            self._fw3.get_wiretap_events(channel=channel, since_seq=since_seq, limit=limit),
+        )
     def record_dsx_wiretap_packet(
         self: _AuxHost, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
         errors: int, note: str = "", now: float | None = None,
@@ -397,23 +380,16 @@ class _EngineAuxMixin:
             applied=applied, errors=errors, note=note, now=now,
         )
     def set_active_controller_slot(self: _AuxHost, slot_id: int) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw3.set_active_slot(slot_id)
-        return res
+        return cast(dict[str, Any], self._fw3.set_active_slot(slot_id))
     def get_hardware_deck_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw2.get_hardware_deck_status()
-        return res
+        return cast(dict[str, Any], self._fw2.get_hardware_deck_status())
     def get_power_guardian_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw2.get_power_guardian_status()
-        return res
+        return cast(dict[str, Any], self._fw2.get_power_guardian_status())
     def get_led_effects_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw2.get_led_effects_status()
-        return res
+        return cast(dict[str, Any], self._fw2.get_led_effects_status())
     def get_health_lab_summary(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw2.get_health_lab_summary()
-        return res
+        return cast(dict[str, Any], self._fw2.get_health_lab_summary())
     def reset_health_lab(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw2.reset_health_lab()
-        return res
+        return cast(dict[str, Any], self._fw2.reset_health_lab())
     def get_dsu_status(self: _AuxHost) -> dict[str, Any]:
-        res: dict[str, Any] = self._fw2.get_dsu_status()
-        return res
+        return cast(dict[str, Any], self._fw2.get_dsu_status())

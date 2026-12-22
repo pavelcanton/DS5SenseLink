@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import pathlib
 import re
 import threading
@@ -12,6 +13,8 @@ from typing import Any, Literal
 from dualsense_bridge.core._runtime import _fs_guard as _fg
 from dualsense_bridge.core._runtime._fs_guard import read_bounded_regular_text
 from dualsense_bridge.paths import default_catalogs_dir
+
+logger = logging.getLogger(__name__)
 
 UiOpenMode = Literal["app_window", "browser"]
 HotkeyAction = Literal["pause", "cycle_preset", "toggle_haptics"]
@@ -275,20 +278,23 @@ class EasyPrefsStore:
                 _fg.atomic_write_text(target, _serialize_bounded_prefs(doc))
         return doc
 
-    def _read_doc_with_corrupt_locked(self) -> tuple[dict[str, Any], bool]:
+    def _read_doc_with_corrupt_locked(
+        self, *, tolerate_oserror: bool = False
+    ) -> tuple[dict[str, Any], bool]:
         target = self.path
         if not self._swept:
             self._swept = True
-            _fg.sweep_orphan_tmp_files(target.parent)
-        if (
-            _fg.has_symlink_or_mount_ancestor(target)
-            or _fg.is_symlink_or_reparse(target)
-        ):
-            return {}, False
-        if not target.exists():
-            migrated = self._maybe_migrate_legacy_locked(target)
-            return (migrated, False) if migrated is not None else ({}, False)
+            with contextlib.suppress(OSError):
+                _fg.sweep_orphan_tmp_files(target.parent)
         try:
+            if (
+                _fg.has_symlink_or_mount_ancestor(target)
+                or _fg.is_symlink_or_reparse(target)
+            ):
+                return {}, False
+            if not target.exists():
+                migrated = self._maybe_migrate_legacy_locked(target)
+                return (migrated, False) if migrated is not None else ({}, False)
             raw = read_bounded_regular_text(target, max_bytes=_MAX_PREFS_BYTES)
             parsed = _fg.loads_strict_json(raw, max_depth=8)
             if isinstance(parsed, dict):
@@ -296,11 +302,19 @@ class EasyPrefsStore:
             return {}, True
         except FileNotFoundError:
             return {}, False
+        except OSError as exc:
+            if tolerate_oserror:
+                logger.warning(
+                    "Falling back to default easy_prefs due to read error (%s)",
+                    type(exc).__name__,
+                )
+                return {}, False
+            raise
         except (UnicodeDecodeError, ValueError, RecursionError):
             return {}, True
 
     def _read_doc_locked(self) -> dict[str, Any]:
-        return self._read_doc_with_corrupt_locked()[0]
+        return self._read_doc_with_corrupt_locked(tolerate_oserror=True)[0]
 
     def _write_doc_locked(self, doc: dict[str, Any], *, is_corrupt: bool = False) -> None:
         target = self.path
@@ -577,7 +591,50 @@ class EasyPrefsStore:
             self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
 
-def hydrate_engine_prefs(engine: Any) -> None:
+def _hydrate_legacy_pro_features(
+    engine: Any, pro: dict[str, Any], *, flush: bool, skip_sections: frozenset[str]
+) -> None:
+    fw2, fw3 = getattr(engine, "_fw2", None), getattr(engine, "_fw3", None)
+    for key, fn in (
+        ("power_guardian", getattr(fw2, "update_power_guardian_config", None)),
+        ("hardware_deck", getattr(fw2, "update_hardware_deck_config", None)),
+        ("trigger_detents", getattr(fw3, "update_trigger_detents_config", None)),
+        ("led_effects", getattr(fw2, "update_led_effects_config", None)),
+    ):
+        if key not in skip_sections and callable(fn) and isinstance(cfg := pro.get(key), dict):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                fn(cfg)
+    if "audio_trigger" not in skip_sections and isinstance(a2t := pro.get("audio_trigger"), dict):
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            audio = getattr(engine, "_audio", None)
+            if not flush and audio is not None and hasattr(audio, "update_audio_trigger_config"):
+                mode = str(getattr(engine, "effective_connection_mode", "mock"))
+                audio.update_audio_trigger_config(a2t, connection_mode=mode)
+                if a2t.get("enabled") is False and (arb := getattr(engine, "_arbiter", None)):
+                    arb.clear_layer("AUDIO_TRIGGER")
+            elif callable(upd := getattr(engine, "update_audio_trigger_config", None)):
+                upd(a2t)
+
+
+def _hydrate_policy_games(engine: Any, kw: dict[str, Any], *, flush: bool) -> None:
+    pol = getattr(engine, "_policy", None)
+    tx = getattr(engine, "_transport", None)
+    if not flush and pol is not None and tx is not None and hasattr(pol, "apply_connection_policy"):
+        pol.apply_connection_policy(
+            tx,
+            force_override_native=None,
+            simulated_connection_mode=None,
+            direct_hid_yield_games=kw.get("direct_hid_yield_games"),
+            force_profile_games=kw.get("force_profile_games"),
+            now=None,
+        )
+        return
+    engine.set_connection_policy(**kw)
+
+
+def hydrate_engine_prefs(
+    engine: Any, *, flush: bool = False, skip_pro_sections: Collection[str] = ()
+) -> None:
     """Hydrate persisted Pro-mode feature configs and Easy prefs into a newly initialized engine."""
     try:
         doc = engine.get_easy_prefs_store().load()
@@ -585,31 +642,25 @@ def hydrate_engine_prefs(engine: Any) -> None:
         doc = {}
     if not isinstance(doc, dict):
         return
-    pro = doc.get("pro_features")
-    if isinstance(pro, dict):
-        for key, fn in (
-            ("power_guardian", engine._fw2.update_power_guardian_config),
-            ("hardware_deck", engine._fw2.update_hardware_deck_config),
-            ("trigger_detents", engine._fw3.update_trigger_detents_config),
-            ("led_effects", engine._fw2.update_led_effects_config),
-            ("audio_trigger", engine.update_audio_trigger_config),
-        ):
-            if isinstance(cfg := pro.get(key), dict):
-                with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    fn(cfg)
+    if isinstance(pro := doc.get("pro_features"), dict):
+        _hydrate_legacy_pro_features(
+            engine, pro, flush=flush, skip_sections=frozenset(skip_pro_sections)
+        )
     if type(chords := doc.get("chords_enabled")) is bool:
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            engine.update_hardware_deck_config({"chords_enabled": chords})
+            fw2 = getattr(engine, "_fw2", None)
+            if not flush and fw2 is not None and hasattr(fw2, "update_hardware_deck_config"):
+                fw2.update_hardware_deck_config({"chords_enabled": chords})
+            else:
+                engine.update_hardware_deck_config({"chords_enabled": chords})
+    pol_kw: dict[str, Any] = {}
     if isinstance(yield_games := doc.get("direct_hid_yield_games"), list) and yield_games:
-        with contextlib.suppress(OSError, RuntimeError, ValueError):
-            engine.set_connection_policy(
-                direct_hid_yield_games=frozenset(str(g) for g in yield_games)
-            )
+        pol_kw["direct_hid_yield_games"] = frozenset(str(g) for g in yield_games)
     if isinstance(force_games := doc.get("force_profile_games"), list) and force_games:
+        pol_kw["force_profile_games"] = frozenset(str(g) for g in force_games)
+    if pol_kw:
         with contextlib.suppress(OSError, RuntimeError, TypeError, ValueError):
-            engine.set_connection_policy(
-                force_profile_games=frozenset(str(g) for g in force_games)
-            )
+            _hydrate_policy_games(engine, pol_kw, flush=flush)
     if isinstance(doc.get("easy_mode"), dict):
         with contextlib.suppress(OSError, ValueError, RuntimeError):
             engine.get_easy_controller()

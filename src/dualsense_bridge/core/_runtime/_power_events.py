@@ -67,24 +67,16 @@ _POWER_CB_TYPE: Any = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
 
 
 class _DeviceNotifySubscribeParameters(ctypes.Structure):
-    _fields_ = [
-        ("Callback", _POWER_CB_TYPE),
-        ("Context", ctypes.c_void_p),
-    ]
+    _fields_ = [("Callback", _POWER_CB_TYPE), ("Context", ctypes.c_void_p)]
 
 
 def _load_powrprof() -> Any | None:
-    if sys.platform != "win32":
-        return None
-    windll_cls: Any = getattr(ctypes, "WinDLL", None)
-    if windll_cls is None:
+    if sys.platform != "win32" or (windll_cls := getattr(ctypes, "WinDLL", None)) is None:
         return None
     try:
         dll = windll_cls("powrprof", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
         dll.PowerRegisterSuspendResumeNotification.argtypes = [
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
         ]
         dll.PowerRegisterSuspendResumeNotification.restype = wintypes.DWORD
         dll.PowerUnregisterSuspendResumeNotification.argtypes = [ctypes.c_void_p]
@@ -95,10 +87,7 @@ def _load_powrprof() -> Any | None:
 
 
 def _load_wtsapi32() -> Any | None:
-    if sys.platform != "win32":
-        return None
-    windll_cls: Any = getattr(ctypes, "WinDLL", None)
-    if windll_cls is None:
+    if sys.platform != "win32" or (windll_cls := getattr(ctypes, "WinDLL", None)) is None:
         return None
     try:
         dll = windll_cls("wtsapi32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
@@ -279,16 +268,11 @@ class Win32PowerEventsWatcher:
         params = _DeviceNotifySubscribeParameters(Callback=cb, Context=None)
         handle = ctypes.c_void_p(0)
         try:
-            rc = int(
-                dll.PowerRegisterSuspendResumeNotification(
-                    DEVICE_NOTIFY_CALLBACK, ctypes.byref(params), ctypes.byref(handle)
-                )
-            )
+            rc = int(dll.PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK, ctypes.byref(params), ctypes.byref(handle),
+            ))
         except (OSError, AttributeError) as exc:
-            logger.debug(
-                "PowerRegisterSuspendResumeNotification unavailable (%s)",
-                type(exc).__name__,
-            )
+            logger.debug("PowerRegisterSuspendResumeNotification skipped (%s)", type(exc).__name__)
             return None
         return _ActivePowerReg(dll, handle, cb, params) if (rc == 0 and handle.value) else None
 
@@ -301,11 +285,7 @@ class Win32PowerEventsWatcher:
                     return True
                 self._stopped = False
                 start_gen = self._gen
-            dll = (
-                self._powrprof_override
-                if self._powrprof_override is not None
-                else _load_powrprof()
-            )
+            dll = self._powrprof_override or _load_powrprof()
             if dll is None or (reg := self._register_with_powrprof(dll)) is None:
                 return False
             aborted = False
@@ -714,10 +694,8 @@ class BatteryAlertTracker:
                 if is_full and not self._fired_full:
                     self._fired_full = True
                     return (
-                        "battery:full",
-                        "DualSense полностью заряжен",
-                        "Заряд батареи достиг 100%.",
-                        "info",
+                        "battery:full", "DualSense полностью заряжен",
+                        "Заряд батареи достиг 100%.", "info",
                     )
                 return None
             if status != "discharging":
@@ -726,10 +704,12 @@ class BatteryAlertTracker:
 
 
 def coerce_mute_led(raw: object) -> MuteLedMode | None:
-    return (
-        raw if isinstance(raw, MuteLedMode)
-        else MuteLedMode(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None
-    )
+    if isinstance(raw, MuteLedMode):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        with contextlib.suppress(ValueError):
+            return MuteLedMode(raw)
+    return None
 
 
 def parse_imu_calibration_safe(raw: bytes | None, *, mode: ConnectionMode) -> _cal.ImuCalibration:
@@ -758,30 +738,66 @@ def safe_fw2_call(name: str, fn: Callable[..., _T], default: _T, *args: Any, **k
         return default
 
 
+_DSU_SECONDARY_CONN_LOCK = threading.Lock()
+_DSU_SECONDARY_CONN: weakref.WeakKeyDictionary[Any, dict[int, bool]] = weakref.WeakKeyDictionary()
+_DSU_CALL_FAILED = object()
+
+
+def _dsu_slot_was_connected(dsu: Any, sid: int) -> bool:
+    slots = getattr(dsu, "_slots", None)
+    if isinstance(slots, tuple) and 0 <= sid < len(slots):
+        lock = getattr(dsu, "_state_lock", None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            return bool(getattr(slots[sid], "connected", False))
+    with _DSU_SECONDARY_CONN_LOCK:
+        state = _DSU_SECONDARY_CONN.get(dsu)
+        return bool(state.get(sid, False)) if state is not None else False
+
+
+def _set_dsu_slot_connected(dsu: Any, sid: int, connected: bool) -> None:
+    if isinstance(getattr(dsu, "_slots", None), tuple):
+        return
+    with _DSU_SECONDARY_CONN_LOCK, contextlib.suppress(TypeError):
+        state = _DSU_SECONDARY_CONN.get(dsu)
+        if state is None:
+            state = {}
+            _DSU_SECONDARY_CONN[dsu] = state
+        state[sid] = connected
+
+
 async def join_thread_async(th: threading.Thread, timeout_s: float = 1.5) -> None:
-    try:
-        await asyncio.to_thread(th.join, timeout_s)
-    except asyncio.CancelledError:
-        th.join(timeout_s)
-        raise
+    loop = asyncio.get_running_loop()
+    join_fut: asyncio.Future[None] = loop.run_in_executor(None, th.join, timeout_s)
+    cancelled: asyncio.CancelledError | None = None
+    while not join_fut.done():
+        try:
+            await asyncio.shield(join_fut)
+            break
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        if not join_fut.cancelled():
+            with contextlib.suppress(Exception):
+                join_fut.exception()
+        raise cancelled
 
 
 def push_secondary_dsu_slots(
     dsu: Any, slot_states: Any, *, max_slots: int = 4
 ) -> None:
-    """Push secondary controller slots 1..3 into DsuMotionServer without holding FW2 lock."""
+    """Push active or transitioning secondary slots 1..3 into DsuMotionServer."""
     for sid in range(1, max_slots):
         entry = slot_states.get(sid)
-        if entry is not None:
-            safe_fw2_call(
-                "DSU", dsu.push_input_state, None, entry[0],
-                connection_mode=entry[1], connected=entry[2], slot_id=sid,
-            )
-        else:
-            safe_fw2_call(
-                "DSU", dsu.push_input_state, None, InputState(),
-                connection_mode="usb", connected=False, slot_id=sid,
-            )
+        is_conn = bool(entry[2]) if entry is not None else False
+        if not is_conn and not _dsu_slot_was_connected(dsu, sid):
+            continue
+        state, mode = (entry[0], entry[1]) if entry is not None else (InputState(), "usb")
+        res = safe_fw2_call(
+            "DSU", dsu.push_input_state, _DSU_CALL_FAILED, state,
+            connection_mode=mode, connected=is_conn, slot_id=sid,
+        )
+        if res is not _DSU_CALL_FAILED:
+            _set_dsu_slot_connected(dsu, sid, is_conn)
 
 
 def handle_engine_fw2_side_effects(
@@ -966,22 +982,10 @@ def start_engine_live_haptics_unlocked(engine: Any, sink_mode: Any, *, _auto: bo
 
 
 __all__ = [
-    "DEVICE_NOTIFY_CALLBACK",
-    "NOTIFY_FOR_THIS_SESSION",
-    "PBT_APMRESUMEAUTOMATIC",
-    "PBT_APMRESUMESUSPEND",
-    "PBT_APMSUSPEND",
-    "WM_WTSSESSION_CHANGE",
-    "WTS_SESSION_LOCK",
-    "WTS_SESSION_UNLOCK",
-    "BatteryAlertTracker",
-    "DockSleepDecision",
-    "DockSleepTracker",
-    "Win32PowerEventsWatcher",
-    "apply_engine_resume",
-    "apply_engine_suspend",
-    "is_engine_tx_suppressed",
-    "reconcile_engine_live_haptics_pause_locked",
-    "register_wts_session_notifications",
-    "unregister_wts_session_notifications",
+    "DEVICE_NOTIFY_CALLBACK", "NOTIFY_FOR_THIS_SESSION", "PBT_APMRESUMEAUTOMATIC",
+    "PBT_APMRESUMESUSPEND", "PBT_APMSUSPEND", "WM_WTSSESSION_CHANGE", "WTS_SESSION_LOCK",
+    "WTS_SESSION_UNLOCK", "BatteryAlertTracker", "DockSleepDecision", "DockSleepTracker",
+    "Win32PowerEventsWatcher", "apply_engine_resume", "apply_engine_suspend",
+    "is_engine_tx_suppressed", "reconcile_engine_live_haptics_pause_locked",
+    "register_wts_session_notifications", "unregister_wts_session_notifications",
 ]

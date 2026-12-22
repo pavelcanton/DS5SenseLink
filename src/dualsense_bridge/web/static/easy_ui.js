@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
+/* DS5SenseLink v0.8.4 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -268,22 +268,18 @@
     const linkEl = $("easy-dongle-link"); if (linkEl) window.DSB.setAttr(linkEl, "href", isSafeHttps(d.uf2_url) ? d.uf2_url.trim() : UF2_DEFAULT_URL);
     const shaEl = $("easy-dongle-sha"); if (shaEl) { shaEl.classList.toggle("hidden", !showUf2); if (showUf2) shaEl.textContent = d.uf2_sha256 ? `${uf2Name} · SHA-256: ${d.uf2_sha256}` : `Проверьте контрольную сумму файла ${uf2Name} перед копированием на RPI-RP2 / RP2350.`; }
   }
-  function togglePrimaryBtn(node, isPrimary) {
-    if (!node || !node.classList) return;
-    node.classList.toggle("btn-primary", Boolean(isPrimary));
-    node.classList.toggle("btn-secondary", !isPrimary);
-  }
+  function togglePrimaryBtn(node, isPrimary) { if (!node || !node.classList) return; node.classList.toggle("btn-primary", Boolean(isPrimary)); node.classList.toggle("btn-secondary", !isPrimary); }
   function updateCouchUi() {
     const btn = $("easy-btn-couch"), cCh = $("easy-chk-couch-chords"), cNv = $("easy-chk-couch-nav"), active = state.chordsEnabled || state.couchNavEnabled;
     if (btn) { window.DSB.setText(btn, active ? "🛋️ Управление с дивана (вкл)" : "🛋️ Управление с дивана (выкл)"); togglePrimaryBtn(btn, active); }
     if (cCh && cCh.checked !== state.chordsEnabled) cCh.checked = state.chordsEnabled;
     if (cNv && cNv.checked !== state.couchNavEnabled) cNv.checked = state.couchNavEnabled; if (!state.couchNavEnabled) clearGpFocus();
   }
-  function updatePresetUi() { window.DSB.setText($("easy-active-preset-badge"), `Режим: ${PRESET_LBL[state.preset] || state.preset}`);
+  function updatePresetUi() {
+    window.DSB.setText($("easy-active-preset-badge"), `Режим: ${PRESET_LBL[state.preset] || state.preset}`);
     FEEL_TILES.forEach(([id]) => window.DSB.setAttr($(`easy-tile-${id}`), "aria-pressed", String(state.preset === id)));
     [["easy-slider-triggers", "easy-val-triggers", state.triggerStrength], ["easy-slider-haptics", "easy-val-haptics", state.hapticsStrength]].forEach(([sid, lid, val]) => {
-      const s = $(sid);
-      if (s && document.activeElement !== s) { s.value = String(val); if (window.DSB && typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(s); }
+      const s = $(sid); if (s && document.activeElement !== s) { s.value = String(val); if (window.DSB && typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(s); }
       window.DSB.setText($(lid), `${val}%`);
     });
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.updateFeelSparklines === "function") window.DSB_WIDGETS.updateFeelSparklines(state.triggerStrength);
@@ -291,8 +287,7 @@
     const cs = $("easy-chk-autostart"); if (cs && document.activeElement !== cs) cs.checked = state.autostart;
     const notice = $("easy-preset-notice"), nTxt = $("easy-preset-notice-text");
     if (notice && nTxt) {
-      const msg = state.customProOverride ? "Активны ручные настройки из Pro Lab"
-        : (state.restoredPreset && state.restoredPreset !== "auto" && state.preset === state.restoredPreset ? `Восстановлен режим: ${PRESET_LBL[state.restoredPreset] || state.restoredPreset}` : "");
+      const msg = state.customProOverride ? "Активны ручные настройки из Pro Lab" : (state.restoredPreset && state.restoredPreset !== "auto" && state.preset === state.restoredPreset ? `Восстановлен режим: ${PRESET_LBL[state.restoredPreset] || state.restoredPreset}` : "");
       notice.classList.toggle("hidden", !msg); if (msg) window.DSB.setText(nTxt, msg);
     }
     const ah = $("easy-autostart-hint"), am = state.autostartMeta;
@@ -302,23 +297,18 @@
         state.lastAutoHintKey = aKey;
         if (aKey === "tm_off") {
           const fixAutoBtn = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "🚀 Открыть автозагрузку Windows" });
-          fixAutoBtn.addEventListener("click", safeBtn(fixAutoBtn, async () => {
-            const res = await api().apiJson("/api/doctor/action", "POST", { action: "open_windows_startup" });
-            notify((res && res.message_ru) || "Открыт раздел автозагрузки Windows.");
-          })); ah.replaceChildren(document.createTextNode("⚠ Отключён в Диспетчере задач Windows "), fixAutoBtn);
+          fixAutoBtn.addEventListener("click", safeBtn(fixAutoBtn, async () => { const res = await api().apiJson("/api/doctor/action", "POST", { action: "open_windows_startup" }); notify((res && res.message_ru) || "Открыт раздел автозагрузки Windows."); }));
+          ah.replaceChildren(document.createTextNode("⚠ Отключён в Диспетчере задач Windows "), fixAutoBtn);
         } else window.DSB.setText(ah, aKey === "stale" ? "⚠ Путь в автозапуске устарел — переключите галочку для обновления" : "Тихо запускается в трее вместе с ПК");
       }
     }
     const r2Notice = $("easy-r2-deferred-notice"); if (r2Notice) r2Notice.classList.toggle("hidden", !state.r2Deferred);
-    PLAYGROUND_BTNS.forEach(([sens]) => {
-      const pb = $(`easy-pg-${sens}`); if (pb && sens !== "stop") window.DSB.setAttr(pb, "aria-pressed", String(state.playgroundActive === sens));
-    });
+    PLAYGROUND_BTNS.forEach(([sens]) => { const pb = $(`easy-pg-${sens}`); if (pb && sens !== "stop") window.DSB.setAttr(pb, "aria-pressed", String(state.playgroundActive === sens)); });
   }
   function applyEasyConfig(cfg, fromPoll = false) {
     if (!cfg || typeof cfg !== "object") return; if (fromPoll && (state.trigSliderTimer || state.hapSliderTimer || state.presetPostInFlight)) return;
     if (typeof cfg.preset === "string" && PRESET_LBL[cfg.preset]) state.preset = cfg.preset;
-    const tVal = cfg.trigger_strength !== undefined ? cfg.trigger_strength : cfg.trigger_strength_pct;
-    const hVal = cfg.haptics_strength !== undefined ? cfg.haptics_strength : cfg.haptics_strength_pct;
+    const tVal = cfg.trigger_strength !== undefined ? cfg.trigger_strength : cfg.trigger_strength_pct, hVal = cfg.haptics_strength !== undefined ? cfg.haptics_strength : cfg.haptics_strength_pct;
     if (tVal !== undefined) state.triggerStrength = clamp(tVal, 0, 100, state.triggerStrength);
     if (hVal !== undefined) state.hapticsStrength = clamp(hVal, 0, 100, state.hapticsStrength);
     if (typeof cfg.auto_profile_enabled === "boolean") state.autoAdjust = cfg.auto_profile_enabled;
@@ -332,13 +322,9 @@
   }
   async function postEasyPreset(patch) {
     const gen = ++state.presetEditGen; state.presetPostInFlight = (state.presetPostInFlight || 0) + 1;
-    try {
-      const res = await api().apiJson("/api/easy/preset", "POST", patch); if (state.presetEditGen !== gen) return;
-      const next = (res && res.easy) || res;
-      if (next && typeof next === "object" && !state.trigSliderTimer && !state.hapSliderTimer) applyEasyConfig(next);
-    } catch (err) { if (state.presetEditGen === gen) notify(errMsg(err), "error"); } finally {
-      state.presetPostInFlight = Math.max(0, (state.presetPostInFlight || 1) - 1);
-    }
+    try { const res = await api().apiJson("/api/easy/preset", "POST", patch); if (state.presetEditGen !== gen) return; const next = (res && res.easy) || res; if (next && typeof next === "object" && !state.trigSliderTimer && !state.hapSliderTimer) applyEasyConfig(next); }
+    catch (err) { if (state.presetEditGen === gen) notify(errMsg(err), "error"); }
+    finally { state.presetPostInFlight = Math.max(0, (state.presetPostInFlight || 1) - 1); }
   }
   function formatStop(tf, side) {
     const s = tf && typeof tf === "object" ? tf[side] : null;
@@ -398,29 +384,14 @@
     }
     state.manualPause = Boolean(snap.manual_pause || arb.manual_pause || (snap.easy && snap.easy.manual_pause));
     const pauseBtn = $("easy-btn-pause");
-    if (pauseBtn) {
-      window.DSB.setAttr(pauseBtn, "aria-pressed", String(state.manualPause));
-      window.DSB.setText(pauseBtn, state.manualPause ? "▶ Продолжить" : "⏸ Пауза моста");
-      togglePrimaryBtn(pauseBtn, state.manualPause);
-    }
-    const lhRun = Boolean(snap.audio && snap.audio.live_haptics && snap.audio.live_haptics.running);
-    state.liveHapRunning = lhRun;
+    if (pauseBtn) { window.DSB.setAttr(pauseBtn, "aria-pressed", String(state.manualPause)); window.DSB.setText(pauseBtn, state.manualPause ? "▶ Продолжить" : "⏸ Пауза моста"); togglePrimaryBtn(pauseBtn, state.manualPause); }
+    const lhRun = Boolean(snap.audio && snap.audio.live_haptics && snap.audio.live_haptics.running); state.liveHapRunning = lhRun;
     const lhBtn = $("easy-btn-live-haptics");
-    if (lhBtn) {
-      window.DSB.setAttr(lhBtn, "aria-pressed", String(lhRun));
-      window.DSB.setText(lhBtn, lhRun ? "🎵 Живая хаптика: Вкл" : "🎵 Живая хаптика: Выкл");
-      togglePrimaryBtn(lhBtn, lhRun);
-    }
+    if (lhBtn) { window.DSB.setAttr(lhBtn, "aria-pressed", String(lhRun)); window.DSB.setText(lhBtn, lhRun ? "🎵 Живая хаптика: Вкл" : "🎵 Живая хаптика: Выкл"); togglePrimaryBtn(lhBtn, lhRun); }
     const revEl = $("easy-board-rev");
-    if (revEl && snap.board_revision && snap.board_revision.bdm_revision) {
-      const br = snap.board_revision; revEl.classList.remove("hidden");
-      window.DSB.setText(revEl, `Плата: ${br.bdm_revision}${br.firmware_advisory ? ` · ${br.firmware_advisory}` : ""}`);
-    }
+    if (revEl && snap.board_revision && snap.board_revision.bdm_revision) { const br = snap.board_revision; revEl.classList.remove("hidden"); window.DSB.setText(revEl, `Плата: ${br.bdm_revision}${br.firmware_advisory ? ` · ${br.firmware_advisory}` : ""}`); }
     const gLbl = arb.active_game || arb.foreground_exe || "Рабочий стол";
-    const statusTxt = !showLive ? "Геймпад не подключён · Подключите DualSense — мост подхватит его сам"
-      : state.manualPause ? "Пауза моста (Yield) · Курки отпущены вручную"
-        : state.demoActive ? "Демо-режим · Двигайте ползунки ниже, чтобы проверить схему курков"
-          : arb.yield_active ? `Игра: ${gLbl} · Игра сама управляет DualSense (авто-уступка)` : `Игра: ${gLbl} · Мост активен`;
+    const statusTxt = !showLive ? "Геймпад не подключён · Подключите DualSense — мост подхватит его сам" : state.manualPause ? "Пауза моста (Yield) · Курки отпущены вручную" : state.demoActive ? "Демо-режим · Двигайте ползунки ниже, чтобы проверить схему курков" : arb.yield_active ? `Игра: ${gLbl} · Игра сама управляет DualSense (авто-уступка)` : `Игра: ${gLbl} · Мост активен`;
     window.DSB.setText($("easy-live-status"), statusTxt);
     window.DSB.setAttr($("easy-btn-feel-test"), "title", realConnected ? "Отправить короткий безопасный импульс на DualSense" : "Подключите DualSense для теста отдачи в руках");
   }
@@ -661,6 +632,20 @@
     state.pendingHashRecipe = m[1]; banner.classList.remove("hidden");
     const proIn = $("recipe-code-input"); if (proIn) proIn.value = m[1];
   }
+  function formatLegalNotices(data) {
+    if (typeof data === "string") return data;
+    const d = data && typeof data === "object" && data.data && typeof data.data === "object" ? data.data : data;
+    if (!d || typeof d !== "object") return "";
+    if (typeof d.combined === "string" && d.combined.trim()) return d.combined;
+    if (typeof d.text === "string" && d.text.trim()) return d.text;
+    if (typeof d.bundle === "string" && d.bundle.trim()) return d.bundle;
+    const docs = d.documents && typeof d.documents === "object" ? d.documents : d, parts = [];
+    [["LICENSE", "LICENSE"], ["NOTICE", "NOTICE"], ["THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"],
+      ["license", "LICENSE"], ["notice", "NOTICE"], ["third_party_licenses", "THIRD_PARTY_LICENSES.txt"]].forEach(([k, h]) => {
+      if (typeof docs[k] === "string" && docs[k].trim()) parts.push(`=== ${h} ===\n\n${docs[k].trim()}`);
+    });
+    return parts.join("\n\n");
+  }
   function buildHelpDrawer() {
     const bundleBtn = el("button", { id: "easy-btn-support-bundle", type: "button", className: "btn btn-secondary btn-xs", textContent: "📦 Скачать пакет диагностики" });
     bundleBtn.addEventListener("click", safeBtn(bundleBtn, async () => {
@@ -670,16 +655,33 @@
       try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
       notify("Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён.");
     }));
+    const legalOut = el("pre", { id: "easy-legal-text", className: "code-out", "data-no-i18n": "1", textContent: "" });
+    const legalRawLink = el("a", { id: "easy-link-legal-raw", className: "btn btn-ghost btn-xs link-btn", href: "/api/legal/notices", target: "_blank", rel: "noopener noreferrer", textContent: "Открыть /api/legal/notices ↗" });
+    const legalPanel = el("div", { id: "easy-legal-panel", className: "easy-couch-panel hidden", role: "region", "aria-label": "Лицензии и уведомления OSS" }, [
+      el("div", { className: "list-item-head" }, [el("strong", { textContent: "📜 Лицензия проекта и уведомления сторонних библиотек (LICENSE / NOTICE / THIRD_PARTY_LICENSES)" }), legalRawLink]),
+      legalOut,
+    ]);
+    let legalLoaded = false;
+    const legalBtn = el("button", { id: "easy-btn-legal", type: "button", className: "btn btn-secondary btn-xs", "aria-expanded": "false", "aria-controls": "easy-legal-panel", textContent: "📜 Лицензии" });
+    legalBtn.addEventListener("click", safeBtn(legalBtn, async () => {
+      const open = !legalPanel.classList.toggle("hidden"); legalBtn.setAttribute("aria-expanded", String(open));
+      if (!open || legalLoaded) return;
+      legalOut.textContent = "Загрузка лицензий…";
+      let raw = "";
+      if (typeof fetch === "function") {
+        const resp = await fetch("/api/legal/notices", { cache: "no-store" });
+        if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status}`), { status: resp.status });
+        const ct = String((resp.headers && resp.headers.get && resp.headers.get("content-type")) || "").toLowerCase();
+        raw = ct.includes("json") ? formatLegalNotices(await resp.json()) : await resp.text();
+      } else if (api() && typeof api().apiJson === "function") raw = formatLegalNotices(await api().apiJson("/api/legal/notices"));
+      legalOut.textContent = raw.trim() || "Тексты лицензий (LICENSE / NOTICE / THIRD_PARTY_LICENSES.txt) недоступны."; legalLoaded = Boolean(raw.trim());
+    }));
     const autoThemeBtn = el("button", { id: "easy-btn-theme-auto", type: "button", className: "btn btn-ghost btn-xs", textContent: "🌓 Тема: Авто (ОС)" });
     autoThemeBtn.addEventListener("click", () => { setTheme("auto", true); notify("Включена автоматическая тема по настройкам Windows."); });
     const closeBtn = el("button", { id: "easy-btn-help-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть справку" });
     closeBtn.addEventListener("click", () => closeEasyDrawer("easy-help-drawer", state.mode === "simple" ? "easy-btn-help" : "pro-btn-help", true));
     const hkLine = el("p", { id: "easy-help-global-hk", textContent: "Глобальные (Win32): Ctrl+Alt+F9 (пауза) · Ctrl+Alt+F10 (пресет) · Ctrl+Alt+F11 (хаптика)" });
-    const hkCard = el("article", { id: "easy-help-hotkeys-card", className: "easy-help-item" }, [
-      el("strong", { textContent: "⌨️ Горячие клавиши и быстрые команды" }),
-      el("p", { textContent: "Вкладки Pro: Alt+1..Alt+9 · Экстренный стоп: Alt+0 / Shift+Esc · Справка: ? · Закрыть окно: Esc" }),
-      hkLine,
-    ]);
+    const hkCard = el("article", { id: "easy-help-hotkeys-card", className: "easy-help-item" }, [el("strong", { textContent: "⌨️ Горячие клавиши и быстрые команды" }), el("p", { textContent: "Вкладки Pro: Alt+1..Alt+9 · Экстренный стоп: Alt+0 / Shift+Esc · Справка: ? · Закрыть окно: Esc" }), hkLine]);
     if (api() && typeof api().apiJson === "function") {
       api().apiJson("/api/desktop-prefs").then((p) => {
         const dp = (p && (p.desktop_prefs || p.prefs || p)) || {}, hk = dp.global_hotkey_bindings || {};
@@ -688,7 +690,8 @@
       }).catch(() => {});
     }
     return el("section", { id: "easy-help-drawer", className: "easy-card hidden", "aria-label": "Справка и словарь терминов" }, [
-      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DS5SenseLink" }), el("div", { className: "header-actions" }, [bundleBtn, autoThemeBtn, closeBtn])]),
+      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DS5SenseLink" }), el("div", { className: "header-actions" }, [bundleBtn, legalBtn, autoThemeBtn, closeBtn])]),
+      legalPanel,
       el("div", { className: "easy-help-grid" }, [hkCard, ...HELP_ITEMS.map(([q, a]) => el("article", { className: "easy-help-item" }, [el("strong", { textContent: q }), el("p", { textContent: a })]))]),
     ]);
   }
@@ -696,32 +699,27 @@
     const main = $("main-content") || document.querySelector("main") || document.body; if (!main || $("easy-root")) return;
     const gamesHost = el("div", { id: "easy-games-root" });
     const hashApplyBtn = el("button", { id: "easy-btn-apply-hash-recipe", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить настройки" });
-    hashApplyBtn.addEventListener("click", safeBtn(hashApplyBtn, async () => { if (!state.pendingHashRecipe) return false; return applyRecipeCode(state.pendingHashRecipe, hashApplyBtn); }));
+    hashApplyBtn.addEventListener("click", safeBtn(hashApplyBtn, async () => (!state.pendingHashRecipe ? false : applyRecipeCode(state.pendingHashRecipe, hashApplyBtn))));
     const hashDismissBtn = el("button", { id: "easy-btn-dismiss-hash-recipe", type: "button", className: "btn btn-ghost btn-xs", textContent: "Скрыть" });
     hashDismissBtn.addEventListener("click", () => { const b = $("easy-hash-recipe-banner"); if (b) b.classList.add("hidden"); });
-    const hashBanner = el("div", { id: "easy-hash-recipe-banner", className: "easy-banner hidden", role: "region", "aria-label": "Код настроек из ссылки" }, [
-      el("strong", { textContent: "📥 Найден код настроек курков в адресной строке" }),
-      el("div", { className: "btn-row wrap" }, [hashApplyBtn, hashDismissBtn]), ]);
+    const hashBanner = el("div", { id: "easy-hash-recipe-banner", className: "easy-banner hidden", role: "region", "aria-label": "Код настроек из ссылки" }, [el("strong", { textContent: "📥 Найден код настроек курков в адресной строке" }), el("div", { className: "btn-row wrap" }, [hashApplyBtn, hashDismissBtn])]);
     const recheckBtn = el("button", { id: "easy-btn-conflict-recheck", type: "button", className: "btn btn-ghost btn-xs", textContent: "↻ Перепроверить" });
     recheckBtn.addEventListener("click", safeBtn(recheckBtn, () => refreshEasyStatus(true)));
     const closeConfBtn = el("button", { id: "easy-btn-conflict-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть" });
     closeConfBtn.addEventListener("click", () => closeEasyDrawer("easy-conflict-drawer", "easy-conflict-pill", true));
     const helpDrawer = buildHelpDrawer();
     const root = el("section", { id: "easy-root", className: "easy-shell", "aria-label": "Простой режим DS5SenseLink" }, [
-      el("section", { id: "easy-conflict-drawer", className: "easy-card hidden", "aria-label": "Диагностика конфликтов ПК" }, [
-        el("div", { className: "easy-card-head" }, [el("h2", { textContent: "Проверка ПК и конфликтов" }), el("div", { className: "header-actions" }, [recheckBtn, closeConfBtn])]),
-        el("div", { id: "easy-conflict-list", className: "card-list" }), ]),
-      el("div", { className: "easy-grid" }, [buildHeroCard(), buildFeelAndCouchCard()]),
-      gamesHost, ]);
+      el("section", { id: "easy-conflict-drawer", className: "easy-card hidden", "aria-label": "Диагностика конфликтов ПК" }, [el("div", { className: "easy-card-head" }, [el("h2", { textContent: "Проверка ПК и конфликтов" }), el("div", { className: "header-actions" }, [recheckBtn, closeConfBtn])]), el("div", { id: "easy-conflict-list", className: "card-list" })]),
+      el("div", { className: "easy-grid" }, [buildHeroCard(), buildFeelAndCouchCard()]), gamesHost,
+    ]);
     const alertEl = $("banner-alert");
-    if (alertEl && alertEl.parentNode === main) { alertEl.after(root); alertEl.after(helpDrawer); alertEl.after(hashBanner); }
-    else { main.prepend(root); main.prepend(helpDrawer); main.prepend(hashBanner); }
+    if (alertEl && alertEl.parentNode === main) { alertEl.after(root); alertEl.after(helpDrawer); alertEl.after(hashBanner); } else { main.prepend(root); main.prepend(helpDrawer); main.prepend(hashBanner); }
     if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.mount === "function") window.DSB_EASY_GAMES.mount(gamesHost);
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.registerEscapeLayer === "function") {
-      window.DSB_WIDGETS.registerEscapeLayer("easy-help", () => { const d = $("easy-help-drawer"); return Boolean(d && !d.classList.contains("hidden")); }, () => closeEasyDrawer("easy-help-drawer", state.mode === "simple" ? "easy-btn-help" : "pro-btn-help", true), () => $(state.mode === "simple" ? "easy-btn-help" : "pro-btn-help"));
-      window.DSB_WIDGETS.registerEscapeLayer("easy-conflict", () => { const d = $("easy-conflict-drawer"); return Boolean(d && !d.classList.contains("hidden")); }, () => closeEasyDrawer("easy-conflict-drawer", "easy-conflict-pill", true), () => $("easy-conflict-pill"));
-      window.DSB_WIDGETS.registerEscapeLayer("easy-couch", () => { const d = $("easy-couch-panel"); return Boolean(d && !d.classList.contains("hidden")); }, () => closeEasyDrawer("easy-couch-panel", "easy-btn-couch", true), () => $("easy-btn-couch"));
-      window.DSB_WIDGETS.registerEscapeLayer("easy-recipe", () => { const d = $("easy-recipe-box"); return Boolean(d && !d.classList.contains("hidden")); }, () => closeEasyDrawer("easy-recipe-box", "easy-btn-recipe-paste", true), () => $("easy-btn-recipe-paste"));
+      window.DSB_WIDGETS.registerEscapeLayer("easy-help", () => Boolean($("easy-help-drawer") && !$("easy-help-drawer").classList.contains("hidden")), () => closeEasyDrawer("easy-help-drawer", state.mode === "simple" ? "easy-btn-help" : "pro-btn-help", true), () => $(state.mode === "simple" ? "easy-btn-help" : "pro-btn-help"));
+      window.DSB_WIDGETS.registerEscapeLayer("easy-conflict", () => Boolean($("easy-conflict-drawer") && !$("easy-conflict-drawer").classList.contains("hidden")), () => closeEasyDrawer("easy-conflict-drawer", "easy-conflict-pill", true), () => $("easy-conflict-pill"));
+      window.DSB_WIDGETS.registerEscapeLayer("easy-couch", () => Boolean($("easy-couch-panel") && !$("easy-couch-panel").classList.contains("hidden")), () => closeEasyDrawer("easy-couch-panel", "easy-btn-couch", true), () => $("easy-btn-couch"));
+      window.DSB_WIDGETS.registerEscapeLayer("easy-recipe", () => Boolean($("easy-recipe-box") && !$("easy-recipe-box").classList.contains("hidden")), () => closeEasyDrawer("easy-recipe-box", "easy-btn-recipe-paste", true), () => $("easy-btn-recipe-paste"));
     }
     if (window.DSB && typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(root);
     renderConflicts(); renderDongleCard(); updatePresetUi(); updateCouchUi(); checkRecipeHash();
@@ -730,8 +728,7 @@
     if (!st || typeof st !== "object") return; if (st.easy) applyEasyConfig(st.easy, true);
     if (st.dongle && typeof st.dongle === "object") state.dongle = st.dongle;
     if (st.conflicts !== undefined) state.conflicts = normalizeConflicts(st.conflicts);
-    const autoMeta = (st.autostart && typeof st.autostart === "object") ? st.autostart
-      : (st.autostart_audit && typeof st.autostart_audit === "object" ? st.autostart_audit : null);
+    const autoMeta = st.autostart && typeof st.autostart === "object" ? st.autostart : (st.autostart_audit && typeof st.autostart_audit === "object" ? st.autostart_audit : null);
     if (autoMeta) { state.autostartMeta = autoMeta; if (typeof autoMeta.enabled === "boolean") state.autostart = autoMeta.enabled; }
     if (typeof st.autostart_enabled === "boolean") state.autostart = st.autostart_enabled; renderConflicts(); renderDongleCard(); updatePresetUi();
     if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.onStatus === "function") window.DSB_EASY_GAMES.onStatus(st);
@@ -752,22 +749,20 @@
     try { applyStatusPayload(await a.apiJson(forceConflicts ? "/api/easy/status?force_conflicts=1" : "/api/easy/status")); } catch (_e) {}
     finally { state.statusInFlight = false; if (state.pendingForceConflicts) { state.pendingForceConflicts = false; refreshEasyStatus(true); } }
   }
-  const startStatusPoll = () => { if (state.statusTimer === null) state.statusTimer = window.setInterval(() => { if (state.mode === "simple" && !document.hidden) refreshEasyStatus(); }, 3000); };
+  const FALLBACK_POLL_MS = 20000;
+  const isWsConnected = () => Boolean(api() && typeof api().isWsOpen === "function" && api().isWsOpen());
+  const startStatusPoll = () => { if (state.statusTimer === null) state.statusTimer = window.setInterval(() => { if (state.mode === "simple" && !document.hidden && !isWsConnected()) refreshEasyStatus(); }, FALLBACK_POLL_MS); };
   const stopStatusPoll = () => { if (state.statusTimer !== null) { window.clearInterval(state.statusTimer); state.statusTimer = null; } };
   async function refreshEasyAll() {
-    if (state.mode !== "simple") return; state.loadedEasyOnce = true;
-    const root = $("easy-root"); if (root) root.setAttribute("aria-busy", "true");
-    try {
-      const jobs = [refreshEasyStatus()];
-      if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.refresh === "function") jobs.push(window.DSB_EASY_GAMES.refresh());
-      await Promise.allSettled(jobs);
-    } finally { if (root) root.setAttribute("aria-busy", "false"); }
+    if (state.mode !== "simple") return; state.loadedEasyOnce = true; const root = $("easy-root"); if (root) root.setAttribute("aria-busy", "true");
+    try { const jobs = [refreshEasyStatus()]; if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.refresh === "function") jobs.push(window.DSB_EASY_GAMES.refresh()); await Promise.allSettled(jobs); } finally { if (root) root.setAttribute("aria-busy", "false"); }
   }
   if (osLightMq && typeof osLightMq.addEventListener === "function") osLightMq.addEventListener("change", () => { if (state.themePref === "auto") setTheme("auto", false); });
   window.DSB_EASY = {
     onSnapshot(snap) {
       if (!snap) return; syncProStandbyBtn(snap); if (!$("easy-root")) return;
       if (snap.easy && typeof snap.easy === "object") applyEasyConfig(snap.easy, true);
+      if (snap.easy_status && typeof snap.easy_status === "object") applyStatusPayload(snap.easy_status);
       renderHeroFromSnapshot(snap); handleCouchGamepadNav(snap);
       const arb = snap.arbitration || {}, sig = `${arb.foreground_exe || ""}|${arb.active_game_id || ""}|${Boolean(snap.connected && !snap.is_mock)}`;
       if (state.lastSnapSig === null) state.lastSnapSig = sig;
@@ -776,13 +771,11 @@
     setMode, setTheme, setPresetLocal(preset) { if (PRESET_LBL[preset]) { state.preset = preset; updatePresetUi(); } },
     toggleHelp: () => toggleExclusiveDrawer("easy-help-drawer", state.mode === "simple" ? "easy-btn-help" : "pro-btn-help", "easy-conflict-drawer", "easy-conflict-pill"),
     refresh: refreshEasyAll, refreshStatus: refreshEasyStatus,
-    getState: () => ({
-      mode: state.mode, theme: state.theme, themePref: state.themePref, preset: state.preset, triggerStrength: state.triggerStrength, hapticsStrength: state.hapticsStrength,
-      autoAdjust: state.autoAdjust, autostart: state.autostart, chordsEnabled: state.chordsEnabled, couchNavEnabled: state.couchNavEnabled, demoActive: state.demoActive,
-      proDemoActive: state.proDemoActive, dongleCheckedAt: state.dongleCheckedAt, dongleState: state.dongle.connection_kind || "none", gpFocusId: state.gpFocusEl ? state.gpFocusEl.id || state.gpFocusEl.tagName : null,
-    }),
+    getState: () => ({ mode: state.mode, theme: state.theme, themePref: state.themePref, preset: state.preset, triggerStrength: state.triggerStrength, hapticsStrength: state.hapticsStrength, autoAdjust: state.autoAdjust, autostart: state.autostart, chordsEnabled: state.chordsEnabled, couchNavEnabled: state.couchNavEnabled, demoActive: state.demoActive, proDemoActive: state.proDemoActive, dongleCheckedAt: state.dongleCheckedAt, dongleState: state.dongle.connection_kind || "none", gpFocusId: state.gpFocusEl ? state.gpFocusEl.id || state.gpFocusEl.tagName : null }),
   };
-  window.addEventListener("blur", clearGpFocus); window.addEventListener("hashchange", checkRecipeHash); window.addEventListener("dsb:lang-change", () => { if ($("easy-root")) renderConflicts(); const tb = $("easy-theme-toggle"); if (tb && window.DSB && typeof window.DSB.setAttr === "function") window.DSB.setAttr(tb, "aria-label", state.themePref === "auto" ? "Тема: Авто (ОС) — нажмите для переключения" : (state.theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему")); });
+  window.addEventListener("blur", clearGpFocus); window.addEventListener("hashchange", checkRecipeHash);
+  window.addEventListener("dsb:ws-open", (evt) => { if (evt && evt.detail && evt.detail.reconnect && state.mode === "simple" && !document.hidden) refreshEasyStatus(); });
+  window.addEventListener("dsb:lang-change", () => { if ($("easy-root")) renderConflicts(); const tb = $("easy-theme-toggle"); if (tb && window.DSB && typeof window.DSB.setAttr === "function") window.DSB.setAttr(tb, "aria-label", state.themePref === "auto" ? "Тема: Авто (ОС) — нажмите для переключения" : (state.theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему")); });
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearGpFocus(); else if (state.mode === "simple") refreshEasyStatus(); });
   const bootEasyUi = () => {
     mountTopbarControls(); mountEasyRoot(); mountProStandbyControl(); attachProTabTooltips();

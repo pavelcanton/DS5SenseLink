@@ -11,6 +11,25 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from dualsense_bridge import __version__
+from dualsense_bridge import _cli_stdio as _stdio
+from dualsense_bridge._cli_stdio import (
+    RUDESKTOP_DEFAULT_PORT as RUDESKTOP_DEFAULT_PORT,
+)
+from dualsense_bridge._cli_stdio import (
+    _HostValidationError as _HostValidationError,
+)
+from dualsense_bridge._cli_stdio import (
+    _PortValidationError as _PortValidationError,
+)
+from dualsense_bridge._cli_stdio import (
+    _safe_print as _safe_print,
+)
+from dualsense_bridge._cli_stdio import (
+    _ServeStartupError as _ServeStartupError,
+)
+from dualsense_bridge._cli_stdio import (
+    configure_cli_utf8_streams as configure_cli_utf8_streams,
+)
 
 if TYPE_CHECKING:
     import asyncio
@@ -34,21 +53,12 @@ if TYPE_CHECKING:
     _TrayBundle = tuple[
         WindowsTrayController | None, asyncio.Task[None] | None, set[asyncio.Task[None]]]
 
-RUDESKTOP_DEFAULT_PORT = 3240
-_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-_DEFAULT_DSX_UDP_PORT = 6969
 _ENV_NO_BROWSER, _ENV_NO_PAUSE, _ENV_MOCK = (
     "DUALSENSE_NO_BROWSER", "DUALSENSE_NO_PAUSE", "DUALSENSE_MOCK")
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-
-
-class _HostValidationError(ValueError): ...
-class _PortValidationError(ValueError): ...
-class _ServeStartupError(RuntimeError): ...
-class _ExplicitFloatAction(argparse.Action):
-    def __call__(self, parser: Any, namespace: Any, values: Any, option_string: Any = None) -> None:
-        setattr(namespace, self.dest, values)
-        setattr(namespace, f"{self.dest}_explicit", True)
+_format_http_url = _stdio.format_http_url
+_suggest_alt_port = _stdio.suggest_alt_port
+_validate_serve_endpoint = _stdio.validate_serve_endpoint
 
 
 def __getattr__(name: str) -> Any:
@@ -104,40 +114,8 @@ def _scrub_diag(value: Any) -> Any:
     return scrub_diag_value(value)
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV_VALUES
-
-
-def _safe_print(text: str, *, file: Any = None, flush: bool = False) -> None:
-    from dualsense_bridge._cli_runtime import safe_print
-    safe_print(text, file=file, flush=flush)
 def _err(text: str) -> None:
     _safe_print(text, file=sys.stderr, flush=True)
-def _format_http_url(host: str, port: int) -> str:
-    host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    return f"http://{host_url}:{port}"
-def _suggest_alt_port(port: int) -> int:
-    if 1 <= port < 65535:
-        alt = port + 1
-        return alt + 1 if alt == RUDESKTOP_DEFAULT_PORT else alt
-    return 8766
-def _validate_port(flag: str, label: str, value: Any, zero_desc: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 65535):
-        raise _PortValidationError(
-            f"Invalid {flag} {value}: use 0 ({zero_desc}) or 1..65535 (not 3240).")
-    if value == RUDESKTOP_DEFAULT_PORT:
-        raise _PortValidationError(f"{label} 3240 is reserved for local USB/IP (e.g. RuDesktop).")
-def _validate_serve_endpoint(
-    host: str, port: int, udp_port: int, dsu_port: int = 0, udp_ttl: float = 5.0
-) -> None:
-    if host not in _LOOPBACK_HOSTS:
-        raise _HostValidationError(
-            f"Web UI must bind to a loopback host ({sorted(_LOOPBACK_HOSTS)}), got {host!r}")
-    _validate_port("--port", "Port", port, "ephemeral")
-    _validate_port("--udp-port", "UDP port", udp_port, "disabled")
-    _validate_port("--dsu-port", "DSU port", dsu_port, "disabled")
-    if udp_port > 0 and dsu_port > 0 and udp_port == dsu_port:
-        raise _PortValidationError(f"--udp-port and --dsu-port cannot both use port {udp_port}.")
-    from dualsense_bridge.mods._dsx_codec import _validate_ttl_seconds
-    _validate_ttl_seconds(udp_ttl)
 def _maybe_pause_before_exit(error_message: str = "") -> None:
     from dualsense_bridge._cli_runtime import notify_double_click_failure
     notify_double_click_failure(
@@ -387,6 +365,15 @@ async def _teardown_serve(
     await teardown_serve(
         runner, dsx, engine, transport, tray_task=tray_task, tray=tray,
         tray_bg_tasks=tray_bg_tasks, power_watcher=power_watcher)
+async def _open_transport_offloaded(
+    *, prefer_mock: bool, wire_mode: ConnectionMode
+) -> ControllerTransport:
+    tx: ControllerTransport = await _stdio.open_transport_offloaded(
+        open_transport, _get_asyncio(), prefer_mock=prefer_mock, wire_mode=wire_mode
+    )
+    return tx
+
+
 async def _setup_serve_runtime(
     *, prefer_mock: bool, wire_mode: ConnectionMode, udp_port: int, dsu_port: int,
     on_shutdown_request: Any = None, udp_ttl: float = 5.0, udp_ttl_explicit: bool = True,
@@ -399,7 +386,9 @@ async def _setup_serve_runtime(
     from dualsense_bridge.web.server import create_web_app
     transport = engine = dsx = runner = None
     try:
-        transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
+        transport = await _open_transport_offloaded(
+            prefer_mock=prefer_mock, wire_mode=wire_mode
+        )
         engine = _build_engine(transport, explicit_mock=prefer_mock)
         await engine.start(poll_hz=25.0)
         eff_ttl = udp_ttl if udp_ttl_explicit else float(
@@ -461,7 +450,7 @@ async def _bind_serve_site(
         try:
             await _rt.cleanup_partial_tray_bundle(engine, tb)
         finally:
-            _rt.cleanup_partial_bind_state(pw, rt_path)
+            await _rt.cleanup_partial_bind_state_async(pw, rt_path)
         if isinstance(exc, OSError):
             raise _ServeStartupError(_scrub_pii(str(exc))) from exc
         raise
@@ -531,43 +520,36 @@ async def _finalize_serve_teardown(
     try:
         restore_signals()
         shutdown_event.set()
-        if rt_path is not None:
-            _rt.remove_runtime_state(path=rt_path)
-        await _teardown_serve(runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
-                              tray_bg_tasks=tb[2], power_watcher=pw)
+        try:
+            if rt_path is not None:
+                await _rt._offload_blocking_step(
+                    lambda: _rt.remove_runtime_state(path=rt_path)
+                )
+        finally:
+            await _teardown_serve(
+                runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
+                tray_bg_tasks=tb[2], power_watcher=pw,
+            )
     finally:
         if mutex is not None:
             mutex.release()
-def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p = sub.add_parser("serve", help="Start local Web UI Dashboard and DSX UDP 6969 server")
-    p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
-    p.add_argument("--port", type=int, default=8765, help="HTTP Web UI port (default 8765)")
-    p.add_argument("--udp-port", type=int, default=_DEFAULT_DSX_UDP_PORT, help="DSX UDP (0=off)")
-    p.add_argument(
-        "--udp-ttl", type=float, default=5.0, action=_ExplicitFloatAction,
-        help="DSX UDP override TTL in seconds (0=sticky until game exit/reset, default 5.0)",
-    )
-    p.add_argument("--mock", action="store_true", help="Force mock simulator transport")
-    p.add_argument("--wire-mode", choices=("usb", "bluetooth"), default="usb", help="Wire mode")
-    p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
-    ui_grp = p.add_mutually_exclusive_group()
-    ui_grp.add_argument("--app-window", dest="ui_open_mode", action="store_const",
-                        const="app_window", default=None, help="Open UI in --app= window")
-    ui_grp.add_argument("--browser", dest="ui_open_mode", action="store_const",
-                        const="browser", help="Open UI in default web browser tab")
-    p.add_argument("--tray", action="store_true", help="Enable Windows system tray icon and menu")
-    p.add_argument("--minimized", action="store_true", help="Start minimized to tray")
-    p.add_argument("--dsu-port", type=int, default=0, help="DSU motion UDP port (0=off)")
-    p.add_argument("--debug-log", action="store_true", default=argparse.SUPPRESS,
-                   help="Write DEBUG diagnostic logs to user_data_dir()/logs/bridge.log")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ds5-senselink",
         description="DS5SenseLink — MIT DualSense PC Adapter, Trigger Lab, Haptics & DSX Workbench")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--licenses", action=_stdio._LicensesAction,
+        help="Show bundled LICENSE, Apache-2.0 NOTICE, and THIRD_PARTY_LICENSES texts and exit",
+    )
     parser.add_argument("--debug-log", action="store_true",
                         help="Enable DEBUG diagnostic logging into user_data_dir()/logs/bridge.log")
     sub = parser.add_subparsers(dest="command", required=True)
+    p_lic = sub.add_parser(
+        "licenses",
+        help="Display bundled LICENSE, Apache-2.0 NOTICE, and THIRD_PARTY_LICENSES texts",
+    )
+    p_lic.add_argument("--json", action="store_true", help="Output legal documents as JSON")
     p_doc = sub.add_parser("doctor", help="Run read-only Windows environment diagnostics")
     p_doc.add_argument("--json", action="store_true", help="Output JSON report")
     p_doc.add_argument("--markdown", action="store_true", help="Output Zero-PII Markdown report")
@@ -577,7 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_trig.add_argument("--preset", default="heavy_rifle", help="Preset name from TRIGGER_PRESETS")
     p_trig.add_argument("--side", choices=("left", "right"), default="right")
     p_trig.add_argument("--mock", action="store_true", help="Force mock simulator transport")
-    _add_serve_subparser(sub)
+    _stdio.add_serve_subparser(sub)
     p_sync = sub.add_parser("sync-catalogs", help="Fetch latest validated catalogs from GitHub")
     p_sync.add_argument("--json", action="store_true", help="Output catalog sync status as JSON")
     p_auto = sub.add_parser("autostart", help="Inspect or configure Windows user-level autostart")
@@ -665,9 +647,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if is_frozen() and not double_clicked:
             from dualsense_bridge._cli_runtime import attach_parent_console_if_cli
             attach_parent_console_if_cli(argv, double_clicked=double_clicked, _frozen=True)
-        from dualsense_bridge._cli_runtime import configure_cli_utf8_streams
         configure_cli_utf8_streams()
         args = build_parser().parse_args(effective_argv)
+        if args.command == "licenses":
+            return _stdio.cmd_licenses(as_json=bool(getattr(args, "json", False)))
         if args.command == "serve":
             return _run_serve_cli(args, pause_on_error=double_clicked)
         if args.command == "doctor":

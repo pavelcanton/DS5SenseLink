@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
+/* DS5SenseLink v0.8.4 — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
 "use strict";
 
 (function () {

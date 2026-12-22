@@ -78,8 +78,10 @@ def open_transport(
                     _sanitize_transport_error(exc, dev),
                 )
         hid_open_blocked = bool(devices and open_failed)
-    mock = MockDualSenseTransport(wire_mode=validated_mock_mode)
-    mock._hid_open_blocked = hid_open_blocked
+    mock = MockDualSenseTransport(
+        wire_mode=validated_mock_mode,
+        hid_open_blocked=hid_open_blocked,
+    )
     mock.open()
     return mock
 

@@ -251,9 +251,13 @@ def test_bug064_bug058_dsu_cross_loop_start_stop_race(
         fut_start = lt_a.submit(srv.start())
         assert entered_bind.wait(timeout=2.0)
 
-        # Loop B calls stop() while Loop A is suspended in create_datagram_endpoint
-        lt_b.submit(srv.stop()).result(timeout=2.0)
+        # Loop B calls stop() while Loop A is suspended in create_datagram_endpoint;
+        # per CONCURRENCY-009, stop() waits for in-flight bind to close before returning.
+        fut_stop = lt_b.submit(srv.stop())
+        time.sleep(0.05)
+        assert not fut_stop.done()
         release_bind.set()
+        fut_stop.result(timeout=2.0)
         fut_start.result(timeout=2.0)
 
         assert srv.get_status()["running"] is False

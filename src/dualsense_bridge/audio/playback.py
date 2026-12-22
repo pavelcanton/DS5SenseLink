@@ -21,6 +21,7 @@ from dualsense_bridge.protocol.constants import (
 
 WIN11_PROCESS_LOOPBACK_MIN_BUILD: int = 20348
 MAX_BASE64_AUDIO_BYTES: int = 262_144  # 256 KiB hard safety cap
+MAX_WAV_RESAMPLED_FRAMES: int = 480_000  # 10.0 s @ 48 kHz cap (2x 5s burst cap; blocks 1 kHz DoS)
 
 _U8_VAL_LUT: tuple[float, ...] = tuple((b - 128) / 128.0 for b in range(256))
 _U8_MONO_LUT: tuple[tuple[float, float], ...] = tuple((v, v) for v in _U8_VAL_LUT)
@@ -162,7 +163,9 @@ def decode_base64_audio(
         raise ValueError("Malformed base64 audio payload") from exc
     if len(raw) > max_bytes:
         raise ValueError(f"Decoded audio payload exceeds safety limit ({len(raw)} > {max_bytes})")
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+    if raw.startswith(b"RIFF"):
+        if len(raw) < 12 or raw[8:12] != b"WAVE":
+            raise ValueError("Invalid WAV audio payload: malformed RIFF/WAVE header")
         return _decode_wav_bytes(raw)
     return _decode_raw_pcm(raw, sample_rate=default_sample_rate, channels=2, sampwidth=2)
 
@@ -244,6 +247,12 @@ def _parse_wav_fmt(fmt_chunk: bytes) -> tuple[int, int, int, bool, int, int]:
 def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
     fmt_chunk, data_chunk = _parse_wav_chunks(raw)
     channels, sample_rate, bits, is_float, valid_bits, channel_mask = _parse_wav_fmt(fmt_chunk)
+    block_align = channels * (bits // 8)
+    num_frames = len(data_chunk) // block_align
+    if num_frames * USB_AUDIO_SAMPLE_RATE > MAX_WAV_RESAMPLED_FRAMES * sample_rate:
+        raise ValueError(
+            f"WAV audio payload exceeds {MAX_WAV_RESAMPLED_FRAMES} resampled 48kHz frame cap"
+        )
     return _decode_raw_pcm(
         data_chunk,
         sample_rate=sample_rate,

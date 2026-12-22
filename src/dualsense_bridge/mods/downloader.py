@@ -174,6 +174,11 @@ def strip_url_query_and_fragment(url: str) -> str:
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
+def _is_floating_latest_release_url(url: str) -> bool:
+    """Return True when a GitHub release API URL targets mutable /releases/latest."""
+    return urlsplit(url).path.rstrip("/").lower().endswith("/releases/latest")
+
+
 @dataclass(frozen=True, slots=True)
 class StagedModRecord:
     """Metadata of a securely downloaded & staged mod artifact."""
@@ -750,6 +755,32 @@ class ModDownloader:
                 entry, nexus_api_key=nexus_api_key, allow_unverified=allow_unverified
             )
 
+    def _is_auto_dependency_entry(self, entry: ModCatalogEntry, ext: str) -> bool:
+        if entry.tier != "github_release" or ext != ".zip" or entry.requires_manual_exec:
+            return False
+        if entry.role == "loader_dependency" or entry.bridge_mode == "mod_loader":
+            return True
+        target = entry.id.casefold()
+        return any(
+            target in {dep.casefold() for dep in other.requires}
+            for other in self._catalog.list_entries()
+        )
+
+    def _enforce_floating_dependency_pin(
+        self, entry: ModCatalogEntry, filename: str, *, allow_unverified: bool
+    ) -> None:
+        ext = pathlib.PurePosixPath(sanitize_filename(filename)).suffix.lower()
+        if (
+            self._is_auto_dependency_entry(entry, ext)
+            and _is_floating_latest_release_url(entry.release_api_url)
+            and entry.pinned_sha256 is None
+            and not allow_unverified
+        ):
+            raise ValueError(
+                f"Refusing unpinned floating /releases/latest auto-installable dependency "
+                f"'{entry.id}': requires local pinned_sha256 or immutable tag URL"
+            )
+
     async def _download_mod_locked(
         self, entry: ModCatalogEntry, *,
         nexus_api_key: str | None = None, allow_unverified: bool = False,
@@ -762,6 +793,9 @@ class ModDownloader:
                 entry, nexus_api_key
             )
             allow_cdn = True
+        self._enforce_floating_dependency_pin(
+            entry, filename, allow_unverified=allow_unverified
+        )
         if entry.pinned_sha256 is not None:
             pinned = entry.pinned_sha256.lower()
             if expected_sha is not None and not hmac.compare_digest(expected_sha.lower(), pinned):
@@ -794,6 +828,9 @@ class ModDownloader:
             raise RuntimeError(f"Download for {entry.id} was cancelled before staging")
         if not content:
             raise ValueError(f"Downloaded empty 0-byte artifact for {filename}")
+        self._enforce_floating_dependency_pin(
+            entry, filename, allow_unverified=allow_unverified
+        )
         ext = pathlib.PurePosixPath(sanitize_filename(filename)).suffix.lower()
         auto_gh_zip = (
             entry.tier == "github_release" and ext == ".zip" and not entry.requires_manual_exec

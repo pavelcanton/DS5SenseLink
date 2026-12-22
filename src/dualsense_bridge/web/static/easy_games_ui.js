@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.3 — Simple Mode Smart Game & Mod Hub, Visible Dependencies & Tailored Profiles (Strict CSP) */
+/* DS5SenseLink v0.8.4 — Simple Mode Smart Game & Mod Hub, Visible Dependencies & Tailored Profiles (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);

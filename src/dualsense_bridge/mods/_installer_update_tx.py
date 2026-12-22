@@ -16,6 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 
+from dualsense_bridge.core._runtime._fs_guard import CrossLoopAsyncGate
 from dualsense_bridge.mods._fs_safe import (
     _is_symlink_or_junction,
     _make_writable,
@@ -39,6 +40,7 @@ from dualsense_bridge.mods._installer_archive import (
     _snapshot_installed_mod_files,
     inspect_zip_members,
 )
+from dualsense_bridge.mods._installer_integrity import unlink_path_with_retry
 from dualsense_bridge.mods._installer_overlap import (
     collect_preserved_backup_rels,
     commit_overlapping_uninstall_plan,
@@ -72,6 +74,7 @@ class _ModInstallerTxHost(Protocol):
     _backup_root: pathlib.Path
     _max_uncompressed_bytes: int
     _lock: threading.Lock
+    _bundle_lock: threading.Lock
     _active_update_tokens: dict[str, str]
     _aborted_update_tokens: set[str]
     _committed_update_tokens: set[str]
@@ -102,13 +105,16 @@ class _ModInstallerTxHost(Protocol):
         snap_rels: Sequence[str], had_staging: bool, *, tx_token: str | None = None,
         cleanup_tx_dir: bool = False, tx_ctx: Any = None,
     ) -> bool: ...
-    def _get_update_lock(self, safe_id: str) -> asyncio.Lock: ...
+    def _get_update_lock(self, safe_id: str) -> CrossLoopAsyncGate: ...
     def _restore_update_snapshot_locked(
         self, safe_id: str, target_root: pathlib.Path, tx_dir: pathlib.Path,
         snap_rels: Sequence[str], had_staging: bool,
     ) -> None: ...
     def list_installed(self) -> list[dict[str, object]]: ...
-    def uninstall_mod(self, mod_id: str) -> dict[str, object]: ...
+    def uninstall_mod(self, mod_id: str, *, force: bool = False) -> dict[str, object]: ...
+    def _install_staged_zip_if_absent(
+        self, mod_id: str, target_game_dir: pathlib.Path, *, game_id: str = ""
+    ) -> InstalledModRecord | None: ...
     def _resolve_staged_zip_and_sha(self, safe_id: str) -> tuple[pathlib.Path, str | None]: ...
     def _resolve_pinned_expected_sha(
         self, safe_id: str, expected_sha: str | None, expected_zip_sha256: str | None
@@ -174,10 +180,12 @@ async def _await_worker_or_drain(fn: Callable[..., _R], *args: Any) -> _R:
 
 def _remove_live_commit_marker(backup_dir: pathlib.Path) -> None:
     """Remove live install_manifest.json atomically before mutating target_root."""
+    is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
     live_mf = backup_dir / "install_manifest.json"
-    if live_mf.exists() and not _is_symlink_or_junction(live_mf):
-        _make_writable(live_mf)
-        live_mf.unlink()
+    if is_sym(live_mf) or not live_mf.exists():
+        return
+    _make_writable(live_mf)
+    unlink_path_with_retry(live_mf)
 
 
 def _restore_staging_only_locked(
@@ -602,28 +610,28 @@ def recover_orphaned_update_transactions(installer: _ModInstallerTxHost) -> list
     return recovered
 
 
-def rollback_game_mods(installer: _ModInstallerTxHost, game_id: str) -> dict[str, Any]:
+def rollback_game_mods(
+    installer: _ModInstallerTxHost, game_id: str, *, force: bool = False
+) -> dict[str, Any]:
     """Roll back all installed mods for game_id in LIFO order (Prepare for Online)."""
     clean_gid = _clean_short_tag(game_id)
     if not clean_gid:
         raise ValueError("game_id must be a non-empty identifier")
-    gid_fold = clean_gid.casefold()
-    targets: list[tuple[int, float, str]] = []
+    gid_fold, targets = clean_gid.casefold(), list[tuple[int, float, str]]()
     for mf in installer.list_installed():
-        mf_gid = _clean_short_tag(mf.get("game_id"))
-        mf_mid = mf.get("mod_id")
+        mf_gid, mf_mid = _clean_short_tag(mf.get("game_id")), mf.get("mod_id")
         if not isinstance(mf_mid, str) or mf_gid.casefold() != gid_fold:
             continue
         raw_seq = mf.get("install_seq", 0)
         seq = raw_seq if (isinstance(raw_seq, int) and not isinstance(raw_seq, bool)) else 0
         targets.append((seq, _safe_manifest_ts(mf.get("installed_at", 0.0)), mf_mid))
     targets.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    rolled_back: list[str] = []
-    failed: list[dict[str, str]] = []
-    restored_files = 0
+    rolled_back, failed, restored_files = list[str](), list[dict[str, str]](), 0
     for _seq, _ts, mid in targets:
         try:
-            res = installer.uninstall_mod(mid)
+            res = (
+                installer.uninstall_mod(mid, force=True) if force else installer.uninstall_mod(mid)
+            )
             rolled_back.append(mid)
             raw_r = res.get("restored_files", 0)
             if isinstance(raw_r, int) and not isinstance(raw_r, bool):
@@ -631,10 +639,8 @@ def rollback_game_mods(installer: _ModInstallerTxHost, game_id: str) -> dict[str
         except (OSError, ValueError) as exc:
             failed.append({"mod_id": mid, "error": scrub_windows_paths(str(exc))})
     return {
-        "game_id": clean_gid,
-        "rolled_back": rolled_back,
-        "failed": failed,
-        "restored_files": restored_files,
+        "game_id": clean_gid, "rolled_back": rolled_back,
+        "failed": failed, "restored_files": restored_files,
     }
 
 
@@ -644,24 +650,20 @@ def install_bundle_atomic(
 ) -> list[InstalledModRecord]:
     """Install an ordered list of staged mods atomically; rollback newly installed on error."""
     installed_now: list[InstalledModRecord] = []
-    already_set = {
-        str(mf.get("mod_id", "")).casefold()
-        for mf in installer.list_installed()
-        if isinstance(mf.get("mod_id"), str)
-    }
-    try:
-        for mid in mod_ids:
-            safe_id = sanitize_mod_id(mid)
-            if safe_id.casefold() in already_set:
-                continue
-            rec = installer.install_staged_zip(safe_id, target_game_dir, game_id=game_id)
-            installed_now.append(rec)
-            already_set.add(safe_id.casefold())
-    except BaseException:
-        for rec in reversed(installed_now):
-            with contextlib.suppress(OSError, ValueError):
-                installer.uninstall_mod(rec.mod_id)
-        raise
+    bundle_lock = getattr(installer, "_bundle_lock", None)
+    with bundle_lock if bundle_lock is not None else contextlib.nullcontext():
+        try:
+            for mid in mod_ids:
+                rec = installer._install_staged_zip_if_absent(
+                    sanitize_mod_id(mid), target_game_dir, game_id=game_id
+                )
+                if rec is not None:
+                    installed_now.append(rec)
+        except BaseException:
+            for rec in reversed(installed_now):
+                with contextlib.suppress(OSError, ValueError):
+                    installer.uninstall_mod(rec.mod_id)
+            raise
     return installed_now
 
 
@@ -795,7 +797,7 @@ def _cleanup_v2_pending_created_files(
     if safe_resolve_manifest_target_dir(data.get("target_dir")) != safe_target:
         raise ValueError(f"Pending install marker target_dir mismatch for mod {safe_id!r}")
     planned = data.get("planned_created_files", [])
-    if not isinstance(planned, list) or len(planned) > MAX_ZIP_FILES:
+    if not isinstance(planned, list) or len(planned) > MAX_ZIP_FILES * 2:
         return
     for raw_rel in reversed(planned):
         if not isinstance(raw_rel, str) or raw_rel.casefold() in preserved:
@@ -817,9 +819,9 @@ def _rollback_live_v2_state_locked(
     if is_sym(backup_dir):
         raise ValueError(f"Refusing symlink/junction backup directory for mod {safe_id!r}")
     live_mf = backup_dir / "install_manifest.json"
+    if is_sym(live_mf):
+        raise ValueError(f"Refusing symlink/junction install manifest for mod {safe_id!r}")
     if live_mf.exists():
-        if is_sym(live_mf):
-            raise ValueError(f"Refusing symlink/junction install manifest for mod {safe_id!r}")
         data = _read_manifest_dict(live_mf, f"v2 install manifest for mod {safe_id!r}")
         v2_c, v2_b = data.get("created_files", []), data.get("backed_up_files", [])
         if (

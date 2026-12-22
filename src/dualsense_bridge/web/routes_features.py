@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import pathlib
 import sys
@@ -22,23 +23,17 @@ from pydantic import (
     model_validator,
 )
 
+import dualsense_bridge.core.profiles as _prof
+import dualsense_bridge.core.recipes as _rec
+import dualsense_bridge.web.http_utils as _hu
 import dualsense_bridge.web.routes_mods as _rm
+import dualsense_bridge.web.routes_ops as _ro
 from dualsense_bridge import __version__
 from dualsense_bridge.audio.channel_test import ChannelTestTarget
 from dualsense_bridge.core.audio_trigger import AudioTriggerStyle, AudioTriggerTarget
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
-from dualsense_bridge.core.profiles import (
-    ProfileConfigModel,
-    TriggerConfigModel,
-    sanitize_profile_id,
-)
-from dualsense_bridge.core.recipes import (
-    DecodedRecipe,
-    RecipeValidationError,
-    decode_recipe,
-    encode_profile_recipe,
-    encode_triggers_recipe,
-)
+from dualsense_bridge.core.profiles import ProfileConfigModel, TriggerConfigModel
+from dualsense_bridge.core.recipes import DecodedRecipe, RecipeValidationError
 from dualsense_bridge.doctor.actions import DoctorActionId, execute_doctor_action
 from dualsense_bridge.doctor.checks import run_diagnostics
 from dualsense_bridge.doctor.report_export import build_doctor_export_bundle
@@ -49,37 +44,29 @@ from dualsense_bridge.paths import static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
-from dualsense_bridge.web.http_utils import (
-    StrictBool,
-    StrictFloat,
-    StrictInt,
-    StrictOptBool,
-    StrictOptFloat,
-    StrictOptInt,
-    StrictRgb,
-    StrictStr,
-    compat_ok_json,
-    error_json,
-    error_response_for,
-    parse_json_object,
-    reject_null_fields,
-    safe_static_file_response,
-    sanitize_error_message,
-    strict_json_response,
-    strict_optional_str,
-    strict_str,
-    validate_catalog_id,
-    validate_extras_strict,
-    validate_safe_optional_text,
-    validate_safe_text,
-    validate_trigger_dict_strict,
-)
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
-from dualsense_bridge.web.routes_ops import (
-    clear_yield_games_atomic,
-    register_ops_routes,
-    toggle_and_persist_yield_game,
+
+sanitize_profile_id = _prof.sanitize_profile_id
+decode_recipe, encode_profile_recipe, encode_triggers_recipe = (
+    _rec.decode_recipe, _rec.encode_profile_recipe, _rec.encode_triggers_recipe,
+)
+compat_ok_json, error_json, error_response_for = (
+    _hu.compat_ok_json, _hu.error_json, _hu.error_response_for,
+)
+parse_json_object, reject_null_fields = _hu.parse_json_object, _hu.reject_null_fields
+safe_static_file_response, sanitize_error_message = (
+    _hu.safe_static_file_response, _hu.sanitize_error_message,
+)
+strict_json_response, strict_optional_str, strict_str = (
+    _hu.strict_json_response, _hu.strict_optional_str, _hu.strict_str,
+)
+validate_catalog_id, validate_extras_strict = _hu.validate_catalog_id, _hu.validate_extras_strict
+validate_safe_optional_text, validate_safe_text, validate_trigger_dict_strict = (
+    _hu.validate_safe_optional_text, _hu.validate_safe_text, _hu.validate_trigger_dict_strict,
+)
+clear_yield_games_atomic, register_ops_routes, toggle_and_persist_yield_game = (
+    _ro.clear_yield_games_atomic, _ro.register_ops_routes, _ro.toggle_and_persist_yield_game,
 )
 
 
@@ -97,10 +84,10 @@ class ExportRecipeRequest(BaseModel):
     ] = None
     name: str | None = Field(default=None, min_length=1, max_length=80)
     description: str | None = Field(default=None, max_length=240)
-    lightbar_rgb: StrictRgb = None
-    player_leds: StrictOptInt = Field(default=None, ge=0, le=31)
-    mute_led: StrictOptInt = Field(default=None, ge=0, le=2)
-    preserve_audio_haptics: StrictOptBool = None
+    lightbar_rgb: _hu.StrictRgb = None
+    player_leds: _hu.StrictOptInt = Field(default=None, ge=0, le=31)
+    mute_led: _hu.StrictOptInt = Field(default=None, ge=0, le=2)
+    preserve_audio_haptics: _hu.StrictOptBool = None
     extras: Annotated[dict[str, int] | None, BeforeValidator(validate_extras_strict)] = None
 
     @field_validator("profile_id", mode="before")
@@ -152,11 +139,11 @@ class ImportRecipeRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    code: StrictStr = Field(min_length=1, max_length=4096)
+    code: _hu.StrictStr = Field(min_length=1, max_length=4096)
     save_as_profile_id: str | None = Field(default=None, min_length=1, max_length=48)
     name: str | None = Field(default=None, min_length=1, max_length=80)
     description: str | None = Field(default=None, max_length=240)
-    apply_now: StrictBool = False
+    apply_now: _hu.StrictBool = False
 
     @field_validator("save_as_profile_id", mode="before")
     @classmethod
@@ -186,9 +173,9 @@ class ChannelTestRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     target: Annotated[ChannelTestTarget, BeforeValidator(strict_str)]
-    duration_ms: StrictInt = Field(default=350, ge=50, le=2000)
-    gain: StrictFloat = Field(default=0.6, ge=0.05, le=1.0)
-    frequency_hz: StrictOptFloat = Field(default=None, ge=20.0, le=4000.0)
+    duration_ms: _hu.StrictInt = Field(default=350, ge=50, le=2000)
+    gain: _hu.StrictFloat = Field(default=0.6, ge=0.05, le=1.0)
+    frequency_hz: _hu.StrictOptFloat = Field(default=None, ge=20.0, le=4000.0)
 
 
 class AudioTriggerPatchRequest(BaseModel):
@@ -196,17 +183,17 @@ class AudioTriggerPatchRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictOptBool = None
+    enabled: _hu.StrictOptBool = None
     target: Annotated[AudioTriggerTarget | None, BeforeValidator(strict_optional_str)] = None
     effect_style: Annotated[AudioTriggerStyle | None, BeforeValidator(strict_optional_str)] = None
-    threshold: StrictOptFloat = Field(default=None, ge=0.05, le=0.95)
-    transient_delta: StrictOptFloat = Field(default=None, ge=0.0, le=0.8)
-    strength: StrictOptInt = Field(default=None, ge=1, le=8)
-    cooldown_ms: StrictOptInt = Field(default=None, ge=50, le=2000)
-    pulse_ms: StrictOptInt = Field(default=None, ge=60, le=1000)
-    bt_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
-    release_safe_gate: StrictOptBool = None
-    require_ads_l2: StrictOptBool = None
+    threshold: _hu.StrictOptFloat = Field(default=None, ge=0.05, le=0.95)
+    transient_delta: _hu.StrictOptFloat = Field(default=None, ge=0.0, le=0.8)
+    strength: _hu.StrictOptInt = Field(default=None, ge=1, le=8)
+    cooldown_ms: _hu.StrictOptInt = Field(default=None, ge=50, le=2000)
+    pulse_ms: _hu.StrictOptInt = Field(default=None, ge=60, le=1000)
+    bt_max_hz: _hu.StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
+    release_safe_gate: _hu.StrictOptBool = None
+    require_ads_l2: _hu.StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -219,10 +206,10 @@ class AudioTriggerTestRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    rms: StrictFloat = Field(default=0.55, ge=0.0, le=1.0)
-    peak: StrictFloat = Field(default=0.85, ge=0.0, le=1.0)
-    l2: StrictOptInt = Field(default=None, ge=0, le=255)
-    r2: StrictOptInt = Field(default=None, ge=0, le=255)
+    rms: _hu.StrictFloat = Field(default=0.55, ge=0.0, le=1.0)
+    peak: _hu.StrictFloat = Field(default=0.85, ge=0.0, le=1.0)
+    l2: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    r2: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
 
     @model_validator(mode="after")
     def _val_rms_le_peak(self) -> AudioTriggerTestRequest:
@@ -243,43 +230,24 @@ def _find_profile_by_id(
 def _encode_inline_request(req: ExportRecipeRequest) -> str:
     if req.left_trigger is None or req.right_trigger is None:
         raise ValueError("Provide either profile_id or both left_trigger and right_trigger")
-    kwargs: dict[str, Any] = {}
-    for key in (
-        "name",
-        "description",
-        "lightbar_rgb",
-        "player_leds",
-        "mute_led",
-        "preserve_audio_haptics",
-        "extras",
-    ):
-        val = getattr(req, key)
-        if val is not None:
-            kwargs[key] = val
+    keys = ("name", "description", "lightbar_rgb", "player_leds", "mute_led",
+            "preserve_audio_haptics", "extras")
+    kwargs = {k: v for k in keys if (v := getattr(req, k)) is not None}
     return encode_triggers_recipe(req.left_trigger, req.right_trigger, **kwargs)
-
-
 def _decoded_recipe_to_output(decoded: DecodedRecipe) -> tuple[OutputCommand, bool]:
     extras = decoded.extras
     has_led_brightness = "led_brightness" in extras
-    led_brightness = (
-        LedBrightness(extras["led_brightness"]) if has_led_brightness else LedBrightness.HIGH
-    )
+    led_br = LedBrightness(extras["led_brightness"]) if has_led_brightness else LedBrightness.HIGH
     cmd = OutputCommand(
         left_trigger=decoded.left_trigger.to_effect(),
         right_trigger=decoded.right_trigger.to_effect(),
-        lightbar_rgb=decoded.lightbar_rgb,
-        player_leds=decoded.player_leds,
-        led_brightness=led_brightness,
-        mute_led=MuteLedMode(decoded.mute_led),
+        lightbar_rgb=decoded.lightbar_rgb, player_leds=decoded.player_leds,
+        led_brightness=led_br, mute_led=MuteLedMode(decoded.mute_led),
         preserve_audio_haptics=decoded.preserve_audio_haptics,
         speaker_volume=extras.get("speaker_volume"),
-        headphone_volume=extras.get("headphone_volume"),
-        mic_volume=extras.get("mic_volume"),
-        audio_control=extras.get("audio_control"),
-        audio_control2=extras.get("audio_control2"),
-        motor_power_reduction=extras.get("motor_power_reduction"),
-    )
+        headphone_volume=extras.get("headphone_volume"), mic_volume=extras.get("mic_volume"),
+        audio_control=extras.get("audio_control"), audio_control2=extras.get("audio_control2"),
+        motor_power_reduction=extras.get("motor_power_reduction"))
     return cmd, has_led_brightness
 
 
@@ -395,14 +363,32 @@ async def _handle_audio_trigger_get(request: web.Request) -> web.Response:
     return strict_json_response({"ok": True, "data": data})
 
 
+def _apply_audio_trigger_config_sync(engine: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    with _ro.get_policy_lock(engine):
+        raw_prior = engine.get_audio_trigger_status().get("config", {})
+        prior_cfg = dict(raw_prior) if isinstance(raw_prior, Mapping) else {}
+        disk_snap = _ro.snapshot_dual_stores(engine)
+        status: dict[str, Any] = engine.update_audio_trigger_config(patch)
+        try:
+            if isinstance(cfg := status.get("config"), dict) and callable(
+                persist := getattr(engine, "persist_pro_feature_config", None)
+            ):
+                persist("audio_trigger", cfg)
+        except BaseException:
+            if prior_cfg:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.update_audio_trigger_config(prior_cfg)
+            _ro.restore_dual_stores(disk_snap)
+            raise
+        return status
+
+
 async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = AudioTriggerPatchRequest.model_validate(await parse_json_object(request))
         patch = req.model_dump(exclude_none=True)
-        status = await asyncio.to_thread(engine.update_audio_trigger_config, patch)
-        if isinstance(cfg := status.get("config"), dict):
-            await asyncio.to_thread(engine.persist_pro_feature_config, "audio_trigger", cfg)
+        status = await asyncio.to_thread(_apply_audio_trigger_config_sync, engine, patch)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -478,7 +464,7 @@ class DoctorActionRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: Annotated[DoctorActionId, BeforeValidator(strict_str)]
-    steam_app_id: StrictOptInt = Field(default=None, ge=1, le=999_999_999)
+    steam_app_id: _hu.StrictOptInt = Field(default=None, ge=1, le=999_999_999)
 
     @model_validator(mode="before")
     @classmethod
@@ -499,7 +485,7 @@ class GameYieldRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    enabled: StrictBool
+    enabled: _hu.StrictBool
 
 
 def _host_os_build() -> int:
@@ -550,8 +536,14 @@ def _build_doctor_export_sync(
         "ds5_dongle": snap.get("ds5_dongle"),
     }
     dongle_tel = getattr(engine, "dongle_telemetry", None)
+    hid_blk = (
+        bool(engine.is_hid_open_blocked())
+        if callable(getattr(engine, "is_hid_open_blocked", None))
+        else False
+    )
     report = run_diagnostics(
-        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel
+        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel,
+        hid_open_blocked=hid_blk,
     )
     bundle = build_doctor_export_bundle(
         report, app_version=__version__, os_build=_host_os_build(), device_meta=device_meta
@@ -579,11 +571,8 @@ async def _handle_doctor_export(request: web.Request) -> web.Response:
         return error_response_for(exc, status=503)
     if export_fmt == "markdown":
         return compat_ok_json(
-            format="markdown",
-            markdown=bundle["markdown"],
-            generated_at=bundle["generated_at"],
-            app_version=bundle["app_version"],
-        )
+            format="markdown", markdown=bundle["markdown"],
+            generated_at=bundle["generated_at"], app_version=bundle["app_version"])
     return compat_ok_json(format=export_fmt, **bundle)
 
 
@@ -725,12 +714,20 @@ def _clear_rolled_back_yield_games(
     engine: Any, inst: Any, cat: Any, target_games: set[str]
 ) -> bool:
     try:
-        remaining = _rm._collect_installed_yield_games(inst, cat)
+        remaining = {
+            g.strip().casefold() for g in _rm._collect_installed_yield_games(inst, cat) if g.strip()
+        }
     except (OSError, ValueError, RuntimeError):
         return False
+    target_fold = {g.strip().casefold() for g in target_games if g.strip()}
     arb = engine.get_snapshot().get("arbitration", {})
-    cur_y = set(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else set()
-    return clear_yield_games_atomic(engine, sorted((target_games & cur_y) - remaining))
+    raw_y = arb.get("direct_hid_yield_games", ()) if isinstance(arb, Mapping) else ()
+    to_clear = sorted(
+        g for g in raw_y
+        if isinstance(g, str) and (kf := g.strip().casefold())
+        and kf in target_fold and kf not in remaining
+    )
+    return clear_yield_games_atomic(engine, to_clear)
 def _rollback_game_and_clear_yield(app: web.Application, game_id: str) -> dict[str, Any]:
     inst, cat = app[_rm.APP_MOD_INSTALLER_KEY], app.get(_rm.APP_MOD_CATALOG_KEY)
     engine, res = app.get(APP_ENGINE_KEY), dict(inst.rollback_game_mods(game_id))

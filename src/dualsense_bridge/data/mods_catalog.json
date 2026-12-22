@@ -53,14 +53,14 @@
       "rdr2"
     ],
     "repo": "Zyancalili/RDR2-DSX-Rumble",
-    "version": "v1.8.2",
+    "version": "v1.8.4",
     "license": "BSD-2-Clause",
     "stars": 1,
     "trust": "community",
     "bridge_mode": "dsx_udp",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/Zyancalili/RDR2-DSX-Rumble/releases/tags/v1.8.2",
-    "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.2",
+    "release_api_url": "https://api.github.com/repos/Zyancalili/RDR2-DSX-Rumble/releases/tags/v1.8.4",
+    "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.4",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "story_only": true,
@@ -87,7 +87,7 @@
       "Только для сюжетного режима RDR2 (перед Red Dead Online удалите файлы модов)"
     ],
     "notes": "Работает через встроенный мост DS5SenseLink (чистый C++ .asi + меню F11). Требует только ScriptHookRDR2 и Ultimate ASI Loader.",
-    "pinned_sha256": "5ee2efb56fa840cb756e38b0b74790938e54c3555e6b270688bf70de7ce49610"
+    "pinned_sha256": "9979cf0152a8ee6164cfdf090a735fbcdfd495ef6d68e53063996d4b4c9ebede"
   },
   {
     "id": "zelmer69_dualsense4gta5",
@@ -130,7 +130,8 @@
       "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (меню на NativeUI, LemonUI не нужен)",
       "Архиватор 7-Zip или WinRAR для ручной распаковки .rar в папку GTA V Legacy (только сюжетка)"
     ],
-    "notes": "Архив .rar сохраняется в downloads/mods/ для ручной распаковки через 7-Zip/WinRAR. Работает через встроенный мост с ScriptHookVDotNet и NativeUI."
+    "notes": "Архив .rar сохраняется в downloads/mods/ для ручной распаковки через 7-Zip/WinRAR. Работает через встроенный мост с ScriptHookVDotNet и NativeUI.",
+    "pinned_sha256": "093ec5df0e306d4629e807bc56475e134e415f15b9ec3899aba20f948210a9b8"
   },
   {
     "id": "vrtn096_dualsensev",
@@ -173,7 +174,8 @@
       "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (LemonUI уже встроен через Costura)",
       "Архиватор 7-Zip или WinRAR для ручной распаковки .rar в папку GTA V Legacy (только сюжетка)"
     ],
-    "notes": "Архив .rar для GTA V Legacy (оружие и подсветка через встроенный мост; LemonUI встроен). Распакуйте из downloads/mods/."
+    "notes": "Архив .rar для GTA V Legacy (оружие и подсветка через встроенный мост; LemonUI встроен). Распакуйте из downloads/mods/.",
+    "pinned_sha256": "058f6aaef11aa2d0e5117fddfc8b7f5200f3e51ca8682f0c002584f155ddf389"
   },
   {
     "id": "tpetsas_control",
@@ -328,7 +330,8 @@
       "Ручной запуск утилиты .exe перед игрой",
       "Кабель USB (или DS5Dongle) для родной поддержки DualSense в Silent Hill 2"
     ],
-    "notes": "Утилита .exe (MIT), не дающая родной вибрации и куркам DualSense отключаться в Silent Hill 2 Remake."
+    "notes": "Утилита .exe (MIT), не дающая родной вибрации и куркам DualSense отключаться в Silent Hill 2 Remake.",
+    "pinned_sha256": "407240fed3389335a79ece034c6c980d7f589d257c6656ef64dfe2c9117d806d"
   },
   {
     "id": "osyka_inputnext",
@@ -340,15 +343,16 @@
       "fallout_4"
     ],
     "repo": "osyka-yuri/InputNext",
-    "version": "latest",
+    "version": "v1.5.0",
     "license": "MIT",
     "stars": 0,
     "trust": "community",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNext/releases/latest",
-    "page_url": "https://github.com/osyka-yuri/InputNext/releases",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNext/releases/tags/v1.5.0",
+    "page_url": "https://github.com/osyka-yuri/InputNext/releases/tag/v1.5.0",
     "sha256_asset_pattern": "SHA256SUMS",
+    "pinned_sha256": "dd6e51078bfd82eafcb5d2726808e8179adacbe071a91ec87191cbc7f02aeda4",
     "requires_manual_exec": false,
     "recommended": false,
     "recommended_label": "Базовый модуль · для адаптеров InputNext",
@@ -660,14 +664,14 @@
     "category": "Companion",
     "games": [],
     "repo": "SundayMoments/DS5_Bridge",
-    "version": "v2.0.1",
+    "version": "v2.1.0",
     "license": "AGPL-3.0",
     "stars": 443,
     "trust": "verified",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/SundayMoments/DS5_Bridge/releases/tags/v2.0.1",
-    "page_url": "https://github.com/SundayMoments/DS5_Bridge/releases/tag/v2.0.1",
+    "release_api_url": "https://api.github.com/repos/SundayMoments/DS5_Bridge/releases/tags/v2.1.0",
+    "page_url": "https://github.com/SundayMoments/DS5_Bridge/releases/tag/v2.1.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "recommended": false,
@@ -687,7 +691,7 @@
       "Не запускать одновременно с DS5SenseLink на одном контроллере"
     ],
     "notes": "Внешний мост DualSense и оболочка для донгла Pico 2 W (лицензия AGPL-3.0).",
-    "pinned_sha256": "59dd034d70bece35731df01322f64f546b6026589e16d72fcdef8702fb7ba765"
+    "pinned_sha256": "4fae85b4bf40882ff2b4e1f17b3b52a596b05bedd9c2faccfe9d60c8ba5db476"
   },
   {
     "id": "wujekfoliarz_dualsensey",
@@ -734,14 +738,14 @@
       "gta5_legacy"
     ],
     "repo": "scripthookvdotnet/scripthookvdotnet-nightly",
-    "version": "v3.7.0-nightly.211",
+    "version": "v3.7.0-nightly.222",
     "license": "Zlib",
     "stars": 1385,
     "trust": "verified",
     "bridge_mode": "mod_loader",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/tags/v3.7.0-nightly.211",
-    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.211",
+    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/tags/v3.7.0-nightly.222",
+    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.222",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "story_only": true,
@@ -762,7 +766,7 @@
       "Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)"
     ],
     "notes": "Обязательный .NET загрузчик для dualsense4GTA5 и DualSenseV в GTA V Legacy. Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4).",
-    "pinned_sha256": "a084fee07d5a535eef793c24d94373ab3f6bfe3437121f295e36cdadae826d2d"
+    "pinned_sha256": "ee59f89763015045e9b840a81a5d3cbb030b74f9da2e45d0b7c281e56da4ce33"
   },
   {
     "id": "scripthookrdr2dotnet_v2",
@@ -771,15 +775,16 @@
     "category": "Mod Loader",
     "games": [],
     "repo": "Halen84/ScriptHookRDR2DotNet-V2",
-    "version": "latest",
+    "version": "2.2.0",
     "license": "Zlib",
     "stars": 91,
     "trust": "verified",
     "bridge_mode": "mod_loader",
     "asset_type": "rar",
-    "release_api_url": "https://api.github.com/repos/Halen84/ScriptHookRDR2DotNet-V2/releases/latest",
-    "page_url": "https://github.com/Halen84/ScriptHookRDR2DotNet-V2/releases",
+    "release_api_url": "https://api.github.com/repos/Halen84/ScriptHookRDR2DotNet-V2/releases/tags/2.2.0",
+    "page_url": "https://github.com/Halen84/ScriptHookRDR2DotNet-V2/releases/tag/2.2.0",
     "sha256_asset_pattern": null,
+    "pinned_sha256": "61682e6236618849fa96a5f4a305681c838120158857db57d72da5311f7e97f8",
     "requires_manual_exec": true,
     "story_only": true,
     "recommended": false,
@@ -806,15 +811,16 @@
     "category": "Mod Loader",
     "games": [],
     "repo": "LemonUIbyLemon/LemonUI",
-    "version": "latest",
+    "version": "v2.2",
     "license": "MIT",
     "stars": 253,
     "trust": "verified",
     "bridge_mode": "mod_loader",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/LemonUIbyLemon/LemonUI/releases/latest",
-    "page_url": "https://github.com/LemonUIbyLemon/LemonUI/releases",
+    "release_api_url": "https://api.github.com/repos/LemonUIbyLemon/LemonUI/releases/tags/v2.2",
+    "page_url": "https://github.com/LemonUIbyLemon/LemonUI/releases/tag/v2.2",
     "sha256_asset_pattern": null,
+    "pinned_sha256": "ef95724eaa3389f02d44a4c87bd9b21e4626ebf34201167b0abeba84ef810ed6",
     "requires_manual_exec": false,
     "story_only": true,
     "recommended": false,
@@ -844,15 +850,16 @@
       "gta5_legacy"
     ],
     "repo": "ThirteenAG/Ultimate-ASI-Loader",
-    "version": "latest",
+    "version": "v10.1.4",
     "license": "MIT",
     "stars": 2499,
     "trust": "verified",
     "bridge_mode": "mod_loader",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/releases/latest",
-    "page_url": "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases",
+    "release_api_url": "https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/releases/tags/v10.1.4",
+    "page_url": "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/tag/v10.1.4",
     "sha256_asset_pattern": null,
+    "pinned_sha256": "d16e0fccf13b92c07baf41ef5b3394a085a03027f07186a1fc44085c574ca461",
     "requires_manual_exec": false,
     "story_only": true,
     "recommended": false,
@@ -993,15 +1000,16 @@
     "category": "Companion",
     "games": [],
     "repo": "tpetsas/dualsensitive",
-    "version": "latest",
+    "version": "v1.2.0",
     "license": "MIT",
     "stars": 10,
     "trust": "community",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/tpetsas/dualsensitive/releases/latest",
-    "page_url": "https://github.com/tpetsas/dualsensitive/releases",
+    "release_api_url": "https://api.github.com/repos/tpetsas/dualsensitive/releases/tags/v1.2.0",
+    "page_url": "https://github.com/tpetsas/dualsensitive/releases/tag/v1.2.0",
     "sha256_asset_pattern": null,
+    "pinned_sha256": "436034f39f7c4ae9544b86f58e7b0b09691c4485ab7eee11acb56656915ef767",
     "requires_manual_exec": false,
     "recommended": false,
     "recommended_label": "Библиотека · база для модов tpetsas",

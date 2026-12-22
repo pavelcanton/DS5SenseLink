@@ -13,6 +13,7 @@ from typing import Any
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.core._runtime import _fs_guard as _fg
+from dualsense_bridge.core._runtime._backup_journal import recover_pending_backup_journal
 from dualsense_bridge.core._runtime._process_follow import AutoFollowConfig
 from dualsense_bridge.core._runtime._trigger_rules import ReactiveTriggerConfig
 from dualsense_bridge.core.audio_trigger import AudioTriggerConfig
@@ -190,12 +191,7 @@ def _validate_reactive_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
     return ReactiveTriggerConfig(**(base | dict(raw))).to_dict()
 
 
-def _validate_dsx_udp_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
-    _reject_forbidden_keys(raw, label="dsx_udp")
-    unknown = sorted(set(raw) - {"ttl_seconds"})
-    if unknown:
-        raise ValueError(f"Unknown dsx_udp fields: {', '.join(unknown)}")
-    val = raw.get("ttl_seconds", 5.0)
+def _validate_dsx_ttl_seconds(val: object) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"dsx_udp.ttl_seconds must be a finite number, got {val!r}")
     try:
@@ -204,7 +200,15 @@ def _validate_dsx_udp_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("dsx_udp.ttl_seconds numeric overflow") from exc
     if not math.isfinite(fval) or fval < 0.0 or fval > 86_400.0 or (0.0 < fval < 1e-3):
         raise ValueError(f"dsx_udp.ttl_seconds must be 0 or in [0.001, 86400.0], got {val!r}")
-    return {"ttl_seconds": 0.0 if fval == 0.0 else fval}
+    return 0.0 if fval == 0.0 else fval
+
+
+def _validate_dsx_udp_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    _reject_forbidden_keys(raw, label="dsx_udp")
+    unknown = sorted(set(raw) - {"ttl_seconds"})
+    if unknown:
+        raise ValueError(f"Unknown dsx_udp fields: {', '.join(unknown)}")
+    return {"ttl_seconds": _validate_dsx_ttl_seconds(raw.get("ttl_seconds", 5.0))}
 
 
 def validate_subsystem_config(section: str, raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -326,6 +330,35 @@ def _serialize_bounded_settings(payload: Mapping[str, Any]) -> str:
     )
 
 
+def _sanitize_tolerant_subsystem(
+    key: str,
+    raw_sec: Any,
+    known_fields: frozenset[str],
+    *,
+    is_future: bool,
+    out: dict[str, Any],
+    extras: dict[str, Any],
+) -> None:
+    if not isinstance(raw_sec, Mapping):
+        if is_future and raw_sec is not None:
+            safe_raw = _strip_forbidden_value(raw_sec, depth=0, budget=[4096])
+            if safe_raw is not None:
+                extras[key] = safe_raw
+        return
+    k_sec, e_sec = _fg.split_known_and_extra_fields(raw_sec, known_fields)
+    try:
+        out[key] = validate_subsystem_config(key, k_sec)
+    except (ValueError, TypeError, OverflowError):
+        if is_future:
+            safe_sec = _strip_forbidden_extra(raw_sec)
+            if safe_sec:
+                extras[key] = safe_sec
+        return
+    safe_e = _strip_forbidden_extra(e_sec)
+    if safe_e:
+        extras[key] = safe_e
+
+
 def _sanitize_tolerant_doc_with_extras(
     parsed: object,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
@@ -334,27 +367,30 @@ def _sanitize_tolerant_doc_with_extras(
     known_root, raw_root_extra = _fg.split_known_and_extra_fields(parsed, _ALLOWED_ROOT_KEYS)
     extras: dict[str, Any] = _strip_forbidden_extra(raw_root_extra)
     raw_sv = known_root.get("schema_version")
-    if (
+    is_future = (
         isinstance(raw_sv, int)
         and not isinstance(raw_sv, bool)
         and raw_sv > SETTINGS_SCHEMA_VERSION
-    ):
+    )
+    if is_future:
         extras["schema_version"] = raw_sv
     out: dict[str, Any] = {}
     if "default_profile_id" in known_root and isinstance(known_root["default_profile_id"], str):
-        with contextlib.suppress(ValueError):
+        try:
             out["default_profile_id"] = sanitize_profile_id(known_root["default_profile_id"])
+        except ValueError:
+            if is_future:
+                safe_dp = _strip_forbidden_value(
+                    known_root["default_profile_id"], depth=0, budget=[64]
+                )
+                if isinstance(safe_dp, str):
+                    extras["default_profile_id"] = safe_dp
     sec_known = _known_fields_by_section()
     for key in sorted(PRO_SUBSYSTEM_KEYS):
-        raw_sec = known_root.get(key)
-        if not isinstance(raw_sec, Mapping):
-            continue
-        k_sec, e_sec = _fg.split_known_and_extra_fields(raw_sec, sec_known[key])
-        with contextlib.suppress(ValueError, TypeError, OverflowError):
-            out[key] = validate_subsystem_config(key, k_sec)
-            safe_e = _strip_forbidden_extra(e_sec)
-            if safe_e:
-                extras[key] = safe_e
+        if key in known_root:
+            _sanitize_tolerant_subsystem(
+                key, known_root[key], sec_known[key], is_future=is_future, out=out, extras=extras
+            )
     return out, extras, False
 
 
@@ -364,6 +400,13 @@ class ProSettingsStore:
     def __init__(self, path: pathlib.Path | None = None) -> None:
         self._path = path
         self._swept = False
+        self._recovered_journal = False
+
+    def _maybe_recover_journal(self) -> None:
+        if self._recovered_journal:
+            return
+        self._recovered_journal = True
+        recover_pending_backup_journal(self.path.parent)
 
     @property
     def path(self) -> pathlib.Path:
@@ -453,13 +496,27 @@ class ProSettingsStore:
 
     def load(self) -> dict[str, Any]:
         """Load persisted validated Pro settings (empty dict on clean install)."""
+        self._maybe_recover_journal()
         with self._lock:
             doc, _extras, _corrupt = self._read_doc_with_recovery_locked()
             return dict(doc)
 
+    def effective_schema_version(self) -> int:
+        """Return preserved on-disk schema_version when > current, else SETTINGS_SCHEMA_VERSION."""
+        self._maybe_recover_journal()
+        with self._lock:
+            doc, extras, _corrupt = self._read_single_json_locked(self.path)
+            if doc is None:
+                return SETTINGS_SCHEMA_VERSION
+            sv = extras.get("schema_version")
+            if isinstance(sv, int) and not isinstance(sv, bool) and sv > SETTINGS_SCHEMA_VERSION:
+                return sv
+            return SETTINGS_SCHEMA_VERSION
+
     def save_subsystem(self, section: str, config: Mapping[str, Any]) -> dict[str, Any]:
         """Validate and atomically persist one Pro subsystem config."""
         clean = validate_subsystem_config(section, config)
+        self._maybe_recover_journal()
         with self._lock:
             doc, extras, _ = self._read_doc_with_recovery_locked()
             doc[section] = clean
@@ -469,6 +526,7 @@ class ProSettingsStore:
     def save_default_profile(self, profile_id: str) -> str:
         """Validate and atomically persist default_profile_id."""
         safe_id = sanitize_profile_id(profile_id)
+        self._maybe_recover_journal()
         with self._lock:
             doc, extras, _ = self._read_doc_with_recovery_locked()
             doc["default_profile_id"] = safe_id
@@ -480,6 +538,7 @@ class ProSettingsStore:
     ) -> dict[str, Any]:
         """Strictly validate and atomically persist a full/partial settings snapshot."""
         clean = validate_settings_document(raw)
+        self._maybe_recover_journal()
         with self._lock:
             extras: dict[str, Any] | None = None
             if preserve_extras:
@@ -489,6 +548,19 @@ class ProSettingsStore:
                 extras=extras,
             )
             return dict(clean)
+
+    def merge_snapshot(
+        self, raw: Mapping[str, Any], *, preserve_extras: bool = True
+    ) -> dict[str, Any]:
+        """Strictly validate and atomically merge a partial settings snapshot under self._lock."""
+        clean = validate_settings_document(raw)
+        incoming = {k: v for k, v in clean.items() if k != "schema_version"}
+        self._maybe_recover_journal()
+        with self._lock:
+            doc, extras, _corrupt = self._read_doc_with_recovery_locked()
+            merged = {**doc, **incoming}
+            self._write_doc_locked(merged, extras=(extras if preserve_extras else None))
+            return dict(merged)
 
     def snapshot_raw_files(self) -> tuple[bytes | None, bytes | None]:
         """Capture exact raw bytes (or None if absent) of settings.json and settings.json.bak."""
@@ -600,6 +672,24 @@ def _apply_connection_policy_cfg(engine: Any, cp: Mapping[str, Any], *, flush: b
             )
         else:
             engine.set_connection_policy(**pol_kwargs)
+
+
+_ENGINE_BASELINE_ATTRS: tuple[str, ...] = (
+    "_haptics_baseline", "_led_mode_baseline", "_detents_baseline", "_reactive_baseline",
+)
+
+
+def snapshot_engine_baselines(engine: Any) -> dict[str, Any]:
+    """Capture engine profile-override baseline markers for atomic rollback."""
+    return {a: getattr(engine, a) for a in _ENGINE_BASELINE_ATTRS if hasattr(engine, a)}
+
+
+def restore_engine_baselines(engine: Any, baselines: Mapping[str, Any]) -> None:
+    """Restore previously captured engine baseline markers on rollback."""
+    for attr in _ENGINE_BASELINE_ATTRS:
+        if attr in baselines:
+            with contextlib.suppress(AttributeError):
+                setattr(engine, attr, baselines[attr])
 
 
 def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any], *, flush: bool = True) -> None:
@@ -725,8 +815,11 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
         if rt_base is not None and hasattr(rt_base, "to_dict")
         else dict(engine._reactive_triggers.get_status()["config"])
     )
+    schema_ver = SETTINGS_SCHEMA_VERSION
+    with contextlib.suppress(OSError, ValueError, RuntimeError, AttributeError):
+        schema_ver = resolve_engine_settings_store(engine).effective_schema_version()
     return {
-        "schema_version": SETTINGS_SCHEMA_VERSION,
+        "schema_version": schema_ver,
         "default_profile_id": engine.default_profile_id,
         "power_guardian": dict(engine._fw2.get_power_guardian_status()["config"]),
         "led_effects": led_cfg,
@@ -793,7 +886,11 @@ class _ProSettingsEngineMixin:
         return float(getattr(self, "_dsx_ttl_seconds", 5.0))
 
     def set_dsx_ttl_seconds(self: Any, ttl_seconds: float) -> None:
-        self._dsx_ttl_seconds = float(ttl_seconds)
+        clean = _validate_dsx_ttl_seconds(ttl_seconds)
+        setter = getattr(self, "_dsx_ttl_setter", None)
+        if callable(setter):
+            setter(clean)
+        self._dsx_ttl_seconds = clean
 
     def bind_dsx_server(self: Any, dsx_server: Any) -> None:
         if callable(on_chg := getattr(dsx_server, "on_active_game_changed", None)):

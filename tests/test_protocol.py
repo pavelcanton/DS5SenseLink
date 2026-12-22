@@ -1600,8 +1600,8 @@ class TestInputReportsIndependentOracle:
         pkt_bad = parse_bt_input_report(bad_mic, verify_crc=False)
         assert isinstance(pkt_bad, BtMicPacket) and pkt_bad.crc_valid is False
 
-        # Linux hid-playstation.c: CRC-valid BT 0x31 with low-nibble flags 0x03..0x0F parses as
-        # gameplay InputState (never silently drops real hardware packets).
+        # PROTO-004: bit-1 clear (0x00,0x01,0x04,0x05,0x08,0x09,0x0C,0x0D) parses as InputState;
+        # bit-1 set (0x02,0x03,0x06,0x07,0x0A,0x0B,0x0E,0x0F) routes to BtMicPacket.
         for sub_flag in range(0x03, 0x10):
             gp_body = bytearray(74)
             gp_body[0] = 0x31
@@ -1610,7 +1610,10 @@ class TestInputReportsIndependentOracle:
             gp_body[3] = 44
             gp_pkt = _oracle_sign_bt_report(0xA1, gp_body)
             gp_st = parse_bt_input_report(gp_pkt, verify_crc=True)
-            assert isinstance(gp_st, InputState) and gp_st.lx == 177 and gp_st.ly == 44
+            if sub_flag & 0x02:
+                assert isinstance(gp_st, BtMicPacket) and gp_st.crc_valid is True
+            else:
+                assert isinstance(gp_st, InputState) and gp_st.lx == 177 and gp_st.ly == 44
 
         # Oversized USB & BT buffers accepted cleanly
         assert parse_usb_input_report(self._wrap_usb(common) + bytes(16)).lx == 177
@@ -2849,8 +2852,8 @@ class TestV064ProtocolAdditions:
     def test_decode_board_revision_bdm_edge_unknown_and_advisory(self) -> None:
         expected = [
             (0x03, "BDM-010", "full"),
-            (0x04, "BDM-020", "full"),
-            (0x05, "BDM-030", "full"),
+            (0x04, "BDM-020", "mirrored"),
+            (0x05, "BDM-030", "mirrored"),
             (0x06, "BDM-040", "mirrored"),
             (0x07, "BDM-050", "mirrored"),
             (0x08, "BDM-050", "mirrored"),

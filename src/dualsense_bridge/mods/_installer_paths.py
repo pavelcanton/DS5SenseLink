@@ -242,11 +242,35 @@ def _get_protected_roots(extra_blocked_roots: Sequence[pathlib.Path] = ()) -> li
     return roots
 
 
+def _is_userprofile_dot_dir(cand_norm: str) -> bool:
+    """Return True iff cand_norm targets a top-level dot-directory directly under %USERPROFILE%."""
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if not userprofile or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in userprofile
+    ):
+        return False
+    try:
+        up_norm = _normalize_for_compare(pathlib.Path(userprofile))
+    except OSError:
+        return False
+    if not up_norm:
+        return False
+    prefix = up_norm + os.sep
+    if not cand_norm.startswith(prefix):
+        return False
+    top_seg = cand_norm[len(prefix) :].split(os.sep, 1)[0]
+    return bool(top_seg) and top_seg.startswith(".")
+
+
 def _check_protected_targets(
     resolved: pathlib.Path, extra_blocked_roots: Sequence[pathlib.Path]
 ) -> None:
     cand_norm = os.path.normcase(os.path.normpath(str(resolved))).rstrip("\\/")
     scrubbed_target = scrub_windows_paths(str(resolved))
+    if _is_userprofile_dot_dir(cand_norm):
+        raise ValueError(
+            f"Refusing to modify protected user dot-directory: {scrubbed_target}"
+        )
     for exact_blocked in _get_exact_blocked_roots():
         exact_norm = _normalize_for_compare(exact_blocked)
         if exact_norm and (
