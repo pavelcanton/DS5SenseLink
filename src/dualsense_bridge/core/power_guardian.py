@@ -384,9 +384,7 @@ class Win32BtDisconnectOps:
     ) -> None:
         self._bthprops, self._kernel32 = bthprops, kernel32
         self._get_last_error: Callable[[], int] = (
-            get_last_error if get_last_error is not None
-            else getattr(ctypes, "get_last_error", lambda: 0)
-        )
+            get_last_error or getattr(ctypes, "get_last_error", lambda: 0))
     @classmethod
     def from_system(cls) -> Win32BtDisconnectOps:
         bth, k32 = _load_win32_bt_libs()
