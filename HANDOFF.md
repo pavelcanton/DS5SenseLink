@@ -2,9 +2,10 @@
 
 ## 1. Текущее состояние
 
-- **Активная ветка:** `cc7/rust-v1` (база: `bd7ba6c` + этот чекпоинт-коммит; на `origin/main` пока старый `f2fb1bf`, ветки `cc7/rust-v1`, `audit/cc7_20261220_v083`, `rust-v1` локальные и ещё не пушились).
+- **Активная ветка:** `cc7/rust-v1` (поверх `5c9595e` / `bd7ba6c`; ветки `cc7/rust-v1`, `audit/cc7_20261220_v083`, `rust-v1` локальные и ещё не пушились).
+- **Релизная ветка `main` (`origin/main`):** опубликован финальный Python-релиз **`v0.8.4`** (`f2fb1bf`, тег `v0.8.4`, оба GitHub Actions — `CI` и `Weekly Mod Catalog Update Check` — зелёные). При будущем PR/слиянии `cc7/rust-v1` → `main` учесть 3 коммита `v0.8.4` на `main`.
 - **Архитектура:** нативный Rust v1.0.0 (`ports/rust/`, 11 крейтов, `egui`/`eframe 0.38.1`, `wgpu` DX12 → GL → Software, `accesskit 0.25.2`, opt-in `axum 0.8.9` OBS `/overlay` по умолчанию выключен = `0` открытых TCP-сокетов).
-- **Эталонный Python v0.8.3:** `src/` и `tests/` (`2,217` тестов) сохранены **100% нетронутыми** рядом (ZERO-DESTRUCTIVE cutover ещё не выполнялся).
+- **Эталонный Python v0.8.3 (внутри ветки `cc7/rust-v1`):** `src/` и `tests/` (`2,217` тестов) сохранены **100% нетронутыми** рядом (ZERO-DESTRUCTIVE cutover ещё не выполнялся).
 - **Собранный бинарник:** `ports/rust/target/release/DS5SenseLink.exe` (`12.314 MB`, Zero-PII, SHA-256 `777c386531ff23f19a018d261db9160b5035667d72e77c6e70912f81d1541400`).
 
 ---
@@ -68,8 +69,13 @@
 
 ## 5. Проверить после переезда на новый ПК
 
-- **USB / Bluetooth / `DS5Dongle` и WASAPI-аудиоустройства:** подключить DualSense, выполнить `.\ports\rust\target\release\DS5SenseLink.exe devices` и `doctor`; убедиться, что Windows не переключила устройство воспроизведения/микрофона по умолчанию на `Wireless Controller` и что 4-канальный WASAPI Speaker для USB-хаптики виден.
-- **Пользовательские данные приложения (`%LOCALAPPDATA%\DualSenseBridge`):** при чистом новом `C:` эта папка не переносилась (`settings.json`, профили, бэкапы/архивы модов). При первом запуске создастся чистая конфигурация; если нужны старые настройки — импортировать Zero-PII бэкап через **Games & Profiles → Import**, либо перенести `%LOCALAPPDATA%\DualSenseBridge` вручную.
+- **USB / Bluetooth / `DS5Dongle` и WASAPI-аудиоустройства:** подключить DualSense (для беспроводной работы заново спарить по Bluetooth с адаптером новой материнской платы), выполнить `.\ports\rust\target\release\DS5SenseLink.exe devices` и `doctor`; убедиться, что Windows не переключила устройство воспроизведения/микрофона по умолчанию на `Wireless Controller` и что 4-канальный WASAPI Speaker для USB-хаптики виден.
+- **Пользовательские данные приложения (`%LOCALAPPDATA%\DualSenseBridge`):** уникальные файлы со старого `C:` (21 файл, ~5.0 МБ: `settings.json`, `auto_chains.json`, профили, `catalogs/*`, бэкапы/манифесты установленных модов RDR2 и скачанные `.zip`, без временных `runtime.json` и `logs/`) сохранены обычной папкой рядом с репозиторием в **`D:\AntigravityProjects\DualSense_UserData`**. Чтобы восстановить на новом ПК:
+  ```powershell
+  New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\DualSenseBridge" | Out-Null
+  Copy-Item -Recurse -Force "D:\AntigravityProjects\DualSense_UserData\*" "$env:LOCALAPPDATA\DualSenseBridge\"
+  ```
+  (После проверки работоспособности папку `D:\AntigravityProjects\DualSense_UserData` можно удалить; альтернативно при первом запуске без копирования создастся чистая конфигурация.)
 - **Git / GitHub авторизация (DPAPI-токены):** на новом `C:` токены Windows Credential Manager / `gh` не переносятся — перед `git push` проверить `gh auth status` или SSH (`ssh -T git@github.com`).
 - **Лимит потоков сборки (`CARGO_BUILD_JOBS`):** в [ports/rust/build_release.ps1](ports/rust/build_release.ps1) по умолчанию стоит `CARGO_BUILD_JOBS="3"` (щадящий лимит для параллельных агентов). На **Ryzen 9 9950X3D (16C/32T)** для быстрой одиночной сборки можно задавать `$env:CARGO_BUILD_JOBS="8"` (или `"12"`).
 - **Steam Input и автозапуск:** автозапуск в реестре (`HKCU\...\Run`) по умолчанию выключен; в Steam проверить настройки Steam Input для игр с нативной поддержкой DualSense. Сетевые правила Windows Firewall не требуются (`0` открытых сокетов по умолчанию, opt-in OBS `/overlay` строго на `127.0.0.1`).
