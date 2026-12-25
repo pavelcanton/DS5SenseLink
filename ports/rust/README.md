@@ -16,3 +16,20 @@ Pure-native Windows DualSense & DualSense Edge Studio (`ports/rust/`) with zero 
   - The local loopback HTTP/WebSocket `/overlay` server (`127.0.0.1`) is **OFF by default** (0 open TCP sockets at idle) and port `3240` is hard-blocked.
   - Passing `?show_exe=1` (or `ctl overlay-url --show-exe`) intentionally displays the active foreground game executable name on the OBS browser source overlay. Streamers who do not want running `.exe` names shown on stream should omit `show_exe=1` (default OFF).
 - **Offline License Access (`LEGAL-001/002/003`):** Run `DS5SenseLink.exe --licenses`, click **Licenses** in the top bar, or open **PC Doctor & Health -> Licenses** inside the app to read the bundled `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES.txt` offline. Default `epaint_default_fonts` is built with `monochrome_emoji_fonts` disabled (Ubuntu/Hack + `egui-icons` MIT + Windows Segoe UI Cyrillic).
+
+## Build, Test & Run
+```powershell
+# Run workspace checks & tests (adjust CARGO_BUILD_JOBS / -j for your CPU):
+Set-Location ports\rust
+cargo clippy --workspace --all-targets -- -D warnings
+deslop-please
+cargo test --workspace
+
+# Portable Zero-PII release build (outputs ports/rust/target/release/DS5SenseLink.exe):
+powershell -ExecutionPolicy Bypass -File ports\rust\build_release.ps1
+
+# Launch native UI (real DualSense or --mock without hardware):
+.\ports\rust\target\release\DS5SenseLink.exe
+.\ports\rust\target\release\DS5SenseLink.exe --mock
+```
+See `../../HANDOFF.md` for current development status, branch overview, and next steps.
