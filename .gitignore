@@ -9,6 +9,7 @@ htmlcov/
 dist/
 build/
 *.ico
+!ports/rust/assets/ds5senselink.ico
 *.exe
 *.egg-info/
 .venv/
