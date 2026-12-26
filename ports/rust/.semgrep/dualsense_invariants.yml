@@ -1,0 +1,224 @@
+rules:
+  # ---------------------------------------------------------------------------
+  # Web Overlay & JavaScript CSP / XSS Invariants (assets/overlay/**)
+  # ---------------------------------------------------------------------------
+  - id: dsb-no-innerhtml-xss
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Strict CSP/XSS invariant: innerHTML, outerHTML, insertAdjacentHTML, and
+      document.write are forbidden in DS5SenseLink Web Overlay. Use DOM nodes and
+      textContent instead.
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: $EL.innerHTML += $VAL
+      - pattern: $EL.outerHTML = $VAL
+      - pattern: $EL.insertAdjacentHTML(...)
+      - pattern: document.write(...)
+      - pattern: document.writeln(...)
+
+  - id: dsb-no-inline-style-csp
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Strict CSP invariant (style-src 'self'): direct .style mutations, cssText,
+      and setAttribute("style", ...) are forbidden. Use CSS classes or data-*
+      attributes instead.
+    pattern-either:
+      - pattern: $EL.style.$PROP = $VAL
+      - pattern: $EL.style.$PROP += $VAL
+      - pattern: $EL.style[$KEY] = $VAL
+      - pattern: $EL.style[$KEY] += $VAL
+      - pattern: $EL.style.cssText = $VAL
+      - pattern: $EL.style.cssText += $VAL
+      - pattern: $EL.style.setProperty(...)
+      - patterns:
+          - pattern: $EL.setAttribute($ATTR, ...)
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: "(?i)^['\"`]style['\"`]$"
+
+  # ---------------------------------------------------------------------------
+  # Legacy Python Invariants (retained for cross-edition parity)
+  # ---------------------------------------------------------------------------
+  - id: dsb-no-dangerous-exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Zero-exec security invariant: shell=True, eval(), exec(), pickle.loads(),
+      and unsafe yaml.load() without SafeLoader are forbidden.
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: subprocess.check_call(..., shell=True, ...)
+      - pattern: subprocess.check_output(..., shell=True, ...)
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader)
+
+  - id: dsb-no-raw-zip-extractall
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Zip-Slip defense invariant: ZipFile.extractall() and ZipFile.extract() are
+      forbidden. Stream validated members with bounded byte/ratio caps instead.
+    pattern-either:
+      - pattern: $ZF.extractall(...)
+      - pattern: $ZF.extract(...)
+
+  - id: dsb-no-insecure-tls-or-redirects
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Network allowlist invariant: TLS verification bypass (verify=False,
+      ssl=False, verify_ssl=False, CERT_NONE, check_hostname=False,
+      _create_unverified_context) and automatic redirect following
+      (allow_redirects=True / follow_redirects=True) are forbidden.
+    pattern-either:
+      - pattern: $FN(..., verify=False, ...)
+      - pattern: $FN(..., ssl=False, ...)
+      - pattern: $FN(..., verify_ssl=False, ...)
+      - pattern: $FN(..., allow_redirects=True, ...)
+      - pattern: $FN(..., follow_redirects=True, ...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: $CTX.verify_mode = ssl.CERT_NONE
+      - pattern: $CTX.check_hostname = False
+
+  - id: dsb-no-anticheat-forbidden-win32
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - "**/src/**"
+    message: >-
+      Zero-Hook / Anti-Cheat safety invariant: SendInput, BluetoothRemoveDevice,
+      and OpenProcess are strictly forbidden in runtime code.
+    pattern-either:
+      - pattern: $OBJ.SendInput(...)
+      - pattern: SendInput(...)
+      - pattern: $OBJ.BluetoothRemoveDevice(...)
+      - pattern: BluetoothRemoveDevice(...)
+      - pattern: $OBJ.OpenProcess(...)
+      - pattern: OpenProcess(...)
+      - pattern: $OBJ.SendInput
+      - pattern: $OBJ.BluetoothRemoveDevice
+      - pattern: $OBJ.OpenProcess
+
+  # ---------------------------------------------------------------------------
+  # Native Rust Security, Anti-Cheat & Hardware Safety Invariants (ports/rust)
+  # ---------------------------------------------------------------------------
+  - id: ds5-rust-no-anticheat-forbidden-win32
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "**/crates/*/src/**"
+    message: >-
+      Anti-Cheat & Zero-Hook safety invariant: OpenProcess, SendInput,
+      SetWindowsHookExA/W, GetWindowTextW, and BluetoothRemoveDevice are
+      strictly forbidden in first-party DS5SenseLink Rust crates.
+    pattern-either:
+      - pattern: OpenProcess(...)
+      - pattern: SendInput(...)
+      - pattern: SetWindowsHookExA(...)
+      - pattern: SetWindowsHookExW(...)
+      - pattern: SetWindowsHookEx(...)
+      - pattern: GetWindowTextW(...)
+      - pattern: BluetoothRemoveDevice(...)
+
+  - id: ds5-rust-no-dongle-or-nvs-flash-writes
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "**/crates/*/src/**"
+      exclude:
+        - "**/crates/ds5-protocol/src/constants.rs"
+        - "**/crates/ds5-transport/src/win32_enum.rs"
+    message: >-
+      Hardware flash-safety invariant: HidD_SetFeature, IOCTL_HID_SET_FEATURE,
+      and DS5Dongle flash-write report IDs (0xF6, 0xFA, 0xFB) are strictly
+      forbidden. DS5Dongle probes are read-only 0xF7/0xF8/0xF9 only.
+    pattern-either:
+      - pattern: HidD_SetFeature(...)
+      - pattern: IOCTL_HID_SET_FEATURE
+      - patterns:
+          - pattern: $HEX
+          - pattern-not: '"..."'
+          - metavariable-regex:
+              metavariable: $HEX
+              regex: "(?i)^0x0*f(?:6|a|b)(?:_?(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize))?$"
+
+  - id: ds5-rust-no-raw-dangerous-trigger-opcodes
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "**/crates/*/src/**"
+      exclude:
+        - "**/crates/ds5-protocol/src/**"
+    message: >-
+      Trigger Opcode Firewall invariant: dangerous trigger opcodes 0xFC, 0xFD,
+      and 0xFE must never be constructed or emitted outside ds5-protocol's
+      Trigger Opcode Firewall.
+    patterns:
+      - pattern: $HEX
+      - pattern-not: '"..."'
+      - metavariable-regex:
+          metavariable: $HEX
+          regex: "(?i)^0x0*f(?:c|d|e)(?:_?(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize))?$"
+
+  - id: ds5-rust-no-non-loopback-or-port-3240-bind
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "**/crates/*/src/**"
+      exclude:
+        - "**/crates/ds5-safety/src/net.rs"
+    message: >-
+      Network isolation invariant: non-loopback 0.0.0.0 / [::] binds and port
+      3240 (USB/IP & RuDesktop conflict port) are strictly forbidden.
+    pattern-either:
+      - pattern: TcpListener::bind("0.0.0.0:...")
+      - pattern: UdpSocket::bind("0.0.0.0:...")
+      - pattern-regex: "\"0\\.0\\.0\\.0:[0-9]+\""
+      - pattern-regex: "\"(?:127\\.0\\.0\\.1|0\\.0\\.0\\.0|localhost):3240\""
+
+  - id: ds5-rust-no-raw-zip-extract-or-insecure-reqwest
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "**/crates/*/src/**"
+    message: >-
+      Archive & TLS safety invariant: ZipArchive::extract(), danger_accept_invalid_certs,
+      and automatic reqwest redirect following are forbidden. Use ds5_safety::zip_guard
+      and SafeRustlsFetcher with redirect::Policy::none().
+    pattern-either:
+      - pattern: $ARCHIVE.extract(...)
+      - pattern: $BUILDER.danger_accept_invalid_certs(true)
+      - pattern: $BUILDER.danger_accept_invalid_hostnames(true)
+      - pattern: reqwest::redirect::Policy::limited(...)
+
+  # ---------------------------------------------------------------------------
+  # Generic Zero-PII Developer Home Path Leak Invariant
+  # ---------------------------------------------------------------------------
+  - id: dsb-no-dev-home-path-leak
+    languages: [generic]
+    severity: ERROR
+    paths:
+      exclude:
+        - "**/.semgrep/**"
+        - "**/tests/**"
+        - "**/crates/*/tests/**"
+    message: >-
+      Zero-PII invariant: developer home directory path leaked into tracked
+      source, static asset, or catalog file.
+    pattern-regex: "(?i)(?:[A-Z]:[\\\\/]Users[\\\\/](?!<|Public\\b|Default\\b|user\\b|username\\b|example\\b)[A-Za-z0-9._-]+|/Users/(?!<|Shared\\b|user\\b|username\\b|example\\b)[A-Za-z0-9._-]+)"

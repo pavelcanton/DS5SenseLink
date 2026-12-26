@@ -19,4 +19,3 @@ tokio.workspace = true
 
 [dev-dependencies]
 ds5-transport = { path = "../ds5-transport" }
-reqwest.workspace = true

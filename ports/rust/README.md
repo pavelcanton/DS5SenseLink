@@ -19,17 +19,17 @@ Pure-native Windows DualSense & DualSense Edge Studio (`ports/rust/`) with zero 
 
 ## Build, Test & Run
 ```powershell
-# Run workspace checks & tests (adjust CARGO_BUILD_JOBS / -j for your CPU):
+# Run workspace checks & tests from ports\rust (adjust CARGO_BUILD_JOBS / -j for your CPU):
 Set-Location ports\rust
 cargo clippy --workspace --all-targets -- -D warnings
 deslop-please
 cargo test --workspace
 
-# Portable Zero-PII release build (outputs ports/rust/target/release/DS5SenseLink.exe):
-powershell -ExecutionPolicy Bypass -File ports\rust\build_release.ps1
+# Portable Zero-PII release build (outputs target\release\DS5SenseLink.exe inside ports\rust):
+powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 
 # Launch native UI (real DualSense or --mock without hardware):
-.\ports\rust\target\release\DS5SenseLink.exe
-.\ports\rust\target\release\DS5SenseLink.exe --mock
+.\target\release\DS5SenseLink.exe
+.\target\release\DS5SenseLink.exe --mock
 ```
 See `../../HANDOFF.md` for current development status, branch overview, and next steps.

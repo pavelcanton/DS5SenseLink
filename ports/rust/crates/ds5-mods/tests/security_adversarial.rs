@@ -108,8 +108,36 @@ fn embedded_catalogs_sec_001_sec_002_ux_003_and_custom_scanner() -> TestResult {
     );
     assert!(!mods.is_empty());
 
-    // SEC-002: ZERO bundled auto-install github_release mods may use floating /releases/latest or lack pinned_sha256!
+    // SEC-002 & BUG-032: ZERO bundled auto-install mods may use floating /releases/latest, lack pinned_sha256,
+    // represent standalone companion .exe apps (games=[]), or belong to manual-only nexusmods tier!
     for m in &mods {
+        if m.tier.eq_ignore_ascii_case("nexusmods") {
+            assert!(
+                m.requires_manual_exec,
+                "BUG-032 violation: nexusmods entry {} must set requires_manual_exec=true",
+                m.id
+            );
+            assert!(
+                m.release_api_url.is_none(),
+                "BUG-032 violation: nexusmods entry {} must have release_api_url=null",
+                m.id
+            );
+        }
+        if m.bridge_mode.eq_ignore_ascii_case("companion") && m.games.is_empty() {
+            assert!(
+                m.requires_manual_exec,
+                "BUG-032 violation: standalone companion {} (games=[]) must set requires_manual_exec=true",
+                m.id
+            );
+        }
+        if let Some(api_url) = m.release_api_url.as_deref() {
+            validate_allowlisted_https_url(api_url).map_err(|e| {
+                format!(
+                    "BUG-032 violation: bundled mod {} has non-allowlisted release_api_url `{api_url}`: {e}",
+                    m.id
+                )
+            })?;
+        }
         if m.tier.eq_ignore_ascii_case("github_release") && !m.requires_manual_exec {
             let url = m.release_api_url.as_deref().unwrap_or("");
             assert!(
