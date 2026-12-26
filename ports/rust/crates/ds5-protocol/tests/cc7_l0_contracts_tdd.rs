@@ -1,16 +1,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let cand = manifest_dir.join("../..");
+    cand.canonicalize().unwrap_or(cand)
+}
+
+fn find_semgrep_exe() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("semgrep").arg("--version").output()
+        && out.status.success()
+    {
+        return Some(PathBuf::from("semgrep"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let cand = PathBuf::from(home)
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("semgrep-mcp")
+            .join(".venv")
+            .join("Scripts")
+            .join("semgrep.exe");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 fn read_workspace_text(rel: &str) -> Result<String, Box<dyn Error>> {
@@ -378,9 +401,16 @@ fn tdd_arch_003_deny_deps_readme_ico_versions_and_semgrep_rust() -> TestResult {
     }
 
     // 6. Rust Semgrep invariants inside ports/rust/.semgrep/dualsense_invariants.yml
+    let semgrep_path = root.join(".semgrep/dualsense_invariants.yml");
     let semgrep_yml = read_workspace_text(".semgrep/dualsense_invariants.yml")?;
     for required_token in [
         "languages: [rust]",
+        "\"**/crates/*/src/**\"",
+        "\"**/crates/ds5-protocol/src/**\"",
+        "\"**/.semgrep/**\"",
+        "\"**/tests/**\"",
+        "metavariable-regex:",
+        "pattern-not: '\"...\"'",
         "OpenProcess",
         "SendInput",
         "SetWindowsHookEx",
@@ -399,6 +429,43 @@ fn tdd_arch_003_deny_deps_readme_ico_versions_and_semgrep_rust() -> TestResult {
         assert!(
             semgrep_yml.contains(required_token),
             "ARCH-003: ports/rust/.semgrep/dualsense_invariants.yml missing `{required_token}`"
+        );
+    }
+    assert!(
+        !semgrep_yml.contains("pattern-regex: \"\\\\b0xF"),
+        "ARCH-003: raw text pattern-regex for hex opcodes causes string/comment false positives; use AST metavariable-regex"
+    );
+
+    if let Some(semgrep_bin) = find_semgrep_exe() {
+        let sg_out = Command::new(&semgrep_bin)
+            .args([
+                "scan",
+                "--metrics=off",
+                "--error",
+                "--json",
+                "--config",
+                &semgrep_path.to_string_lossy(),
+                ".",
+            ])
+            .current_dir(&root)
+            .output()?;
+        let sg_stdout = String::from_utf8_lossy(&sg_out.stdout);
+        let sg_stderr = String::from_utf8_lossy(&sg_out.stderr);
+        assert!(
+            sg_out.status.success(),
+            "ARCH-003: live semgrep scan --error failed on ports/rust:\nstdout:\n{sg_stdout}\nstderr:\n{sg_stderr}"
+        );
+        assert!(
+            !sg_stderr.contains("Semgrepignore"),
+            "ARCH-003: semgrep emitted unanchored Semgrepignore path warnings:\n{sg_stderr}"
+        );
+        let sg_json: serde_json::Value = serde_json::from_str(&sg_stdout)?;
+        let scanned_len = sg_json["paths"]["scanned"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert!(
+            scanned_len >= 100,
+            "ARCH-003: live semgrep scanned only {scanned_len} files in ports/rust (expected >= 100)"
         );
     }
     Ok(())

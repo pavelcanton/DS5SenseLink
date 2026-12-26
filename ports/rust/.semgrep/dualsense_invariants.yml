@@ -95,7 +95,7 @@ rules:
     severity: ERROR
     paths:
       include:
-        - src/**
+        - "**/src/**"
     message: >-
       Zero-Hook / Anti-Cheat safety invariant: SendInput, BluetoothRemoveDevice,
       and OpenProcess are strictly forbidden in runtime code.
@@ -118,7 +118,7 @@ rules:
     severity: ERROR
     paths:
       include:
-        - crates/*/src/**
+        - "**/crates/*/src/**"
     message: >-
       Anti-Cheat & Zero-Hook safety invariant: OpenProcess, SendInput,
       SetWindowsHookExA/W, GetWindowTextW, and BluetoothRemoveDevice are
@@ -137,10 +137,10 @@ rules:
     severity: ERROR
     paths:
       include:
-        - crates/*/src/**
+        - "**/crates/*/src/**"
       exclude:
-        - crates/ds5-protocol/src/constants.rs
-        - crates/ds5-transport/src/win32_enum.rs
+        - "**/crates/ds5-protocol/src/constants.rs"
+        - "**/crates/ds5-transport/src/win32_enum.rs"
     message: >-
       Hardware flash-safety invariant: HidD_SetFeature, IOCTL_HID_SET_FEATURE,
       and DS5Dongle flash-write report IDs (0xF6, 0xFA, 0xFB) are strictly
@@ -148,30 +148,40 @@ rules:
     pattern-either:
       - pattern: HidD_SetFeature(...)
       - pattern: IOCTL_HID_SET_FEATURE
-      - pattern-regex: "\\b0xF(?:6|A|B)\\b"
+      - patterns:
+          - pattern: $HEX
+          - pattern-not: '"..."'
+          - metavariable-regex:
+              metavariable: $HEX
+              regex: "(?i)^0x0*f(?:6|a|b)(?:_?(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize))?$"
 
   - id: ds5-rust-no-raw-dangerous-trigger-opcodes
     languages: [rust]
     severity: ERROR
     paths:
       include:
-        - crates/*/src/**
+        - "**/crates/*/src/**"
       exclude:
-        - crates/ds5-protocol/src/**
+        - "**/crates/ds5-protocol/src/**"
     message: >-
       Trigger Opcode Firewall invariant: dangerous trigger opcodes 0xFC, 0xFD,
       and 0xFE must never be constructed or emitted outside ds5-protocol's
       Trigger Opcode Firewall.
-    pattern-regex: "\\b0xF(?:C|D|E)\\b"
+    patterns:
+      - pattern: $HEX
+      - pattern-not: '"..."'
+      - metavariable-regex:
+          metavariable: $HEX
+          regex: "(?i)^0x0*f(?:c|d|e)(?:_?(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize))?$"
 
   - id: ds5-rust-no-non-loopback-or-port-3240-bind
     languages: [rust]
     severity: ERROR
     paths:
       include:
-        - crates/*/src/**
+        - "**/crates/*/src/**"
       exclude:
-        - crates/ds5-safety/src/net.rs
+        - "**/crates/ds5-safety/src/net.rs"
     message: >-
       Network isolation invariant: non-loopback 0.0.0.0 / [::] binds and port
       3240 (USB/IP & RuDesktop conflict port) are strictly forbidden.
@@ -186,7 +196,7 @@ rules:
     severity: ERROR
     paths:
       include:
-        - crates/*/src/**
+        - "**/crates/*/src/**"
     message: >-
       Archive & TLS safety invariant: ZipArchive::extract(), danger_accept_invalid_certs,
       and automatic reqwest redirect following are forbidden. Use ds5_safety::zip_guard
@@ -205,9 +215,9 @@ rules:
     severity: ERROR
     paths:
       exclude:
-        - .semgrep/**
-        - tests/**
-        - crates/*/tests/**
+        - "**/.semgrep/**"
+        - "**/tests/**"
+        - "**/crates/*/tests/**"
     message: >-
       Zero-PII invariant: developer home directory path leaked into tracked
       source, static asset, or catalog file.
