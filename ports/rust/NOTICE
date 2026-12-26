@@ -8,10 +8,14 @@ DS5SenseLink v1.0.0 — Legal Notices & Privacy Disclosure (NOTICE)
 
 2. Apache-2.0 & Permissive Crate Notices
    This product includes open-source Rust libraries licensed under Apache-2.0, MIT, BSD-2/3,
-   ISC, Zlib, Unicode-3.0, OFL-1.1, and Ubuntu Font Licence 1.0 (via epaint_default_fonts,
-   including egui-icons.ttf Copyright (c) John Slegers under MIT; monochrome_emoji_fonts disabled),
-   including tokio, egui/eframe/egui_plot, accesskit, wgpu, windows-rs, rustls, reqwest,
-   axum, serde, zip, sha2, crc32fast, and rustfft. Zero OpenSSL or GPL/AGPL code is included.
+   ISC, Zlib, BSL-1.0, Unicode-3.0 (Copyright (c) 1991-2026 Unicode, Inc.), CC0-1.0,
+   CDLA-Permissive-2.0, and Ubuntu Font Licence 1.0 (Ubuntu-Light.ttf Copyright 2011 Canonical Ltd.
+   via epaint_default_fonts, alongside Hack-Regular.ttf Copyright 2018 Source Foundry Authors /
+   Copyright (c) 2003 by Bitstream, Inc. and egui-icons.ttf Copyright (c) 2014 John Slegers under MIT;
+   monochrome_emoji_fonts is disabled so no OFL-1.1 emoji font is compiled into DS5SenseLink.exe),
+   including tokio, egui/eframe/egui_plot, accesskit, wgpu, windows-rs, rustls, ring, reqwest,
+   axum, serde, zip, sha2, crc32fast, rustfft, clipboard-win, and error-code.
+   Zero OpenSSL or GPL/AGPL code is included.
 
 3. Network & Privacy Disclosure (Zero Background Telemetry)
    DS5SenseLink performs ZERO background telemetry, analytics, or unrequested network calls.

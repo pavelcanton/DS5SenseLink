@@ -19,11 +19,12 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
     "BSL-1.0",
-    "OFL-1.1",
 ]
 exceptions = [
-    # epaint_default_fonts bundles Ubuntu-Light.ttf (full Russian Cyrillic coverage)
-    { allow = ["Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+    # epaint_default_fonts bundles Ubuntu-Light.ttf (UFL-1.0) and Hack/egui-icons (MIT);
+    # its Cargo.toml SPDX expression also names OFL-1.1 for NotoEmoji-Regular.ttf, which is
+    # compiled out because monochrome_emoji_fonts is disabled and banned below.
+    { allow = ["Ubuntu-font-1.0", "OFL-1.1"], crate = "epaint_default_fonts" },
 ]
 
 [bans]
@@ -32,8 +33,22 @@ wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
     { name = "openssl-sys", reason = "Zero OpenSSL policy: use rustls only" },
+    { name = "openssl", reason = "Zero OpenSSL policy: use rustls only" },
     { name = "native-tls", reason = "Zero native-tls policy: use rustls only" },
+    { name = "hyper-tls", reason = "Zero native-tls policy: use rustls only" },
 ]
+
+[[bans.features]]
+name = "zip"
+deny = ["legacy-zip"]
+
+[[bans.features]]
+name = "epaint_default_fonts"
+deny = ["monochrome_emoji_fonts"]
+
+[[bans.features]]
+name = "egui"
+deny = ["monochrome_emoji_fonts"]
 
 [sources]
 unknown-registry = "deny"

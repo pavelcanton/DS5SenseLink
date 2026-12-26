@@ -1180,7 +1180,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "windows 0.101.0",
  "zip",
 ]
@@ -1222,7 +1221,6 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "url",
@@ -1237,7 +1235,6 @@ dependencies = [
  "ds5-core",
  "ds5-safety",
  "ds5-transport",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
