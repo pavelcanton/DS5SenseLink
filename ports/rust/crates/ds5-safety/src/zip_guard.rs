@@ -220,9 +220,6 @@ fn validate_zip_segments(raw_name: &str, is_dir_entry: bool) -> Result<PathBuf, 
         )));
     }
     let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        return Err(SafetyError::ZipViolation("empty ZIP entry path".into()));
-    }
     if segments.len() > MAX_ZIP_PATH_DEPTH {
         return Err(SafetyError::ZipViolation(
             "ZIP path depth cap exceeded".into(),
@@ -365,9 +362,7 @@ impl Drop for ExtractionRollbackGuard {
             return;
         }
         for file in self.created_files.iter().rev() {
-            if refuse_symlink_or_reparse(file).is_ok() {
-                let _ = remove_file_with_retry(file, 4);
-            }
+            let _ = remove_file_with_retry(file, 4);
         }
         for dir in self.created_dirs.iter().rev() {
             if refuse_symlink_or_reparse(dir).is_ok() {
@@ -378,11 +373,8 @@ impl Drop for ExtractionRollbackGuard {
 }
 
 fn record_missing_ancestors(dest_root: &Path, rel: &Path, created_dirs: &mut Vec<PathBuf>) {
-    let Some(rel_parent) = rel.parent() else {
-        return;
-    };
     let mut cur = dest_root.to_path_buf();
-    for comp in rel_parent.components() {
+    for comp in rel.parent().into_iter().flat_map(Path::components) {
         cur.push(comp.as_os_str());
         if std::fs::symlink_metadata(&cur).is_err() && !created_dirs.contains(&cur) {
             created_dirs.push(cur.clone());
@@ -416,7 +408,6 @@ pub fn extract_zip_bounded<R: Read + Seek>(
     let mut extracted = Vec::new();
     let mut seen_folded = HashSet::new();
     let mut total_written: u64 = 0;
-    let mut total_compressed: u64 = 0;
     let read_opts = ZipReadOptions::new().enforce_header_consistency(true);
 
     for idx in 0..archive.len() {
@@ -462,7 +453,6 @@ pub fn extract_zip_bounded<R: Read + Seek>(
                 "ZIP entry compression ratio exceeded zip-bomb limit".into(),
             ));
         }
-        let next_compressed = total_compressed.saturating_add(compressed_size);
         let projected_uncompressed = total_written.saturating_add(declared_size);
         if projected_uncompressed > limits.max_total_bytes {
             return Err(SafetyError::ZipViolation(
@@ -472,30 +462,23 @@ pub fn extract_zip_bounded<R: Read + Seek>(
 
         let target = dest_root.join(&rel);
         record_missing_ancestors(dest_root, &rel, &mut rollback.created_dirs);
-        if let Some(parent) = target.parent() {
-            ensure_safe_dir_all(parent)?;
-        }
+        ensure_safe_dir_all(target.parent().unwrap_or(dest_root))?;
         refuse_symlink_or_reparse(&target)?;
         let target_existed_before = std::fs::symlink_metadata(&target).is_ok();
 
         let remaining = limits.max_total_bytes.saturating_sub(total_written);
         let entry_cap = remaining.min(declared_size);
-        let file_name = target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "entry".to_string());
+        let file_name = name.rsplit(['/', '\\']).next().unwrap_or(&name);
 
         let (tmp_path, written) = stream_entry_to_unique_tmp(
             &mut entry,
             &target,
-            &file_name,
+            file_name,
             entry_cap,
             compressed_size,
             limits.max_compression_ratio,
         )?;
         total_written = total_written.saturating_add(written);
-        let _ = next_compressed;
-        total_compressed = total_compressed.saturating_add(compressed_size);
 
         // Post-stream TOCTOU reparse re-check + atomic rename_with_retry (`CONCURRENCY-001`).
         rename_with_retry(&tmp_path, &target, 6).map_err(|e| {

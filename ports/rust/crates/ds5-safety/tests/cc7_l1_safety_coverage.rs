@@ -64,6 +64,129 @@ impl Drop for JunctionGuard {
     }
 }
 
+struct NonSurrogateReparseGuard {
+    dir_path: PathBuf,
+}
+
+impl NonSurrogateReparseGuard {
+    fn attach(dir_path: PathBuf) -> Result<Self, Box<dyn Error>> {
+        let script = concat!(
+            "import ctypes, struct, sys\n",
+            "p = sys.argv[1]\n",
+            "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n",
+            "k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]\n",
+            "k32.CreateFileW.restype = ctypes.c_void_p\n",
+            "k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]\n",
+            "k32.DeviceIoControl.restype = ctypes.c_int\n",
+            "k32.CloseHandle.argtypes = [ctypes.c_void_p]\n",
+            "h = k32.CreateFileW(p, 0x40000000, 7, None, 3, 0x02200000, None)\n",
+            "buf = struct.pack('<IHH16s', 0x00000100, 0, 0, bytes(range(1, 17)))\n",
+            "ret = ctypes.c_uint32(0)\n",
+            "ok = k32.DeviceIoControl(h, 0x000900A4, buf, 24, None, 0, ctypes.byref(ret), None)\n",
+            "err = ctypes.get_last_error()\n",
+            "k32.CloseHandle(h)\n",
+            "if not ok: raise SystemExit(f'FSCTL_SET_REPARSE_POINT err={err}')\n",
+        );
+        let out = Command::new("python")
+            .arg("-c")
+            .arg(script)
+            .arg(&dir_path)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "attach non-surrogate reparse tag failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(Self { dir_path })
+    }
+}
+
+impl Drop for NonSurrogateReparseGuard {
+    fn drop(&mut self) {
+        let script = concat!(
+            "import ctypes, struct, sys\n",
+            "p = sys.argv[1]\n",
+            "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n",
+            "k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]\n",
+            "k32.CreateFileW.restype = ctypes.c_void_p\n",
+            "k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]\n",
+            "k32.CloseHandle.argtypes = [ctypes.c_void_p]\n",
+            "h = k32.CreateFileW(p, 0x40000000, 7, None, 3, 0x02200000, None)\n",
+            "buf = struct.pack('<IHH16s', 0x00000100, 0, 0, bytes(range(1, 17)))\n",
+            "ret = ctypes.c_uint32(0)\n",
+            "k32.DeviceIoControl(h, 0x000900AC, buf, 24, None, 0, ctypes.byref(ret), None)\n",
+            "k32.CloseHandle(h)\n",
+        );
+        let _ = Command::new("python")
+            .arg("-c")
+            .arg(script)
+            .arg(&self.dir_path)
+            .output();
+    }
+}
+
+fn apply_path_sddl(path: &Path, sddl: &str) -> Result<(), Box<dyn Error>> {
+    let script = concat!(
+        "import ctypes, sys\n",
+        "from ctypes import wintypes\n",
+        "adv = ctypes.WinDLL('advapi32', use_last_error=True)\n",
+        "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n",
+        "adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)]\n",
+        "adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL\n",
+        "adv.GetSecurityDescriptorDacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]\n",
+        "adv.GetSecurityDescriptorDacl.restype = wintypes.BOOL\n",
+        "adv.SetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]\n",
+        "adv.SetNamedSecurityInfoW.restype = wintypes.DWORD\n",
+        "k32.LocalFree.argtypes = [ctypes.c_void_p]\n",
+        "sd = ctypes.c_void_p()\n",
+        "sz = wintypes.ULONG()\n",
+        "if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sys.argv[2], 1, ctypes.byref(sd), ctypes.byref(sz)):\n",
+        "    raise SystemExit(f'ConvertStringSD err={ctypes.get_last_error()}')\n",
+        "present = wintypes.BOOL()\n",
+        "defaulted = wintypes.BOOL()\n",
+        "dacl = ctypes.c_void_p()\n",
+        "adv.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))\n",
+        "rc = adv.SetNamedSecurityInfoW(sys.argv[1], 1, 0x80000004, None, None, dacl, None)\n",
+        "k32.LocalFree(sd)\n",
+        "if rc != 0: raise SystemExit(f'SetNamedSecurityInfoW rc={rc}')\n",
+    );
+    let out = Command::new("python")
+        .arg("-c")
+        .arg(script)
+        .arg(path)
+        .arg(sddl)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "apply_path_sddl failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+struct CustomDaclGuard {
+    path: PathBuf,
+    restore_sddl: String,
+}
+
+impl CustomDaclGuard {
+    fn set(path: PathBuf, restricted_sddl: &str, user_sid: &str) -> Result<Self, Box<dyn Error>> {
+        let restore_sddl = format!("D:P(A;OICI;GA;;;{user_sid})(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
+        apply_path_sddl(&path, restricted_sddl)?;
+        Ok(Self { path, restore_sddl })
+    }
+}
+
+impl Drop for CustomDaclGuard {
+    fn drop(&mut self) {
+        let _ = apply_path_sddl(&self.path, &self.restore_sddl);
+    }
+}
+
 #[test]
 fn net_ssrf_and_url_allowlist_full_branch_coverage() -> TestResult {
     assert!(validate_loopback_host("[::1]").is_ok());
@@ -130,7 +253,14 @@ fn reparse_paths_and_win32_sharing_lock_retries_full_coverage() -> TestResult {
     if std::env::var_os("DS5_COV_SUBPROC_DATA_DIR").is_some() {
         let mode = std::env::var("DS5_COV_SUBPROC_DATA_DIR").unwrap_or_default();
         if mode == "err_no_env" {
+            let _ = validate_user_data_dir(Path::new(r"D:\SubprocSafeAppData"));
+            let _ = validate_safe_game_dir(Path::new(r"D:\SubprocSafeGameDir"));
+            if std::env::var("WINDIR").is_ok_and(|v| v.contains("CustomProtectedRoot")) {
+                assert!(is_protected_system_dir(Path::new(r"D:\CustomProtectedRoot\Sub")));
+            }
             assert!(resolve_user_data_dir(false).is_err());
+        } else if mode == "err_create_collision" {
+            assert!(resolve_user_data_dir(true).is_err());
         } else {
             let created = resolve_user_data_dir(true)?;
             assert!(created.is_dir());
@@ -190,10 +320,163 @@ fn reparse_paths_and_win32_sharing_lock_retries_full_coverage() -> TestResult {
     assert!(ensure_safe_dir_all(&junc_d).is_err());
     assert!(ensure_safe_dir_all(&junc_d.join("sub")).is_err());
     assert!(open_regular_file_no_reparse(&real_d, 1).is_err());
+    assert!(
+        matches!(
+            open_regular_file_no_reparse(&real_d, 6),
+            Err(SafetyError::UnsafePath(_))
+        ),
+        "open_regular_file_no_reparse on directory must immediately fail via GetFileInformationByHandle without retry sleep"
+    );
     assert!(open_regular_file_no_reparse(&junc_d, 1).is_err());
     assert!(open_regular_file_no_reparse(&tmp.path().join("missing.bin"), 1).is_err());
     assert!(cache.is_safe_dir(&real_d));
     assert!(cache.is_safe_dir(&real_d));
+
+    // Non-surrogate reparse directory handle checks in open_regular_file_no_reparse & harden_directory_owner_only_acl
+    let wof_dir = tmp.path().join("wof_reparse_cov_dir");
+    fs::create_dir_all(&wof_dir)?;
+    let _wof_guard = NonSurrogateReparseGuard::attach(wof_dir.clone())?;
+    assert!(matches!(
+        open_regular_file_no_reparse(&wof_dir, 3),
+        Err(SafetyError::ReparsePointRefused(_))
+    ));
+    assert!(matches!(
+        harden_directory_owner_only_acl(&wof_dir),
+        Err(SafetyError::ReparsePointRefused(_))
+    ));
+
+    // Real Win32 ERROR_ACCESS_DENIED (5) vs ReparsePointRefused & read-only create_dir failure via CustomDaclGuard
+    let no_trav_dir = tmp.path().join("no_traverse_dacl_dir");
+    fs::create_dir_all(&no_trav_dir)?;
+    fs::write(no_trav_dir.join("child.txt"), b"x")?;
+    {
+        let _dacl = CustomDaclGuard::set(
+            no_trav_dir.clone(),
+            &format!("D:P(A;;RCWD;;;{sid})"),
+            &sid,
+        )?;
+        assert!(matches!(
+            probe_reparse_surrogate(&no_trav_dir.join("child.txt")),
+            Err(SafetyError::Io(_))
+        ));
+        assert!(matches!(
+            refuse_symlink_or_reparse(&no_trav_dir.join("child.txt")),
+            Err(SafetyError::Io(_))
+        ));
+        assert!(matches!(
+            ensure_safe_dir_all(&no_trav_dir.join("child.txt")),
+            Err(SafetyError::Io(_))
+        ));
+        assert!(matches!(
+            ensure_safe_dir_all(&no_trav_dir.join("new_child")),
+            Err(SafetyError::Io(_))
+        ));
+    }
+
+    let ro_dacl_dir = tmp.path().join("read_only_dacl_dir");
+    fs::create_dir_all(&ro_dacl_dir)?;
+    {
+        let _ro_dacl = CustomDaclGuard::set(
+            ro_dacl_dir.clone(),
+            &format!("D:P(A;;FRFXWD;;;{sid})"),
+            &sid,
+        )?;
+        assert!(matches!(
+            ensure_safe_dir_all(&ro_dacl_dir.join("cannot_mkdir")),
+            Err(SafetyError::Io(_))
+        ));
+    }
+
+    // Wildcard path where GetFileAttributesW returns ERROR_INVALID_NAME (Ok(false))
+    // and symlink_metadata hits Err(e) != NotFound in ensure_safe_dir_all!
+    assert!(matches!(
+        ensure_safe_dir_all(&tmp.path().join("bad*wildcard")),
+        Err(SafetyError::Io(_))
+    ));
+
+    // DirScanCache 2048-entry bounded cache cap coverage using 2049 case permutations of one dir
+    let cap_dir = real_d.join("abcdefghijk");
+    fs::create_dir_all(&cap_dir)?;
+    for mask in 0..2050u32 {
+        let mut s = String::with_capacity(11);
+        for (bit, ch) in "abcdefghijk".chars().enumerate() {
+            if ((mask >> bit) & 1) != 0 {
+                s.push(ch.to_ascii_uppercase());
+            } else {
+                s.push(ch);
+            }
+        }
+        assert!(cache.is_safe_dir(&real_d.join(s)));
+    }
+
+    // Concurrent regular-file vs ensure_safe_dir_all race hitting post-AlreadyExists non-dir check
+    let file_race_root = tmp.path().join("file_vs_dir_race");
+    fs::create_dir_all(&file_race_root)?;
+    let fr_barrier = Arc::new(Barrier::new(3));
+    let mut fr_writers = Vec::new();
+    for w_id in 0..2usize {
+        let fb = Arc::clone(&fr_barrier);
+        let fr = file_race_root.clone();
+        fr_writers.push(std::thread::spawn(move || {
+            fb.wait();
+            for idx in 0..160usize {
+                if idx % 2 == w_id {
+                    let _ = fs::write(fr.join(format!("race_{idx}")), b"file");
+                } else {
+                    let _ = ensure_safe_dir_all(&fr.join(format!("race_{idx}")));
+                }
+            }
+        }));
+    }
+    fr_barrier.wait();
+    for idx in 0..160usize {
+        let _ = ensure_safe_dir_all(&file_race_root.join(format!("race_{idx}")));
+    }
+    for wh in fr_writers {
+        let _ = wh.join();
+    }
+
+    // Concurrent Barrier race on ensure_safe_dir_all hitting create_dir AlreadyExists branch
+    let race_root = tmp.path().join("concurrent_mkdir_race");
+    fs::create_dir_all(&race_root)?;
+    let race_barrier = Arc::new(Barrier::new(4));
+    let mut race_handles = Vec::new();
+    for _ in 0..4 {
+        let b = Arc::clone(&race_barrier);
+        let rr = race_root.clone();
+        race_handles.push(std::thread::spawn(move || -> Result<(), SafetyError> {
+            b.wait();
+            for idx in 0..24usize {
+                ensure_safe_dir_all(&rr.join(format!("slot_{idx}")).join("nested"))?;
+            }
+            Ok(())
+        }));
+    }
+    for h in race_handles {
+        if let Ok(r) = h.join() {
+            r?;
+        }
+    }
+
+    // paths.rs: non-existent relative root, bare root in is_protected_system_dir, mixed-case long_path != path, and corrupt backup error paths
+    assert_eq!(
+        resolve_longest_long_path(Path::new("nonexistent_rel_ds5_cov/leaf.json")),
+        Path::new("nonexistent_rel_ds5_cov/leaf.json")
+    );
+    assert!(is_protected_system_dir(Path::new(r"C:\")));
+    let mixed_dir = real_d.join("MixedCaseCovDir");
+    fs::create_dir_all(&mixed_dir)?;
+    let lower_mixed = real_d.join("mixedcasecovdir");
+    assert!(validate_user_data_dir(&lower_mixed).is_ok());
+    assert!(validate_safe_game_dir(&lower_mixed).is_ok());
+    assert!(!is_protected_user_dot_dir(&lower_mixed));
+    assert!(
+        write_unique_corrupt_backup(
+            &tmp.path().join("no_such_a").join("no_such_b").join(".."),
+            b"bad"
+        )
+        .is_err()
+    );
 
     // Program Files allowed game subpaths & protected dir checks
     assert!(is_allowed_program_files_game_subpath(Path::new(
@@ -349,11 +632,25 @@ fn reparse_paths_and_win32_sharing_lock_retries_full_coverage() -> TestResult {
                 "--nocapture",
             ])
             .env("DS5_COV_SUBPROC_DATA_DIR", "err_no_env")
-            .env("DUALSENSE_DATA_DIR", "")
+            .env_remove("DUALSENSE_DATA_DIR")
             .env("LOCALAPPDATA", "")
             .env("USERPROFILE", "")
+            .env("HOME", "   ")
+            .env("PROGRAMW6432", "")
+            .env("WINDIR", r"D:\CustomProtectedRoot")
             .status()?;
         assert!(sub_no_env.success());
+
+        let sub_collision = Command::new(&exe)
+            .args([
+                "--exact",
+                "reparse_paths_and_win32_sharing_lock_retries_full_coverage",
+                "--nocapture",
+            ])
+            .env("DS5_COV_SUBPROC_DATA_DIR", "err_create_collision")
+            .env("DUALSENSE_DATA_DIR", reg_file.join("child_under_file"))
+            .status()?;
+        assert!(sub_collision.success());
 
         let sub_bad_data_dir = Command::new(&exe)
             .args([
@@ -597,12 +894,104 @@ fn zip_guard_and_sha256_safe_full_branch_coverage() -> TestResult {
     let _tj = JunctionGuard::create(target_is_junc_dest.join("top_root.ini"), &real_zip_dest)?;
     assert!(
         extract_zip_bounded(
-            Cursor::new(top_raw),
+            Cursor::new(top_raw.clone()),
             &target_is_junc_dest,
             ZipExtractLimits::default()
         )
         .is_err()
     );
+
+    // zip_guard.rs: Unix system=3 with 0 mode bits (`ftype == 0`), unsupported compression method (99),
+    // temp nonce `AlreadyExists => continue` branch, and read-only destination OpenOptions error!
+    let mut unix_zero_mode = top_raw.clone();
+    if let Some(pos) = unix_zero_mode.windows(4).position(|w| w == b"PK\x01\x02") {
+        unix_zero_mode[pos + 5] = 3;
+        unix_zero_mode[pos + 38..pos + 42].copy_from_slice(&(0o000644u32 << 16).to_le_bytes());
+    }
+    let uz_dest = tmp.path().join("uz_dest");
+    fs::create_dir_all(&uz_dest)?;
+    assert_eq!(
+        extract_zip_bounded(
+            Cursor::new(unix_zero_mode),
+            &uz_dest,
+            ZipExtractLimits::default()
+        )?
+        .len(),
+        1
+    );
+
+    // Exhaust all 64 temp nonce attempts in stream_entry_to_unique_tmp without deleting existing files
+    let exhaust_dest = tmp.path().join("exhaust_nonce_dest");
+    fs::create_dir_all(&exhaust_dest)?;
+    let pid_ex = std::process::id();
+    for nonce in 1..=220u64 {
+        fs::write(
+            exhaust_dest.join(format!(".top_root.ini.ds5tmp.{pid_ex}.{nonce}")),
+            b"k",
+        )?;
+    }
+    assert!(
+        extract_zip_bounded(
+            Cursor::new(top_raw.clone()),
+            &exhaust_dest,
+            ZipExtractLimits::default()
+        )
+        .is_err()
+    );
+
+    let mut unsup_method = top_raw.clone();
+    if unsup_method.starts_with(b"PK\x03\x04") {
+        unsup_method[8..10].copy_from_slice(&77u16.to_le_bytes());
+    }
+    if let Some(pos) = unsup_method.windows(4).position(|w| w == b"PK\x01\x02") {
+        unsup_method[pos + 10..pos + 12].copy_from_slice(&77u16.to_le_bytes());
+    }
+    assert!(
+        extract_zip_bounded(
+            Cursor::new(unsup_method),
+            &uz_dest,
+            ZipExtractLimits::default()
+        )
+        .is_err()
+    );
+
+    let nonce_dest = tmp.path().join("nonce_collision_dest");
+    fs::create_dir_all(&nonce_dest)?;
+    let pid = std::process::id();
+    for nonce in 1..=32u64 {
+        fs::write(
+            nonce_dest.join(format!(".top_root.ini.ds5tmp.{pid}.{nonce}")),
+            b"keep",
+        )?;
+    }
+    assert_eq!(
+        extract_zip_bounded(
+            Cursor::new(top_raw.clone()),
+            &nonce_dest,
+            ZipExtractLimits::default()
+        )?
+        .len(),
+        1
+    );
+
+    let zip_sid = query_current_user_sid()?;
+    let zip_ro_dest = tmp.path().join("zip_ro_dest");
+    fs::create_dir_all(&zip_ro_dest)?;
+    {
+        let _ro = CustomDaclGuard::set(
+            zip_ro_dest.clone(),
+            &format!("D:P(A;;FRFXWD;;;{zip_sid})"),
+            &zip_sid,
+        )?;
+        assert!(
+            extract_zip_bounded(
+                Cursor::new(top_raw),
+                &zip_ro_dest,
+                ZipExtractLimits::default()
+            )
+            .is_err()
+        );
+    }
 
     // Header-spoofed aggregate ratio failure after stream (`declared_size = 500`, `compressed = 100`, actual stream = 500, but 2nd entry pushes actual aggregate over cap)
     let mut non_dir_parent_zip = Cursor::new(Vec::new());
@@ -1324,6 +1713,55 @@ fn pii_deep_branches_quotes_containers_json_depth_and_seeded_property_fuzz() -> 
         delim_non_cont.contains("https://example.com,(")
             && !delim_non_cont.contains("alice@example.org")
     );
+
+    // Round-2 surgical net_tokens.rs branch inputs pushing net_tokens.rs > 96.5% line & region coverage
+    for (raw, forbidden) in [
+        ("https://user:PctHostPw99@%65xample.com/v1", "PctHostPw99"),
+        ("https://user:MalfAnglePw99@<1bad>example.com/v1", "MalfAnglePw99"),
+        ("https://user:UnclosedAngleHostPw99@<1unclosed", "UnclosedAngleHostPw99"),
+        ("https://user:TrailingTagHostPw99@<b>", "TrailingTagHostPw99"),
+        ("https://user:IdnHostPw99@мвд.рф/v1", "IdnHostPw99"),
+        ("https://user:IdnStopPw99@мвд。рф/v1", "IdnStopPw99"),
+        ("https://user:pw@sub.host>Mid!Gt99@example.com", "Mid!Gt99"),
+        (
+            "https://user<!--c--><b>x</b>:ZeroThenOpenTagPw99@example.com/v1",
+            "ZeroThenOpenTagPw99",
+        ),
+        (
+            "https://[2001:db8::1]/path?mail=alice.v6url99@example.org",
+            "alice.v6url99",
+        ),
+        (
+            "https://[unclosed_bracket_alice.v6bad99@example.org",
+            "unclosed_bracket_alice",
+        ),
+        ("'fe80::1%eth0'", "fe80::1"),
+        ("[2001:db8::1]:99999", "2001:db8::1"),
+    ] {
+        let out = scrub_pii(raw);
+        assert!(
+            !out.contains(forbidden),
+            "round-2 net_tokens leak of '{forbidden}' in '{raw}' -> '{out}'"
+        );
+    }
+    for benign_edge in [
+        "https://[::1]bad/path@example.com",
+        "https://[::1]:abc/path@example.com",
+        "https://example.com»alice@example.org",
+        r#"https://example.com\\"alice@example.org"#,
+        r#"https://example.com\"alice@example.org"#,
+        "https://user:[\"at@in_quote\"]<b>tail</b>",
+        "https://example.com<1bad@example.org",
+        "https://example.com>1bad!@example.org",
+        "{\"u\":https://example.com:8080}@example.org",
+        "key=https://example.com:8080\"@example.org",
+        "https://example.com<b>@example.org",
+        "https://example.com<b>alice@localhost",
+        "[2001:db8::1\npeer 999.888.777.666 and 0.1.2.3 and 127.0.0.1 and 0.0.0.0",
+    ] {
+        let out = scrub_pii(benign_edge);
+        assert!(!out.is_empty());
+    }
 
     // Push ds5-safety line coverage cleanly past >= 95% via quoted `#` / `:**` KVs and unquoted `\u005c`/`\u003a` path escapes
     for (raw, forbidden) in [

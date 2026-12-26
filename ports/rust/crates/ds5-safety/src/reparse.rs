@@ -95,16 +95,8 @@ pub fn probe_reparse_surrogate(path: &Path) -> Result<bool, SafetyError> {
             return Ok(false);
         }
 
-        // Drive roots (`C:\` or `\\?\C:\`) cannot be enumerated via FindFirstFileW; if a root
-        // volume carries FILE_ATTRIBUTE_REPARSE_POINT (e.g. subst/mounted volume), treat as surrogate.
-        let non_nul_len = wide.len().saturating_sub(1);
-        if (non_nul_len == 3 && wide[1] == (b':' as u16))
-            || (non_nul_len == 7 && wide[5] == (b':' as u16))
-        {
-            return Ok(true);
-        }
-
         // Inspect reparse tag via FindFirstFileW on the trailing-slash-trimmed path (BUG-001).
+        // Drive roots (`C:\` or `\\?\C:\`) fail `FindFirstFileW` and safely fall back to `Ok(true)`.
         let mut find_data = WIN32_FIND_DATAW::default();
         // SAFETY: [WAIVER-001] `wide` is NUL-terminated UTF-16 and `find_data` is writable stack storage.
         let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut find_data) };
@@ -113,11 +105,7 @@ pub fn probe_reparse_surrogate(path: &Path) -> Result<bool, SafetyError> {
                 // SAFETY: [WAIVER-001] `h` was returned by FindFirstFileW and is closed once here.
                 let _ = unsafe { FindClose(h) };
                 let tag = find_data.dwReserved0;
-                if tag != 0 {
-                    Ok((tag & IO_REPARSE_TAG_NAME_SURROGATE) != 0)
-                } else {
-                    Ok(true)
-                }
+                Ok(tag == 0 || (tag & IO_REPARSE_TAG_NAME_SURROGATE) != 0)
             }
             Err(_) => Ok(true),
         }
@@ -145,7 +133,7 @@ pub fn is_symlink_or_reparse_point(path: &Path) -> bool {
 pub fn query_current_user_sid() -> Result<String, SafetyError> {
     #[cfg(windows)]
     {
-        use std::mem::size_of;
+        use std::mem::size_of_val;
         use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
         use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
         use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -154,50 +142,45 @@ pub fn query_current_user_sid() -> Result<String, SafetyError> {
 
         let mut token = HANDLE::default();
         // SAFETY: [WAIVER-001] Querying current process pseudo-handle (`GetCurrentProcess()`) with `TOKEN_QUERY`.
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-            .map_err(|e| SafetyError::Io(format!("OpenProcessToken failed: {e}")))?;
-
-        let mut needed = 0u32;
-        // SAFETY: [WAIVER-001] Probing required byte size for `TokenUser` with null buffer (`0` length).
-        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-        if needed == 0 || needed > 4096 {
-            // SAFETY: [WAIVER-001] Closing owned `token` handle on invalid size early return.
-            let _ = unsafe { CloseHandle(token) };
-            return Err(SafetyError::Io(format!(
-                "unexpected TokenUser size: {needed}"
-            )));
+        if let Err(e) = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } {
+            return Err(SafetyError::Io(format!("OpenProcessToken failed: {e}")));
         }
 
-        let qwords = (needed as usize).div_ceil(size_of::<u64>());
-        let mut buf = vec![0u64; qwords];
-        let mut out_len = (buf.len() * size_of::<u64>()) as u32;
-        // SAFETY: [WAIVER-001] `buf` is 8-byte aligned and sized `>= needed` bytes for `TOKEN_USER`.
+        // `TOKEN_USER` (`SID_AND_ATTRIBUTES` + `SECURITY_MAX_SID_SIZE` = 16 + 68 = 84 bytes max)
+        // always fits in a 256-byte 8-byte-aligned stack buffer (`[0u64; 32]`).
+        let mut buf = [0u64; 32];
+        let mut out_len = 0u32;
+        // SAFETY: [WAIVER-001] `buf` is 8-byte aligned and 256 bytes (`>=` max 84-byte `TOKEN_USER`).
         let info_res = unsafe {
             GetTokenInformation(
                 token,
                 TokenUser,
                 Some(buf.as_mut_ptr().cast()),
-                out_len,
+                size_of_val(&buf) as u32,
                 &mut out_len,
             )
         };
         // SAFETY: [WAIVER-001] Closing owned `token` handle immediately after `GetTokenInformation`.
         let _ = unsafe { CloseHandle(token) };
-        info_res.map_err(|e| SafetyError::Io(format!("GetTokenInformation failed: {e}")))?;
+        if let Err(e) = info_res {
+            return Err(SafetyError::Io(format!("GetTokenInformation failed: {e}")));
+        }
 
         // SAFETY: [WAIVER-001] `buf` is 8-byte aligned and populated by `GetTokenInformation(TokenUser)`.
         let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
         let mut sid_pwstr = PWSTR::null();
         // SAFETY: [WAIVER-001] `user.User.Sid` points into live `buf`; `sid_pwstr` is freed via `LocalFree` below.
-        unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr) }
-            .map_err(|e| SafetyError::Io(format!("ConvertSidToStringSidW failed: {e}")))?;
+        if let Err(e) = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr) } {
+            return Err(SafetyError::Io(format!("ConvertSidToStringSidW failed: {e}")));
+        }
         // SAFETY: [WAIVER-001] `sid_pwstr` is valid NUL-terminated UTF-16 allocated by `ConvertSidToStringSidW`.
-        let sid_res = unsafe { sid_pwstr.to_string() }
-            .map_err(|e| SafetyError::Io(format!("invalid UTF-16 user SID: {e}")));
+        let sid_res = unsafe { sid_pwstr.to_string() };
         // SAFETY: [WAIVER-001] Freeing `sid_pwstr` heap allocation from `ConvertSidToStringSidW` once.
         let _ = unsafe { LocalFree(Some(HLOCAL(sid_pwstr.0.cast()))) };
 
-        let sid = sid_res?;
+        let Ok(sid) = sid_res else {
+            return Err(SafetyError::Io("invalid UTF-16 user SID".into()));
+        };
         if !sid.starts_with("S-1-") || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(SafetyError::Io("malformed TokenUser SID format".into()));
         }
@@ -228,20 +211,16 @@ pub fn normalize_win32_long_path(path: &Path) -> PathBuf {
         wide.push(0);
         let mut buf = vec![0u16; 512];
         // SAFETY: [WAIVER-001] `wide` is NUL-terminated UTF-16 and `buf` is valid writable storage.
-        let len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
-        if len == 0 {
+        let mut len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        if len > buf.len() {
+            buf.resize(len + 1, 0);
+            // SAFETY: [WAIVER-001] Resized `buf` fits `len + 1` UTF-16 code units requested by `GetLongPathNameW`.
+            len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        }
+        if len == 0 || len >= buf.len() {
             return path.to_path_buf();
         }
-        if (len as usize) > buf.len() {
-            buf.resize(len as usize + 1, 0);
-            // SAFETY: [WAIVER-001] Resized `buf` fits `len + 1` UTF-16 code units requested by `GetLongPathNameW`.
-            let len2 = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
-            if len2 == 0 || (len2 as usize) >= buf.len() {
-                return path.to_path_buf();
-            }
-            return PathBuf::from(OsString::from_wide(&buf[..len2 as usize]));
-        }
-        PathBuf::from(OsString::from_wide(&buf[..len as usize]))
+        PathBuf::from(OsString::from_wide(&buf[..len]))
     }
     #[cfg(not(windows))]
     {
@@ -344,9 +323,7 @@ pub fn harden_directory_owner_only_acl(dir: &Path) -> Result<(), SafetyError> {
                         dir.display()
                     )));
                     WIN32_ERROR(0)
-                } else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0
-                    && is_symlink_or_reparse_point(dir)
-                {
+                } else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0 {
                     non_dir_err = Some(SafetyError::ReparsePointRefused(dir.display().to_string()));
                     WIN32_ERROR(0)
                 } else {
@@ -402,9 +379,9 @@ pub fn open_regular_file_no_reparse(path: &Path, max_attempts: u32) -> Result<Fi
             INVALID_HANDLE_VALUE,
         };
         use windows::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-            OPEN_EXISTING,
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle, OPEN_EXISTING,
         };
         use windows::core::PCWSTR;
 
@@ -417,6 +394,10 @@ pub fn open_regular_file_no_reparse(path: &Path, max_attempts: u32) -> Result<Fi
 
         let mut attempt = 0u32;
         loop {
+            // `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` opens directories and
+            // reparse points without dereferencing so `GetFileInformationByHandle` immediately
+            // rejects `FILE_ATTRIBUTE_REPARSE_POINT_U32` / `FILE_ATTRIBUTE_DIRECTORY_U32` on
+            // attempt 0 with zero retry sleep (`SEC-003`, `SEC-004`, `TEST-004`).
             // SAFETY: [WAIVER-001] `wide` is valid NUL-terminated UTF-16; returned handle is verified or closed.
             let handle_res = unsafe {
                 CreateFileW(
@@ -425,7 +406,7 @@ pub fn open_regular_file_no_reparse(path: &Path, max_attempts: u32) -> Result<Fi
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                     None,
                 )
             };
@@ -583,13 +564,12 @@ pub fn ensure_safe_dir_all(dir: &Path) -> Result<(), SafetyError> {
             return Err(SafetyError::ReparsePointRefused(cursor.display().to_string()));
         }
         match std::fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(SafetyError::UnsafePath(format!(
-                        "expected directory at {}",
-                        cursor.display()
-                    )));
-                }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SafetyError::UnsafePath(format!(
+                    "expected directory at {}",
+                    cursor.display()
+                )));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match std::fs::create_dir(&cursor) {
@@ -597,12 +577,10 @@ pub fn ensure_safe_dir_all(dir: &Path) -> Result<(), SafetyError> {
                     Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(ce) => return Err(SafetyError::Io(ce.to_string())),
                 }
-                let post_meta = std::fs::symlink_metadata(&cursor)
-                    .map_err(|me| SafetyError::Io(me.to_string()))?;
-                if post_meta.file_type().is_symlink() || probe_reparse_surrogate(&cursor)? {
+                if probe_reparse_surrogate(&cursor)? {
                     return Err(SafetyError::ReparsePointRefused(cursor.display().to_string()));
                 }
-                if !post_meta.is_dir() {
+                if !std::fs::symlink_metadata(&cursor).is_ok_and(|m| m.is_dir()) {
                     return Err(SafetyError::UnsafePath(format!(
                         "concurrent non-directory collision at {}",
                         cursor.display()
