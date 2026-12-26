@@ -593,15 +593,36 @@ fn extend_mac_list_end(input: &str, mut end: usize) -> usize {
     end
 }
 
-fn scan_header_to_eol_or_json_quote(bytes: &[u8], start: usize, inside_json_str: bool) -> usize {
+fn scan_header_to_eol_or_json_quote(
+    bytes: &[u8],
+    start: usize,
+    enclosing_bs: Option<usize>,
+) -> usize {
     let mut i = start;
     while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
-        if inside_json_str && bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if inside_json_str && bytes[i] == b'"' {
-            break;
+        if let Some(target_bs) = enclosing_bs {
+            if bytes[i] == b'\\' {
+                let bs_start = i;
+                while i < bytes.len() && bytes[i] == b'\\' {
+                    i += 1;
+                }
+                let bs = i - bs_start;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    if bs.is_multiple_of(2) {
+                        return i;
+                    }
+                    if target_bs > 0
+                        && (bs < target_bs || (bs - target_bs).is_multiple_of(2 * (target_bs + 1)))
+                    {
+                        return i - bs.min(target_bs);
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return i;
+            }
         }
         i += 1;
     }
@@ -713,7 +734,10 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
             while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
                 k += 1;
             }
-            if k >= bytes.len() || matches!(bytes[k], b'\r' | b'\n' | b'}' | b']') {
+            if k >= bytes.len()
+                || matches!(bytes[k], b'\r' | b'\n' | b'}' | b']' | b'"')
+                || detect_escaped_quote_open(bytes, k).is_some()
+            {
                 return end_pos;
             }
             if bytes[k] == b',' {
@@ -811,12 +835,12 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
             continue;
         }
 
-        // 8. Unquoted Authorization/Cookie header values (full-line O(log Q) JSON-string detection, SEC-009)
+        // 8. Unquoted Authorization/Cookie header values (supports outer and nested escaped JSON strings, SEC-009)
         if is_header_like {
-            let inside_json_str = !is_quoted_json
-                && !is_escaped_json
-                && ctx.is_inside_json_string_value(bytes, key_start);
-            let end = scan_header_to_eol_or_json_quote(bytes, val_start, inside_json_str);
+            let enclosing_bs = (!is_quoted_json && !is_escaped_json)
+                .then(|| ctx.enclosing_json_quote_bs(bytes, key_start))
+                .flatten();
+            let end = scan_header_to_eol_or_json_quote(bytes, val_start, enclosing_bs);
             out.push_str("<redacted>");
             cursor = end;
             continue;

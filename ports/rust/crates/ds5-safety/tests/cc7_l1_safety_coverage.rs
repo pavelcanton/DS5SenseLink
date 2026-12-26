@@ -547,6 +547,9 @@ fn reparse_paths_and_win32_sharing_lock_retries_full_coverage() -> TestResult {
         Ok(())
     });
     barrier2.wait();
+    assert!(open_regular_file_no_reparse(&locked_file, 1).is_err());
+    let opened_after_retry = open_regular_file_no_reparse(&locked_file, 5)?;
+    drop(opened_after_retry);
     let snap = snapshot_regular_file(&locked_file)?;
     assert_eq!(snap.as_deref(), Some(b"{\"retry\":1}".as_slice()));
     let _ = holder2.join();

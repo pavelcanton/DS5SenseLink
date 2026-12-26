@@ -216,6 +216,19 @@ impl EnvIdentityRules {
     }
 }
 
+fn starts_with_json_close_quote_delim(tail: &str) -> bool {
+    let tb = tail.as_bytes();
+    let mut bs = 0usize;
+    while bs < tb.len() && tb[bs] == b'\\' {
+        bs += 1;
+    }
+    if tb.get(bs) != Some(&b'"') || (bs > 0 && bs.is_multiple_of(2)) {
+        return false;
+    }
+    tb.get(bs + 1)
+        .is_none_or(|&b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\\' | b'"'))
+}
+
 fn scrub_unredacted_headers(text: String) -> String {
     let Some(re) = HEADER_SECRET_RE.as_ref() else {
         return text;
@@ -230,16 +243,7 @@ fn scrub_unredacted_headers(text: String) -> String {
             && (tail
                 .bytes()
                 .all(|b| matches!(b, b'"' | b'\'' | b'}' | b']' | b')' | b',' | b' ' | b'\t'))
-                || (tail.starts_with('"')
-                    && tail
-                        .as_bytes()
-                        .get(1)
-                        .is_none_or(|&b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t')))
-                || (tail.starts_with(r#"\""#)
-                    && tail
-                        .as_bytes()
-                        .get(2)
-                        .is_none_or(|&b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t'))))
+                || starts_with_json_close_quote_delim(tail))
         {
             return format!("{prefix}{val}");
         }

@@ -976,7 +976,9 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
                     i = tag_end;
                     continue;
                 }
-                if !cur_host_complete && summary.any_at_pos.is_some_and(|a| a > i) {
+                if summary.any_at_pos.is_some_and(|a| a > i)
+                    && (!cur_host_complete || summary.url_cont_at_pos.is_some_and(|a| a > i))
+                {
                     i += 1;
                     continue;
                 }
@@ -1043,43 +1045,68 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
                             let host_slice = &input[host_body_start.min(host_end)..host_end];
                             let at_complete_host = is_strict_url_host(host_slice);
                             let continues = if next_after_host == Some('<') {
-                                parse_html_tag_token(bytes, host_end).is_some_and(|(te, _)| {
+                                if let Some((te, _)) = parse_html_tag_token(bytes, host_end) {
                                     if te > tok_end || !summary.any_at_pos.is_some_and(|a| a >= te)
                                     {
-                                        return false;
+                                        false
+                                    } else if !at_complete_host {
+                                        true
+                                    } else {
+                                        let (after_run, first_is_close) =
+                                            skip_html_tag_run_memo(bytes, host_end, tok_end, &mut memo)
+                                                .unwrap_or((te, false));
+                                        if after_run >= tok_end
+                                            || !summary.any_at_pos.is_some_and(|a| a >= after_run)
+                                        {
+                                            false
+                                        } else {
+                                            let nb = bytes[after_run];
+                                            if first_is_close && matches!(nb, b'/' | b'?' | b'#') {
+                                                false
+                                            } else if matches!(nb, b',' | b';' | b'|' | b')') {
+                                                delim_continues_url_userinfo(
+                                                    input,
+                                                    after_run,
+                                                    &scan_ctx,
+                                                    &mut at_cur,
+                                                    &mut memo,
+                                                )
+                                            } else {
+                                                !starts_bare_email_after_tag(
+                                                    input,
+                                                    after_run,
+                                                    tok_end,
+                                                    &mut at_cur,
+                                                    &mut memo,
+                                                )
+                                            }
+                                        }
                                     }
-                                    if !at_complete_host {
-                                        return true;
-                                    }
-                                    let (after_run, first_is_close) =
-                                        skip_html_tag_run_memo(bytes, host_end, tok_end, &mut memo)
-                                            .unwrap_or((te, false));
-                                    if after_run >= tok_end
-                                        || !summary.any_at_pos.is_some_and(|a| a >= after_run)
-                                    {
-                                        return false;
-                                    }
-                                    let nb = bytes[after_run];
-                                    if first_is_close && matches!(nb, b'/' | b'?' | b'#') {
-                                        return false;
-                                    }
-                                    if matches!(nb, b',' | b';' | b'|' | b')') {
-                                        return delim_continues_url_userinfo(
-                                            input,
-                                            after_run,
-                                            &scan_ctx,
-                                            &mut at_cur,
-                                            &mut memo,
-                                        );
-                                    }
-                                    !starts_bare_email_after_tag(
-                                        input,
-                                        after_run,
-                                        tok_end,
-                                        &mut at_cur,
-                                        &mut memo,
-                                    )
-                                })
+                                } else {
+                                    let later_at_in_auth = summary
+                                        .valid_ats
+                                        .iter()
+                                        .copied()
+                                        .find(|&a| a > host_end)
+                                        .is_some_and(|a| {
+                                            !bytes[host_end..a]
+                                                .iter()
+                                                .any(|&c| matches!(c, b'/' | b'?' | b'#'))
+                                                && !(host_end..a).any(|idx| {
+                                                    is_json_escaped_url_slash(bytes, idx)
+                                                })
+                                        });
+                                    later_at_in_auth
+                                        && !(at_complete_host
+                                            && bytes[host_end..tok_end].contains(&b'>')
+                                            && starts_bare_email_after_tag(
+                                                input,
+                                                host_end + 1,
+                                                tok_end,
+                                                &mut at_cur,
+                                                &mut memo,
+                                            ))
+                                }
                             } else {
                                 delim_continues_url_userinfo(
                                     input,

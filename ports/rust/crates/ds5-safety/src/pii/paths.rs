@@ -256,6 +256,10 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
         && !mixed_bs_slash_after_word
         && matches!(bytes[0], b'\\' | b'/')
         && matches!(bytes[1], b'\\' | b'/')
+        && (json_esc
+            || !prev.is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+            }))
         && !prev.is_some_and(|b| {
             (bytes[0] == b'/' && b == b':')
                 || (bytes[0] == b'\\' && (b == b'\\' || b == b'/'))
@@ -273,6 +277,18 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
             k += 1;
         }
         if k > 2 && k < bytes.len() && matches!(bytes[k], b'\\' | b'/') {
+            if bytes[k] == b'\\' {
+                let mut sep_e = k;
+                while sep_e < bytes.len() && bytes[sep_e] == b'\\' {
+                    sep_e += 1;
+                }
+                if sep_e < bytes.len() && bytes[sep_e] == b'"' {
+                    if !(sep_e - k).is_multiple_of(2) {
+                        return None;
+                    }
+                    return Some((pos + sep_e, false));
+                }
+            }
             return Some((pos + k + 1, false));
         }
     }
@@ -822,7 +838,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
                 if bs_e < bytes.len() && bytes[bs_e] == b'"' {
                     if bs_run % 2 == 1 {
                         i += bs_run - 1;
-                    } else if double_bs {
+                    } else {
                         i = bs_e;
                     }
                     break;

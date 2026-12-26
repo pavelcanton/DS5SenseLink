@@ -594,19 +594,45 @@ impl SecretScanCtx {
         positions.len() - positions.partition_point(|&p| p < pos)
     }
 
-    /// Full-line O(log Q) check whether `key_start` resides inside an unescaped JSON `"key": "...` value (`SEC-009`).
-    pub(super) fn is_inside_json_string_value(&mut self, b: &[u8], key_start: usize) -> bool {
-        let positions = self.ensure_unescaped_quotes(b, key_start, b'"');
-        let before = positions.partition_point(|&p| p < key_start);
-        if before.is_multiple_of(2) || before == 0 {
-            return false;
+    /// Detect the innermost enclosing JSON/KV string's delimiter backslash count (`0` for `"..."`,
+    /// `1` for `\"...\"`, `3` for `\\\"...\\\"`, etc.) around `key_start` (`SEC-009`).
+    pub(super) fn enclosing_json_quote_bs(&self, b: &[u8], key_start: usize) -> Option<usize> {
+        let (ls, _) = self.line_bounds(b, key_start);
+        let lim = key_start.min(b.len());
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut bs_run = 0usize;
+        let mut k = ls;
+        while k < lim {
+            if b[k] == b'\\' {
+                bs_run += 1;
+            } else {
+                if b[k] == b'"' {
+                    if bs_run.is_multiple_of(2) {
+                        if !stack.is_empty() {
+                            stack.clear();
+                        } else {
+                            stack.push((0, k));
+                        }
+                    } else if let Some(idx) = stack.iter().rposition(|&(t_bs, _)| {
+                        t_bs > 0
+                            && bs_run >= t_bs
+                            && (bs_run - t_bs).is_multiple_of(2 * (t_bs + 1))
+                    }) {
+                        stack.truncate(idx);
+                    } else {
+                        stack.push((bs_run, k - bs_run));
+                    }
+                }
+                bs_run = 0;
+            }
+            k += 1;
         }
-        let open_q = positions[before - 1];
-        let mut p = open_q;
-        while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
+        let &(target_bs, open_pos) = stack.last()?;
+        let mut p = open_pos;
+        while p > ls && matches!(b[p - 1], b' ' | b'\t') {
             p -= 1;
         }
-        p > 0 && b[p - 1] == b':'
+        (p > ls && b[p - 1] == b':').then_some(target_bs)
     }
 
     pub(super) fn rest_of_line_has_sensitive_kv(&mut self, s: &str, pos: usize) -> bool {
