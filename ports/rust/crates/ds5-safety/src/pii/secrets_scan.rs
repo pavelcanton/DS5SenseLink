@@ -632,7 +632,7 @@ impl SecretScanCtx {
         while p > ls && matches!(b[p - 1], b' ' | b'\t') {
             p -= 1;
         }
-        (p > ls && b[p - 1] == b':').then_some(target_bs)
+        (p > ls && matches!(b[p - 1], b':' | b'[' | b',')).then_some(target_bs)
     }
 
     pub(super) fn rest_of_line_has_sensitive_kv(&mut self, s: &str, pos: usize) -> bool {
@@ -951,15 +951,15 @@ pub(super) fn scan_escaped_quote_end(
             }
             if i < b.len() && b[i] == quote {
                 let next_ok = is_post_quote_delimiter(b, i + 1) || b.get(i + 1) == Some(&b'"');
-                if open_bs == 1 {
-                    let bs2_break = bs >= 2
-                        && inner_brace_depth == 0
-                        && is_post_quote_delimiter(b, i + 1)
-                        && ctx.rest_of_line_has_sensitive_kv(s, i + 1);
-                    if (bs % 4 == 1 && inner_brace_depth == 0 && next_ok) || bs2_break {
-                        return Some(i + 1);
-                    }
-                } else if bs == open_bs && inner_brace_depth == 0 && next_ok {
+                if next_ok
+                    && inner_brace_depth == 0
+                    && bs >= open_bs
+                    && ((bs - open_bs).is_multiple_of(open_bs + 1)
+                        || (open_bs == 1
+                            && bs >= 2
+                            && is_post_quote_delimiter(b, i + 1)
+                            && ctx.rest_of_line_has_sensitive_kv(s, i + 1)))
+                {
                     return Some(i + 1);
                 }
                 i += 1;

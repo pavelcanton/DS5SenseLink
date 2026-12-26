@@ -17,9 +17,9 @@ static IPV4_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 
 static URL_SCHEME_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\\[nrtfb]|\b)(?P<sc>[A-Za-z0-9_][A-Za-z0-9+._-]{0,24}):(?://|(?:\\/|\\u002[fF]){2})",
-    )
+    Regex::new(&format!(
+        r"(?i)(?:(?:\\\\)+|\\[nrtfb]|{JSON_WS_OR_DELIM_U_ESC}|\b)(?P<sc>[A-Za-z0-9_][A-Za-z0-9+._-]{{0,24}}):(?://|(?:\\/|\\u002[fF]){{2}})"
+    ))
     .ok()
 });
 
@@ -433,6 +433,23 @@ fn host_has_url_continuation(input: &str, h: &ParsedUrlHost<'_>) -> bool {
         || after_json_slash
 }
 
+fn has_escaped_json_close_quote_at(b: &[u8], pos: usize) -> bool {
+    let mut k = pos;
+    while k < b.len() && b[k] == b'\\' {
+        k += 1;
+    }
+    let bs = k - pos;
+    if bs == 0 || b.get(k) != Some(&b'"') {
+        return false;
+    }
+    if !bs.is_multiple_of(2) {
+        return b
+            .get(k + 1)
+            .is_none_or(|&c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\\' | b'"'));
+    }
+    false
+}
+
 fn host_end_and_stops_url(
     s: &str,
     host_start: usize,
@@ -445,7 +462,9 @@ fn host_end_and_stops_url(
     let k = parsed.end;
     let next_ch = s[k..].chars().next();
     let next_is_json_slash = is_json_escaped_url_slash(b, k);
+    let next_is_esc_close = has_escaped_json_close_quote_at(b, k);
     let ends_url = next_is_json_slash
+        || next_is_esc_close
         || match next_ch {
             None => true,
             Some(c) if c.is_whitespace() => true,
@@ -642,6 +661,7 @@ fn summarize_url_token(
     auth_start: usize,
     max_end: usize,
     opened_by_dquote: bool,
+    open_esc_bs: Option<usize>,
     memo: &mut HtmlTagMemo,
 ) -> UrlTokenSummary {
     let bytes = input.as_bytes();
@@ -652,11 +672,20 @@ fn summarize_url_token(
     let mut url_cont_at_pos: Option<usize> = None;
 
     while tok_end < cap && !bytes[tok_end].is_ascii_whitespace() {
-        if opened_by_dquote
-            && bytes[tok_end] == b'"'
-            && preceding_backslashes_since(bytes, auth_start, tok_end).is_multiple_of(2)
-        {
-            break;
+        if bytes[tok_end] == b'"' {
+            let bs = preceding_backslashes_since(bytes, auth_start, tok_end);
+            if opened_by_dquote && bs.is_multiple_of(2) {
+                break;
+            }
+            if let Some(obs) = open_esc_bs
+                && (bs == 0 || (bs >= obs && (bs - obs).is_multiple_of(obs + 1)))
+                && bytes
+                    .get(tok_end + 1)
+                    .is_none_or(|&c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\\' | b'"'))
+            {
+                tok_end -= bs.min(obs);
+                break;
+            }
         }
         tok_end += 1;
     }
@@ -768,9 +797,10 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
         let scheme_start = caps.name("sc").map_or(m.start(), |sc| sc.start());
         let auth_start = m.end();
         let prev_ch = input[..scheme_start].chars().next_back();
-        let opened_by_esc_dquote = scheme_start >= 2
-            && !preceding_backslashes_since(bytes, 0, scheme_start - 1).is_multiple_of(2)
-            && bytes[scheme_start - 1] == b'"';
+        let open_esc_bs = (scheme_start >= 2 && bytes[scheme_start - 1] == b'"')
+            .then(|| preceding_backslashes_since(bytes, 0, scheme_start - 1))
+            .filter(|bs| !bs.is_multiple_of(2));
+        let opened_by_esc_dquote = open_esc_bs.is_some();
         let closer = matching_url_closer(prev_ch);
         let opened_by_dquote = prev_ch == Some('"') && !opened_by_esc_dquote;
         let opened_by_squote = prev_ch == Some('\'');
@@ -779,8 +809,14 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
             .captures_at(input, auth_start)
             .and_then(|nc| nc.name("sc").map(|sc| sc.start()))
             .unwrap_or(bytes.len());
-        let summary =
-            summarize_url_token(input, auth_start, next_scheme_pos, opened_by_dquote, &mut memo);
+        let summary = summarize_url_token(
+            input,
+            auth_start,
+            next_scheme_pos,
+            opened_by_dquote,
+            open_esc_bs,
+            &mut memo,
+        );
         let tok_end = summary.tok_end;
         if summary.any_at_pos.is_none() {
             out.push_str(&input[cursor..tok_end]);
@@ -898,13 +934,22 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
                 }
                 let bs_run = bs_e - i;
                 if bs_e < tok_end && bytes[bs_e] == b'"' {
+                    let is_esc_json_delim = !bs_run.is_multiple_of(2)
+                        && bytes
+                            .get(bs_e + 1)
+                            .is_none_or(|&c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\\' | b'"'));
                     if bs_run.is_multiple_of(2) {
                         if opened_by_dquote || !seen_colon {
                             i = bs_e;
                             break;
                         }
-                    } else if opened_by_esc_dquote
-                        && (!seen_colon || is_pure_port || is_empty_port_after_strict_host)
+                    } else if (opened_by_esc_dquote
+                        && (!seen_colon || is_pure_port || is_empty_port_after_strict_host))
+                        || (is_esc_json_delim
+                            && (cur_host_complete
+                                || last_valid_at.is_some()
+                                || is_pure_port
+                                || is_empty_port_after_strict_host))
                     {
                         break;
                     } else if seen_colon {

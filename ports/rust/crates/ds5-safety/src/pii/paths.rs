@@ -160,6 +160,10 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
         && bytes[2] == b'\\'
         && bytes[3] == b'\\'
         && !prev.is_some_and(|b| b == b'\\')
+        && (json_esc
+            || !prev.is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+            }))
     {
         let mut bs_end = 4usize;
         while bs_end < bytes.len() && bs_end < 16 && bytes[bs_end] == b'\\' {
@@ -581,6 +585,19 @@ fn has_upcoming_dir_sep(s: &str, start: usize, double_bs: bool, json_esc_ctx: bo
             return false;
         }
         let b = bytes[k];
+        if b == b'"' {
+            let mut q = k + 1;
+            while q < limit
+                && !matches!(bytes[q], b'"' | b'\r' | b'\n' | b',' | b';' | b':' | b'=')
+            {
+                q += 1;
+            }
+            if q > k + 1 && q < limit && bytes[q] == b'"' {
+                k = q + 1;
+                continue;
+            }
+            return false;
+        }
         if b == b'\\' {
             if k + 1 < bytes.len() && bytes[k + 1] == b'"' {
                 return false;
@@ -837,7 +854,10 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
                 let bs_run = bs_e - i;
                 if bs_e < bytes.len() && bytes[bs_e] == b'"' {
                     if bs_run % 2 == 1 {
-                        i += bs_run - 1;
+                        let keep_bs = enclosing_escaped_dquote_bs_at(bytes, body_start)
+                            .filter(|&obs| bs_run >= obs && (bs_run - obs).is_multiple_of(obs + 1))
+                            .unwrap_or(1);
+                        i += bs_run - keep_bs;
                     } else {
                         i = bs_e;
                     }
@@ -922,9 +942,26 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
             }
             break;
         }
+        if b == b'"' {
+            if !looks_like_file_with_ext(&s[seg_start..i])
+                && has_upcoming_dir_sep(s, i, double_bs, json_esc_ctx)
+            {
+                let mut q = i + 1;
+                while q < bytes.len()
+                    && !matches!(bytes[q], b'"' | b'\r' | b'\n' | b',' | b';' | b':' | b'=')
+                {
+                    q += 1;
+                }
+                if q > i + 1 && q < bytes.len() && bytes[q] == b'"' {
+                    i = q + 1;
+                    continue;
+                }
+            }
+            break;
+        }
         if matches!(
             b,
-            b'\r' | b'\n' | b'"' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
+            b'\r' | b'\n' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
         ) {
             break;
         }
@@ -1046,6 +1083,40 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
     i
 }
 
+fn enclosing_escaped_dquote_bs_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    let ls = bytes[..pos]
+        .iter()
+        .rposition(|&c| matches!(c, b'\r' | b'\n'))
+        .map_or(0, |p| p + 1);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut bs_run = 0usize;
+    let mut k = ls;
+    while k < pos {
+        if bytes[k] == b'\\' {
+            bs_run += 1;
+        } else {
+            if bytes[k] == b'"' {
+                if bs_run.is_multiple_of(2) {
+                    if !stack.is_empty() {
+                        stack.clear();
+                    } else {
+                        stack.push(0);
+                    }
+                } else if let Some(idx) = stack
+                    .iter()
+                    .rposition(|&t_bs| t_bs > 0 && bs_run >= t_bs && (bs_run - t_bs).is_multiple_of(t_bs + 1))
+                {
+                    stack.truncate(idx);
+                } else {
+                    stack.push(bs_run);
+                }
+            }
+            bs_run = 0;
+        }
+        k += 1;
+    }
+    stack.last().copied().filter(|&b| b > 0)
+}
 /// Match a local path starting right at `input[pos..]` and return its scanned end byte offset.
 pub(super) fn match_local_path_end(input: &str, pos: usize) -> Option<usize> {
     let (body_start, double_bs) = match_path_prefix(input, pos)?;
@@ -1085,8 +1156,17 @@ pub(super) fn scrub_local_paths(input: &str) -> String {
                     if bytes[end_q] == quote {
                         let close_bs = preceding_backslashes(&bytes[i + 1..], end_q - (i + 1));
                         if open_is_escaped {
-                            if !close_bs.is_multiple_of(2) && close_bs >= open_bs {
-                                break;
+                            let step = open_bs + 1;
+                            if close_bs >= open_bs && (close_bs - open_bs).is_multiple_of(step) {
+                                let after_close = bytes.get(end_q + 1).copied();
+                                if after_close.is_none_or(|c| {
+                                    matches!(
+                                        c,
+                                        b',' | b'}' | b']' | b')' | b';' | b' ' | b'\t' | b'\r' | b'\n' | b'\\' | b'"'
+                                    )
+                                }) {
+                                    break;
+                                }
                             }
                             end_q += 1;
                             continue;

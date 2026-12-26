@@ -7,6 +7,10 @@ use super::obf::strip_ansi_preserving_boundaries;
 
 const MAX_POLICY_KEY_BYTES: usize = 524_288;
 
+pub(super) fn is_oversized_policy_key(key: &str) -> bool {
+    key.trim().len() > MAX_POLICY_KEY_BYTES
+}
+
 fn decode_hex_escape(b: &[u8], kind_pos: usize) -> Option<(char, usize)> {
     let (hs, he) = match b.get(kind_pos) {
         Some(b'u') if kind_pos + 5 <= b.len() => (kind_pos + 1, kind_pos + 5),
@@ -81,9 +85,30 @@ pub(super) fn normalize_policy_key(raw: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(raw);
     }
-    // Unescape key escapes FIRST so escaped ZWSP/ANSI (`"pass\u200bword"`) are stripped below (`SEC-006`).
+    // Unescape key escapes FIRST so escaped ZWSP/ANSI (`"pass\u200bword"`) are stripped below,
+    // mapping line breaks (`\r`, `\n`, NEL, LS, PS) to spaces beforehand so `strip_ansi_preserving_boundaries`
+    // never deletes standalone CR separators inside keys like `"mac\rprops"` (`SEC-006`).
     let decoded = unescape_key_escapes(raw);
-    let cleaned = strip_ansi_preserving_boundaries(&decoded);
+    let line_sep_norm: Cow<'_, str> = if decoded
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        Cow::Owned(
+            decoded
+                .chars()
+                .map(|c| {
+                    if matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        decoded
+    };
+    let cleaned = strip_ansi_preserving_boundaries(&line_sep_norm);
     let trimmed = cleaned.trim();
     let chars: Vec<char> = trimmed.chars().collect();
     let mut out = String::with_capacity(trimmed.len() + 8);

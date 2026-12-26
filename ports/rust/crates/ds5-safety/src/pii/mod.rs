@@ -295,9 +295,75 @@ fn scrub_pii_with_rules(input: &str, env_rules: &EnvIdentityRules) -> String {
     s
 }
 
+const MAX_NESTED_JSON_STRING_UNWIND_DEPTH: usize = 6;
+const MAX_NESTED_JSON_STRING_PARSE_BYTES: usize = 262_144;
+
+/// When a JSON string value itself embeds a valid serialized JSON object or array
+/// (e.g. `{"outer": "{\"a_url\":\"https://alice:pw@example.com\",\"sib\":\"keep\"}"}`),
+/// decode -> structurally scrub via `scrub_json_rec` -> re-serialize so arbitrary multi-level
+/// JSON-in-JSON payloads preserve 100% RFC 8259 syntax and sibling fields (`SEC-007/008/009`).
+fn try_scrub_embedded_json_text(
+    s: &str,
+    unwind_depth: usize,
+    budget: &mut usize,
+    env_rules: &EnvIdentityRules,
+) -> Option<String> {
+    if unwind_depth >= MAX_NESTED_JSON_STRING_UNWIND_DEPTH
+        || *budget == 0
+        || s.len() < 2
+        || s.len() > MAX_NESTED_JSON_STRING_PARSE_BYTES
+    {
+        return None;
+    }
+    let trimmed = s.trim_ascii();
+    let looks_json_container = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if !looks_json_container {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let scrubbed = scrub_json_rec_inner(&parsed, 0, unwind_depth + 1, budget, env_rules);
+    serde_json::to_string(&scrubbed).ok()
+}
+
+fn scrub_string_leaf(
+    s: &str,
+    unwind_depth: usize,
+    budget: &mut usize,
+    env_rules: &EnvIdentityRules,
+) -> String {
+    if let Some(unwound) = try_scrub_embedded_json_text(s, unwind_depth, budget, env_rules) {
+        return unwound;
+    }
+    scrub_pii_with_rules(s, env_rules)
+}
+
+fn contains_embedded_json_container(s: &str) -> bool {
+    s.contains(r#"{\""#) || s.contains(r#"[\""#)
+}
+
 /// Scrub all local paths, usernames, hostnames, emails, MACs, hardware IDs, IPs, and secrets.
 pub fn scrub_pii(input: &str) -> String {
     let env_rules = EnvIdentityRules::cached();
+    // If `input` is a valid JSON container containing an embedded serialized JSON object/array
+    // (`{\"...` or `[\"...`), structurally unwind those nested JSON string blobs before running
+    // flat-text scrubbing so multi-level quote parity and sibling non-PII JSON fields stay 100%
+    // intact while preserving raw single-level JSON escape representation (`SEC-007/008/009`).
+    if input.len() <= MAX_NESTED_JSON_STRING_PARSE_BYTES && contains_embedded_json_container(input) {
+        let trimmed = input.trim_ascii();
+        if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            let mut budget = MAX_SCRUB_NODES;
+            let scrubbed = scrub_json_rec_inner(&parsed, 0, 1, &mut budget, &env_rules);
+            if budget > 0
+                && let Ok(serialized) = serde_json::to_string(&scrubbed)
+            {
+                return serialized;
+            }
+        }
+    }
     scrub_pii_with_rules(input, &env_rules)
 }
 
@@ -306,9 +372,10 @@ pub fn sanitize_audio_error(input: &str) -> String {
     scrub_pii(input)
 }
 
-fn scrub_json_rec(
+fn scrub_json_rec_inner(
     val: &Value,
     depth: usize,
+    unwind_depth: usize,
     budget: &mut usize,
     env_rules: &EnvIdentityRules,
 ) -> Value {
@@ -318,7 +385,7 @@ fn scrub_json_rec(
     *budget = budget.saturating_sub(1);
     match val {
         Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
-        Value::String(s) => Value::String(scrub_pii_with_rules(s, env_rules)),
+        Value::String(s) => Value::String(scrub_string_leaf(s, unwind_depth, budget, env_rules)),
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len().min((*budget).min(256) + 1));
             for item in items {
@@ -326,7 +393,13 @@ fn scrub_json_rec(
                     out.push(Value::String("<truncated>".to_string()));
                     break;
                 }
-                out.push(scrub_json_rec(item, depth + 1, budget, env_rules));
+                out.push(scrub_json_rec_inner(
+                    item,
+                    depth + 1,
+                    unwind_depth,
+                    budget,
+                    env_rules,
+                ));
             }
             Value::Array(out)
         }
@@ -340,12 +413,12 @@ fn scrub_json_rec(
                     );
                     break;
                 }
-                let clean_k = scrub_pii_with_rules(k, env_rules);
+                let clean_k = scrub_string_leaf(k, unwind_depth, budget, env_rules);
                 let clean_v = if is_sensitive_json_key(k) || is_sensitive_json_key(&clean_k) {
                     *budget = budget.saturating_sub(1);
                     Value::String("<redacted>".to_string())
                 } else {
-                    scrub_json_rec(v, depth + 1, budget, env_rules)
+                    scrub_json_rec_inner(v, depth + 1, unwind_depth, budget, env_rules)
                 };
                 out.insert(clean_k, clean_v);
             }
@@ -357,5 +430,5 @@ fn scrub_json_rec(
 pub fn scrub_json_value(value: &Value) -> Value {
     let env_rules = EnvIdentityRules::cached();
     let mut budget = MAX_SCRUB_NODES;
-    scrub_json_rec(value, 0, &mut budget, &env_rules)
+    scrub_json_rec_inner(value, 0, 0, &mut budget, &env_rules)
 }

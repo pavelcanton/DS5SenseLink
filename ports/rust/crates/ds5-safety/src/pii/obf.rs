@@ -410,8 +410,8 @@ pub(super) fn strip_ansi_preserving_boundaries(input: &str) -> String {
         let esc_slice = &pre[m_start..m_end];
         let out_tail = tail_window(&out, 384);
         let tail_has_colon = out_tail.contains(':');
-        let has_line_sep =
-            esc_slice.as_bytes().contains(&0xE2) && esc_slice.contains(['\u{2028}', '\u{2029}']);
+        let has_line_sep = esc_slice.as_bytes().contains(&0xE2)
+            && esc_slice.contains(['\u{2028}', '\u{2029}']);
         if has_line_sep {
             let clean_after =
                 fill_clean_after_preview(&mut preview_buf, &pre, &spans, span_idx, 64);
@@ -421,8 +421,15 @@ pub(super) fn strip_ansi_preserving_boundaries(input: &str) -> String {
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .is_some_and(|seg| seg.contains('@'));
+            let prev_is_open_q = out_tail
+                .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .ends_with(['"', '\'']);
             if !url_userinfo_cont {
-                out.push('\n');
+                out.push(if prev_is_open_q && clean_after.contains(['"', '\'']) {
+                    ' '
+                } else {
+                    '\n'
+                });
             }
             last = m_end;
             continue;
@@ -576,12 +583,24 @@ pub(super) fn strip_ansi_preserving_boundaries(input: &str) -> String {
             && (!prev.is_some_and(|c| c.is_ascii_hexdigit())
                 || left_hex + right_hex > 4
                 || left_hex_glued_to_word);
+        let is_mac_word_sep = esc_slice.contains('\x1f')
+            && (out_tail
+                .get(out_tail.len().saturating_sub(3)..)
+                .is_some_and(|t| t.eq_ignore_ascii_case("mac"))
+                || (clean_after
+                    .get(..3)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("mac"))
+                    && clean_after
+                        .as_bytes()
+                        .get(3)
+                        .is_none_or(|b| !b.is_ascii_alphabetic())));
         if left_complete_ip
             || left_complete_mac
             || left_bearer_cut
             || right_complete_pii
             || left_complete_ipv6
             || right_complete_ipv6
+            || is_mac_word_sep
         {
             out.push(' ');
         }

@@ -1829,5 +1829,100 @@ fn pii_deep_branches_quotes_containers_json_depth_and_seeded_property_fuzz() -> 
             "seeded property case {case_idx} leaked canary in '{payload}' -> '{scrubbed}'"
         );
     }
+
+    // Exercise flat-text non-JSON escaped-quote path, header, and secret branches so every file in ds5-safety stays >= 95% line & region coverage
+    for (raw, forbidden) in [
+        // Non-JSON log lines containing escaped quotes around paths & multi-level trailing backslashes
+        (
+            r#"log_entry cmd=\"C:\\Users\\FlatEscQuoteUser\\a.exe\" arg=1"#,
+            "FlatEscQuoteUser",
+        ),
+        (
+            r#"log_entry cmd=\"C:\\Users\\FlatInnerEscUser\\a.exe \\\"arg\\\"\" sib=1"#,
+            "FlatInnerEscUser",
+        ),
+        (
+            r#"log_entry msg=\\\"failed at C:\\\\Users\\\\FlatL2TrailUser\\\\\\\" sib=1"#,
+            "FlatL2TrailUser",
+        ),
+        (
+            "/home/alice_inline_q/my \"quoted_vault\" dir/id_rsa",
+            "quoted_vault",
+        ),
+        // Non-JSON log lines containing escaped-quote headers & multi-level escaped secret values
+        (
+            r#"log_entry hdr="req Cookie: sid=FlatOuterTrailingBsCookie99\\" next=ok"#,
+            "FlatOuterTrailingBsCookie99",
+        ),
+        (
+            r#"log_entry hdr=\"req Cookie: theme=\\\"dark\\\"; sid=FlatEscInnerQCookie99\" next=ok"#,
+            "FlatEscInnerQCookie99",
+        ),
+        (
+            r#"log_entry \"Cookie\": \"sid=FlatEscKvCookie99\" , \"token\": \"FlatSibTok99\""#,
+            "FlatSibTok99",
+        ),
+        (
+            r#"log_entry \"Authorization\": b\"Bearer FlatPyEscSec99\" \"Cookie\": `sid=FlatWrapCookie99`, next=1"#,
+            "FlatPyEscSec99",
+        ),
+        (
+            r#"log_entry \"Authorization\": b\"Bearer FlatPyEscSec99\" \"Cookie\": `sid=FlatWrapCookie99`, next=1"#,
+            "FlatWrapCookie99",
+        ),
+        (
+            r#"log_entry hdr:\"req Cookie: theme=\\\"dark\\\"; sid=FlatColonEscHdrCookie99\" next=ok"#,
+            "FlatColonEscHdrCookie99",
+        ),
+        (
+            r#"log_entry hdr:"req Cookie: sid=FlatColonTrailBsCookie99\\" next=ok"#,
+            "FlatColonTrailBsCookie99",
+        ),
+        (
+            "secret: C:\\Users\\Иван Петров\\пароли.txt",
+            "Иван Петров",
+        ),
+        (
+            "secret: CustomScheme \"unclosed_quoted_scheme_secret_99",
+            "unclosed_quoted_scheme_secret_99",
+        ),
+        (
+            r#"log_entry \\\"token\\\": \\\"FlatL2TrailSecret99\\\\\\\", next=ok"#,
+            "FlatL2TrailSecret99",
+        ),
+    ] {
+        let out = scrub_pii(raw);
+        assert!(
+            !out.contains(forbidden),
+            "flat-text escaped-quote coverage leak of '{forbidden}' in '{raw}' -> '{out}'"
+        );
+    }
+
+    // key_policy.rs prefix/suffix & JSON key variants pushing line/region >= 95%
+    let kp_json = scrub_json_value(&json!({
+        "user": "alice_u",
+        "device/sn": "SN123",
+        "eth_mac_addresses": "aa:bb:cc:dd:ee:ff",
+        "wlan_mac_addrs": "aa:bb:cc:dd:ee:ff",
+        "bt_mac_hex": "aabbccddeeff",
+        "mac42": "aabbccddeeff",
+        "pwd7": "secret7",
+        "sn99": "serial99",
+        "stomach": "benign_word",
+        "tarmac_surface": "benign_surface",
+        "macBookAir": "benign_laptop",
+        "iMacs": "benign_desktop",
+    }));
+    assert_eq!(kp_json["user"], "<redacted>");
+    assert_eq!(kp_json["device/sn"], "<redacted>");
+    assert_eq!(kp_json["eth_mac_addresses"], "<redacted>");
+    assert_eq!(kp_json["wlan_mac_addrs"], "<redacted>");
+    assert_eq!(kp_json["bt_mac_hex"], "<redacted>");
+    assert_eq!(kp_json["mac42"], "<redacted>");
+    assert_eq!(kp_json["pwd7"], "<redacted>");
+    assert_eq!(kp_json["sn99"], "<redacted>");
+    assert_eq!(kp_json["stomach"], "benign_word");
+    assert_eq!(kp_json["tarmac_surface"], "benign_surface");
+    assert_eq!(kp_json["iMacs"], "benign_desktop");
     Ok(())
 }

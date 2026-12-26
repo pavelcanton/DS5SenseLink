@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::key_policy::{is_sensitive_key_name, is_sensitive_norm_key, normalize_policy_key};
+use super::key_policy::{is_oversized_policy_key, is_sensitive_key_name, normalize_policy_key};
 use super::obf::JSON_WS_OR_DELIM_U_ESC;
 use super::paths::match_local_path_end;
 use super::secrets_scan::{
@@ -650,10 +650,11 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
         let is_escaped_json = km.is_escaped_json;
         let is_quoted_json = km.is_quoted_json;
         let outer_sep_is_colon = km.sep_char == b':';
-        let low_key = normalize_policy_key(key_str);
-        if !is_sensitive_norm_key(&low_key) {
-            continue;
-        }
+        let low_key = if is_oversized_policy_key(key_str) {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            normalize_policy_key(key_str)
+        };
         let mut val_start = km.val_start;
         if val_start >= bytes.len() {
             out.push_str(&input[cursor..]);
