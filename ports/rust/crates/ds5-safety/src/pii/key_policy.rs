@@ -1,56 +1,63 @@
-//! Sensitive key unescaping, camelCase/punctuation policy normalization, and MAC/secret/JSON key classification.
+//! Sensitive key unescaping, camelCase/punctuation policy normalization, whole-token Apple
+//! product filtering, fail-closed >512 KiB key handling, and MAC/secret/JSON key classification.
+
+use std::borrow::Cow;
 
 use super::obf::strip_ansi_preserving_boundaries;
 
-/// Decode `\uXXXX`, `\\uXXXX`, `\UXXXXXXXX`, `\xXX`, `\/`, `\t`, `\\` inside quoted JSON/Python keys.
-pub(super) fn unescape_key_escapes(raw: &str) -> String {
+const MAX_POLICY_KEY_BYTES: usize = 524_288;
+
+fn decode_hex_escape(b: &[u8], kind_pos: usize) -> Option<(char, usize)> {
+    let (hs, he) = match b.get(kind_pos) {
+        Some(b'u') if kind_pos + 5 <= b.len() => (kind_pos + 1, kind_pos + 5),
+        Some(b'U') if kind_pos + 9 <= b.len() => (kind_pos + 1, kind_pos + 9),
+        Some(b'x') if kind_pos + 3 <= b.len() => (kind_pos + 1, kind_pos + 3),
+        _ => return None,
+    };
+    let hex_str = std::str::from_utf8(&b[hs..he]).ok()?;
+    let code = u32::from_str_radix(hex_str, 16).ok()?;
+    let ch = char::from_u32(code)?;
+    Some((ch, he))
+}
+
+/// Decode `\uXXXX`, `\\uXXXX`, `\UXXXXXXXX`, `\xXX`, `\/`, `\t`, `\n`, `\r`, `\"`, `\'`, `\\` inside keys.
+pub(super) fn unescape_key_escapes(raw: &str) -> Cow<'_, str> {
     if !raw.contains('\\') {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
     let b = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
     while i < b.len() {
         if b[i] == b'\\' && i + 1 < b.len() {
-            let (base, dbl) = if b[i + 1] == b'\\' && i + 2 < b.len() {
-                (i + 2, true)
-            } else {
-                (i + 1, false)
-            };
-            let hex_spec = match b.get(base) {
-                Some(b'u') if base + 5 <= b.len() => Some((base + 1, base + 5)),
-                Some(b'U') if base + 9 <= b.len() => Some((base + 1, base + 9)),
-                Some(b'x') if base + 3 <= b.len() => Some((base + 1, base + 3)),
-                _ => None,
-            };
-            if let Some((hs, he)) = hex_spec
-                && let Ok(hex_str) = std::str::from_utf8(&b[hs..he])
-                && let Ok(code) = u32::from_str_radix(hex_str, 16)
-                && let Some(ch) = char::from_u32(code)
+            // Double-encoded hex escape inside nested JSON string (`\\u0073ecret`)
+            if b[i + 1] == b'\\'
+                && matches!(b.get(i + 2), Some(b'u' | b'U' | b'x'))
+                && let Some((ch, next_i)) = decode_hex_escape(b, i + 2)
             {
                 out.push(ch);
-                i = he;
+                i = next_i;
                 continue;
             }
-            if !dbl {
-                match b[i + 1] {
-                    b'/' => {
-                        out.push('/');
-                        i += 2;
-                        continue;
-                    }
-                    b't' => {
-                        out.push('\t');
-                        i += 2;
-                        continue;
-                    }
-                    b'\\' => {
-                        out.push('\\');
-                        i += 2;
-                        continue;
-                    }
-                    _ => {}
-                }
+            if let Some((ch, next_i)) = decode_hex_escape(b, i + 1) {
+                out.push(ch);
+                i = next_i;
+                continue;
+            }
+            let mapped = match b[i + 1] {
+                b'\\' => Some('\\'),
+                b'/' => Some('/'),
+                b't' => Some('\t'),
+                b'n' => Some('\n'),
+                b'r' => Some('\r'),
+                b'"' => Some('"'),
+                b'\'' => Some('\''),
+                _ => None,
+            };
+            if let Some(ch) = mapped {
+                out.push(ch);
+                i += 2;
+                continue;
             }
         }
         if let Some(ch) = raw[i..].chars().next() {
@@ -60,10 +67,10 @@ pub(super) fn unescape_key_escapes(raw: &str) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-pub(super) fn normalize_policy_key(raw: &str) -> String {
+pub(super) fn normalize_policy_key(raw: &str) -> Cow<'_, str> {
     if !raw.is_empty()
         && !raw.starts_with('_')
         && !raw.ends_with('_')
@@ -72,11 +79,12 @@ pub(super) fn normalize_policy_key(raw: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
     {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
-    let cleaned = strip_ansi_preserving_boundaries(raw);
-    let decoded = unescape_key_escapes(&cleaned);
-    let trimmed = decoded.trim();
+    // Unescape key escapes FIRST so escaped ZWSP/ANSI (`"pass\u200bword"`) are stripped below (`SEC-006`).
+    let decoded = unescape_key_escapes(raw);
+    let cleaned = strip_ansi_preserving_boundaries(&decoded);
+    let trimmed = cleaned.trim();
     let chars: Vec<char> = trimmed.chars().collect();
     let mut out = String::with_capacity(trimmed.len() + 8);
     for (idx, &ch) in chars.iter().enumerate() {
@@ -92,9 +100,8 @@ pub(super) fn normalize_policy_key(raw: &str) -> String {
         }
         match ch {
             '/' | '\\' => out.push('/'),
-            '-' | ' ' | '.' | '\t' | ':' | '"' | '\'' | '[' | ']' | '(' | ')' | '$' => {
-                out.push('_')
-            }
+            '-' | ' ' | '.' | '\t' | '\n' | '\r' | ':' | '"' | '\'' | '[' | ']' | '(' | ')'
+            | '$' => out.push('_'),
             _ => out.push(ch.to_ascii_lowercase()),
         }
     }
@@ -111,12 +118,21 @@ pub(super) fn normalize_policy_key(raw: &str) -> String {
             last_us = false;
         }
     }
-    collapsed
-        .replace("_/_", "/")
-        .replace("_/", "/")
-        .replace("/_", "/")
-        .trim_matches('_')
-        .to_string()
+    Cow::Owned(
+        collapsed
+            .replace("_/_", "/")
+            .replace("_/", "/")
+            .replace("/_", "/")
+            .trim_matches('_')
+            .to_string(),
+    )
+}
+
+fn is_apple_product_token_pair(first: &str, second: &str) -> bool {
+    matches!(
+        (first, second),
+        ("mac", "os" | "book" | "books" | "mini" | "studio" | "pro") | ("i", "mac" | "macs")
+    )
 }
 
 fn is_mac_token(tok: &str) -> bool {
@@ -132,6 +148,9 @@ fn is_mac_token(tok: &str) -> bool {
                 | "macos"
                 | "macbook"
                 | "macbooks"
+                | "macmini"
+                | "macstudio"
+                | "macpro"
                 | "machine"
                 | "machines"
                 | "macro"
@@ -160,6 +179,8 @@ fn is_mac_token(tok: &str) -> bool {
         .or_else(|| stripped_digits.strip_suffix("address"))
         .or_else(|| stripped_digits.strip_suffix("addrs"))
         .or_else(|| stripped_digits.strip_suffix("addr"))
+        .or_else(|| stripped_digits.strip_suffix("id"))
+        .or_else(|| stripped_digits.strip_suffix("hex"))
         .or_else(|| stripped_digits.strip_suffix('s'))
         .unwrap_or(stripped_digits);
     if let Some(prefix) = base.strip_suffix("mac") {
@@ -215,17 +236,15 @@ pub(super) fn is_sensitive_norm_key(norm: &str) -> bool {
     if norm == "s_n" || norm.contains("_s_n") || norm.starts_with("s_n_") || norm.contains("/s_n") {
         return true;
     }
-    let mac_scrubbed = norm
-        .replace("mac_os", "_")
-        .replace("mac_book", "_")
-        .replace("mac_mini", "_")
-        .replace("mac_studio", "_")
-        .replace("mac_pro", "_")
-        .replace("i_mac", "_");
-    for tok in mac_scrubbed.split(['_', '/']) {
-        if tok.is_empty() {
+
+    let tokens: Vec<&str> = norm.split(['_', '/']).filter(|t| !t.is_empty()).collect();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if idx + 1 < tokens.len() && is_apple_product_token_pair(tokens[idx], tokens[idx + 1]) {
+            idx += 2;
             continue;
         }
+        let tok = tokens[idx];
         if let Some(rest) = tok.strip_prefix("pwd").or_else(|| tok.strip_prefix("sn"))
             && rest.len() <= 3
             && rest.bytes().all(|b| b.is_ascii_digit())
@@ -235,33 +254,39 @@ pub(super) fn is_sensitive_norm_key(norm: &str) -> bool {
         if is_mac_token(tok) {
             return true;
         }
+        idx += 1;
     }
     false
 }
 
 pub(super) fn is_sensitive_key_name(key: &str) -> bool {
     let trimmed = key.trim();
-    if trimmed.is_empty() || trimmed.len() > 524_288 {
+    if trimmed.is_empty() {
         return false;
+    }
+    // Fail CLOSED on oversized keys exceeding the 512 KiB policy cap (`SEC-006`).
+    if trimmed.len() > MAX_POLICY_KEY_BYTES {
+        return true;
     }
     let norm = normalize_policy_key(trimmed);
     is_sensitive_norm_key(&norm)
 }
 
 pub(super) fn is_sensitive_json_key(key: &str) -> bool {
-    if is_sensitive_key_name(key) {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.len() > MAX_POLICY_KEY_BYTES {
         return true;
     }
-    let norm = normalize_policy_key(key);
-    let leaf = if norm == "s/n" || norm.ends_with("/s/n") {
-        "s/n"
-    } else {
-        norm.rsplit('/').next().unwrap_or(&norm).trim_matches('_')
-    };
-    if matches!(
-        norm.as_str(),
-        "user" | "pass" | "pwd" | "sn" | "s/n" | "s_n"
-    ) || matches!(leaf, "user" | "pass" | "pwd" | "sn" | "s/n" | "s_n")
+    let norm = normalize_policy_key(trimmed);
+    if is_sensitive_norm_key(&norm) {
+        return true;
+    }
+    let leaf = norm.rsplit('/').next().unwrap_or(&norm).trim_matches('_');
+    if matches!(norm.as_ref(), "user" | "pass" | "pwd" | "sn")
+        || matches!(leaf, "user" | "pass" | "pwd" | "sn")
     {
         return true;
     }

@@ -106,8 +106,8 @@ pub fn compute_desk_stillness_tare(
     }
     let total_n = samples_dps.len() as f64;
     let mut max_sd = 0.0f64;
-    for axis in 0..3 {
-        let var = m2[axis] / total_n;
+    for &m2_val in &m2 {
+        let var = m2_val / total_n;
         if !var.is_finite() || var < 0.0 {
             return Err(ProtocolError::InvalidCalibration(
                 "invalid gyro variance during desk tare",

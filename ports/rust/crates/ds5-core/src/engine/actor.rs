@@ -1739,6 +1739,7 @@ impl EngineActor {
 
         // CONCURRENCY-013: On yield exit, explicitly assert HID AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS (0x08)
         // in the HID output report BEFORE unpausing USB 4ch Live Haptics so speaker routing is muted cleanly.
+        let orig_audio_control = resolved.command.audio_control;
         if exited_yield && haptics_status.running {
             resolved.command.audio_control = Some(AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS);
         }
@@ -1783,6 +1784,9 @@ impl EngineActor {
                     let mut stored = wire_cmd;
                     if one_shot_rumble_stop {
                         stored.enable_rumble = false;
+                    }
+                    if exited_yield && haptics_status.running {
+                        stored.audio_control = orig_audio_control;
                     }
                     self.last_sent_cmd = Some(stored);
                     self.last_error = None;
@@ -1948,6 +1952,7 @@ impl EngineActor {
     }
 
     fn apply_tare_outcome(&mut self, outcome: TareStepOutcome) {
+        let now_ms = self.now_ms();
         if record_tare_outcome(
             outcome,
             &self.dsu_server,
@@ -1955,7 +1960,7 @@ impl EngineActor {
             &mut self.settings,
             &self.wiretap,
             &mut self.last_error,
-            self.now_ms(),
+            now_ms,
         ) {
             self.persist_settings();
         }

@@ -5,58 +5,62 @@ mod net_tokens;
 mod obf;
 mod paths;
 mod secrets;
+mod secrets_scan;
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
 use self::key_policy::is_sensitive_json_key;
 use self::net_tokens::{scrub_ipv4_tokens, scrub_ipv6_tokens, scrub_url_userinfo};
-use self::obf::strip_ansi_preserving_boundaries;
+use self::obf::{JSON_WS_OR_DELIM_U_ESC, strip_ansi_preserving_boundaries};
 use self::paths::scrub_local_paths;
 use self::secrets::{scrub_bearer_tokens, scrub_secret_kv_and_json};
 
 const MAX_SCRUB_DEPTH: usize = 32;
 const MAX_SCRUB_NODES: usize = 4096;
 
-// Complete or truncated PEM key/certificate blocks (preserves trailing lines after END; scrubs truncated PEM to EOF).
+// Complete or truncated RFC 7468 PEM key/certificate blocks (supports hyphens/dots in labels, SEC-005).
 static PEM_BLOCK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]{2,48}-----(?:.*?-----END [A-Z0-9 ]{2,48}-----|.*)").ok()
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 .#/-]{2,64}-----(?:.*?-----END [A-Z0-9 .#/-]{2,64}-----|.*)",
+    )
+    .ok()
 });
 
 static EMAIL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(\\[nrtfb]|^|[^\p{L}\p{N}._%+-])[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.(?:xn--[A-Za-z0-9-]{2,}|[\p{L}]{2,})",
-    )
+    Regex::new(&format!(
+        r"((?:\\\\)+|\\[nrtfb]|{JSON_WS_OR_DELIM_U_ESC}|^|[^\p{{L}}\p{{N}}._%+\\-])[\p{{L}}\p{{N}}._%+-]+@[\p{{L}}\p{{N}}.-]+\.(?:xn--[A-Za-z0-9-]{{2,}}|[\p{{L}}]{{2,}})"
+    ))
     .ok()
 });
 
 static KNOWN_TOKEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(\\[nrtfb]|\\u00(?:0[0-9A-Fa-f]|1[0-9A-Fa-f]|20)|^|[^A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})\b",
-    )
+    Regex::new(&format!(
+        r"((?:\\\\)+|\\[nrtfb]|{JSON_WS_OR_DELIM_U_ESC}|^|[^A-Za-z0-9_\\-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{{4,}}|sk-[A-Za-z0-9_-]{{6,}})\b"
+    ))
     .ok()
 });
 
 static HEADER_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)((?:\\[nrtfb]|\\u(?:000[0-9a-f]|001[0-9a-f]|0020|0085|00a0|202[89])|^|[\r\n \t;,])(?:proxy-authorization|authorization|set-cookie|cookie)[ \t]*[:=][ \t]*)([^\r\n]+)",
-    )
+    Regex::new(&format!(
+        r"(?i)(((?:\\\\)+|\\[nrtfb]|{JSON_WS_OR_DELIM_U_ESC}|^|[\r\n \t;,])(?:proxy-authorization|authorization|set-cookie|cookie)[ \t]*[:=][ \t]*)([^\r\n]+)"
+    ))
     .ok()
 });
 
 static MAC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(\\[nrtfb]|\\u0020|^|[^0-9A-Fa-f_])(?:[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})\b",
-    )
+    Regex::new(&format!(
+        r"((?:\\\\)+|\\[nrtfb]|{JSON_WS_OR_DELIM_U_ESC}|^|[^0-9A-Fa-f_\\])(?:[0-9A-Fa-f]{{2}}(?:[:-][0-9A-Fa-f]{{2}}){{5}}|(?:[0-9A-Fa-f]{{4}}\.){{2}}[0-9A-Fa-f]{{4}})\b"
+    ))
     .ok()
 });
 
 static HWID_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(\\[nrtfb]|^|[^A-Za-z0-9_])(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|HID|USB|SWD|HDAUDIO)[\\#][^\s,;)'\x22]+",
-    )
+    Regex::new(&format!(
+        r"(?i)((?:\\\\)+|\\[nrtfb]|{JSON_WS_OR_DELIM_U_ESC}|^|[^A-Za-z0-9_\\])(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|HID|USB|SWD|HDAUDIO)[\\#][^\s,;)'\x22]+"
+    ))
     .ok()
 });
 
@@ -71,43 +75,142 @@ fn replace_opt(re: &LazyLock<Option<Regex>>, text: String, rep: &str) -> String 
     }
 }
 
-/// Captured per-call local identity regex set (eliminates repeated env reads & regex compiles in scrub_json_value, PERF-005).
-struct EnvIdentityRules {
-    rules: Vec<(Regex, &'static str)>,
+#[derive(Clone, PartialEq, Eq)]
+struct EnvIdentitySnapshot {
+    userprofile: Option<String>,
+    home: Option<String>,
+    username: Option<String>,
+    computername: Option<String>,
+    userdomain: Option<String>,
 }
 
+impl EnvIdentitySnapshot {
+    fn read_current() -> Self {
+        Self {
+            userprofile: std::env::var("USERPROFILE").ok(),
+            home: std::env::var("HOME").ok(),
+            username: std::env::var("USERNAME").ok(),
+            computername: std::env::var("COMPUTERNAME").ok(),
+            userdomain: std::env::var("USERDOMAIN").ok(),
+        }
+    }
+}
+
+struct CompiledEnvRule {
+    re: Regex,
+    placeholder: &'static str,
+    require_non_alnum_boundary: bool,
+}
+
+/// Cached local OS-environment identity regex set keyed by live environment values (`PERF-002`)
+/// with non-alphanumeric boundary matching so underscore-adjacent `USERNAME` tokens redact (`SEC-005`).
+struct EnvIdentityRules {
+    rules: Vec<CompiledEnvRule>,
+}
+
+type CachedEnvRulesEntry = (EnvIdentitySnapshot, Arc<EnvIdentityRules>);
+
+static ENV_RULES_CACHE: LazyLock<RwLock<Option<CachedEnvRulesEntry>>> =
+    LazyLock::new(|| RwLock::new(None));
+
 impl EnvIdentityRules {
-    fn capture() -> Self {
+    fn build(snap: &EnvIdentitySnapshot) -> Self {
         let mut rules = Vec::new();
-        for var in ["USERPROFILE", "HOME"] {
-            if let Ok(val) = std::env::var(var)
+        let mut seen_paths: Vec<String> = Vec::new();
+        for opt_val in [&snap.userprofile, &snap.home] {
+            if let Some(val) = opt_val
                 && val.len() >= 3
             {
                 for variant in [val.clone(), val.replace('\\', "/")] {
-                    if let Ok(re) = Regex::new(&format!(r"(?i){}", regex::escape(&variant))) {
-                        rules.push((re, "<path>"));
+                    if !seen_paths
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&variant))
+                        && let Ok(re) = Regex::new(&format!(r"(?i){}", regex::escape(&variant)))
+                    {
+                        seen_paths.push(variant);
+                        rules.push(CompiledEnvRule {
+                            re,
+                            placeholder: "<path>",
+                            require_non_alnum_boundary: false,
+                        });
                     }
                 }
             }
         }
-        for (var, placeholder) in [
-            ("USERNAME", "<user>"),
-            ("COMPUTERNAME", "<host>"),
-            ("USERDOMAIN", "<host>"),
+        let mut seen_names: Vec<(String, &'static str)> = Vec::new();
+        for (opt_val, placeholder) in [
+            (&snap.username, "<user>"),
+            (&snap.computername, "<host>"),
+            (&snap.userdomain, "<host>"),
         ] {
-            if let Ok(val) = std::env::var(var)
+            if let Some(val) = opt_val
                 && val.len() >= 3
-                && let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&val)))
+                && !seen_names
+                    .iter()
+                    .any(|(s, _)| s.eq_ignore_ascii_case(val))
+                && let Ok(re) = Regex::new(&format!(r"(?i){}", regex::escape(val)))
             {
-                rules.push((re, placeholder));
+                seen_names.push((val.clone(), placeholder));
+                rules.push(CompiledEnvRule {
+                    re,
+                    placeholder,
+                    require_non_alnum_boundary: true,
+                });
             }
         }
         Self { rules }
     }
 
+    fn cached() -> Arc<Self> {
+        let snap = EnvIdentitySnapshot::read_current();
+        {
+            let guard = ENV_RULES_CACHE
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some((cached_snap, rules)) = guard.as_ref()
+                && *cached_snap == snap
+            {
+                return Arc::clone(rules);
+            }
+        }
+        let built = Arc::new(Self::build(&snap));
+        let mut wguard = ENV_RULES_CACHE
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *wguard = Some((snap, Arc::clone(&built)));
+        built
+    }
+
     fn apply(&self, mut text: String) -> String {
-        for (re, placeholder) in &self.rules {
-            text = re.replace_all(&text, *placeholder).into_owned();
+        for rule in &self.rules {
+            if !rule.require_non_alnum_boundary {
+                text = rule.re.replace_all(&text, rule.placeholder).into_owned();
+                continue;
+            }
+            if !rule.re.is_match(&text) {
+                continue;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0usize;
+            for m in rule.re.find_iter(&text) {
+                let prev_alnum = text[..m.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+                let next_alnum = text[m.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+                if !prev_alnum && !next_alnum {
+                    out.push_str(&text[last..m.start()]);
+                    out.push_str(rule.placeholder);
+                    last = m.end();
+                }
+            }
+            if last > 0 {
+                out.push_str(&text[last..]);
+                text = out;
+            }
         }
         text
     }
@@ -119,7 +222,7 @@ fn scrub_unredacted_headers(text: String) -> String {
     };
     re.replace_all(&text, |caps: &regex::Captures<'_>| {
         let prefix = caps.get(1).map_or("", |m| m.as_str());
-        let val = caps.get(2).map_or("", |m| m.as_str());
+        let val = caps.get(3).map_or("", |m| m.as_str());
         let rest = val
             .strip_prefix("<redacted>")
             .or_else(|| val.strip_prefix("[REDACTED]"));
@@ -131,6 +234,11 @@ fn scrub_unredacted_headers(text: String) -> String {
                     && tail
                         .as_bytes()
                         .get(1)
+                        .is_none_or(|&b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t')))
+                || (tail.starts_with(r#"\""#)
+                    && tail
+                        .as_bytes()
+                        .get(2)
                         .is_none_or(|&b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t'))))
         {
             return format!("{prefix}{val}");
@@ -142,25 +250,50 @@ fn scrub_unredacted_headers(text: String) -> String {
 
 fn scrub_pii_with_rules(input: &str, env_rules: &EnvIdentityRules) -> String {
     let mut s = strip_ansi_preserving_boundaries(input);
-    s = replace_opt(&PEM_BLOCK_RE, s, "<redacted>");
-    s = scrub_url_userinfo(&s);
-    s = replace_opt(&KNOWN_TOKEN_RE, s, "$1<redacted>");
-    s = replace_opt(&WASAPI_ID_RE, s, "<audio-endpoint>");
-    s = replace_opt(&HWID_RE, s, "$1<hwid>");
-    s = scrub_bearer_tokens(&s);
-    s = scrub_secret_kv_and_json(&s);
-    s = scrub_unredacted_headers(s);
-    s = scrub_local_paths(&s);
-    s = replace_opt(&EMAIL_RE, s, "$1<email>");
-    s = replace_opt(&MAC_RE, s, "$1<mac>");
+    if s.contains("-----") {
+        s = replace_opt(&PEM_BLOCK_RE, s, "<redacted>");
+    }
+    if s.contains(':') {
+        s = scrub_url_userinfo(&s);
+    }
+    if s.contains(['_', '-']) {
+        s = replace_opt(&KNOWN_TOKEN_RE, s, "$1<redacted>");
+    }
+    if s.contains('{') {
+        s = replace_opt(&WASAPI_ID_RE, s, "<audio-endpoint>");
+    }
+    if s.contains(['\\', '#']) {
+        s = replace_opt(&HWID_RE, s, "$1<hwid>");
+    }
+    if s.contains([' ', '\t']) {
+        s = scrub_bearer_tokens(&s);
+    }
+    if s.contains([':', '=', '#']) {
+        s = scrub_secret_kv_and_json(&s);
+        s = scrub_unredacted_headers(s);
+    }
+    if s.contains(['\\', '/']) {
+        s = scrub_local_paths(&s);
+    }
+    if s.contains('@') {
+        s = replace_opt(&EMAIL_RE, s, "$1<email>");
+    }
+    if s.contains([':', '-', '.']) {
+        s = replace_opt(&MAC_RE, s, "$1<mac>");
+    }
     s = env_rules.apply(s);
-    s = scrub_ipv6_tokens(&s);
-    scrub_ipv4_tokens(&s)
+    if s.contains(':') {
+        s = scrub_ipv6_tokens(&s);
+    }
+    if s.contains('.') {
+        s = scrub_ipv4_tokens(&s);
+    }
+    s
 }
 
 /// Scrub all local paths, usernames, hostnames, emails, MACs, hardware IDs, IPs, and secrets.
 pub fn scrub_pii(input: &str) -> String {
-    let env_rules = EnvIdentityRules::capture();
+    let env_rules = EnvIdentityRules::cached();
     scrub_pii_with_rules(input, &env_rules)
 }
 
@@ -182,17 +315,30 @@ fn scrub_json_rec(
     match val {
         Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
         Value::String(s) => Value::String(scrub_pii_with_rules(s, env_rules)),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| scrub_json_rec(item, depth + 1, budget, env_rules))
-                .collect(),
-        ),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len().min((*budget).min(256) + 1));
+            for item in items {
+                if *budget == 0 {
+                    out.push(Value::String("<truncated>".to_string()));
+                    break;
+                }
+                out.push(scrub_json_rec(item, depth + 1, budget, env_rules));
+            }
+            Value::Array(out)
+        }
         Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
+            let mut out = Map::with_capacity(map.len().min((*budget).min(256) + 1));
             for (k, v) in map {
+                if *budget == 0 {
+                    out.insert(
+                        "<truncated>".to_string(),
+                        Value::String("<truncated>".to_string()),
+                    );
+                    break;
+                }
                 let clean_k = scrub_pii_with_rules(k, env_rules);
                 let clean_v = if is_sensitive_json_key(k) || is_sensitive_json_key(&clean_k) {
+                    *budget = budget.saturating_sub(1);
                     Value::String("<redacted>".to_string())
                 } else {
                     scrub_json_rec(v, depth + 1, budget, env_rules)
@@ -205,7 +351,7 @@ fn scrub_json_rec(
 }
 
 pub fn scrub_json_value(value: &Value) -> Value {
-    let env_rules = EnvIdentityRules::capture();
+    let env_rules = EnvIdentityRules::cached();
     let mut budget = MAX_SCRUB_NODES;
     scrub_json_rec(value, 0, &mut budget, &env_rules)
 }

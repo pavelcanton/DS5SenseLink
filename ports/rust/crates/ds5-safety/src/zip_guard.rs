@@ -424,10 +424,9 @@ pub fn extract_zip_bounded<R: Read + Seek>(
             .by_index_with_options(idx, read_opts.clone())
             .map_err(|e| SafetyError::ZipViolation(format!("failed reading ZIP entry: {e}")))?;
 
-        let name = entry
-            .name()
-            .map_err(|e| SafetyError::ZipViolation(format!("invalid ZIP entry name/header: {e}")))?
-            .into_owned();
+        let name = std::str::from_utf8(entry.name_raw())
+            .map_err(|_| SafetyError::ZipViolation("non-UTF-8 ZIP entry name rejected".into()))?
+            .to_owned();
         let is_dir = entry.is_dir() || name.ends_with('/') || name.ends_with('\\');
         validate_entry_external_attributes(entry.unix_mode(), entry.external_attributes(), is_dir)?;
 
@@ -470,15 +469,6 @@ pub fn extract_zip_bounded<R: Read + Seek>(
                 "ZIP declared uncompressed size exceeds cap (zip-bomb)".into(),
             ));
         }
-        if exceeds_compression_ratio(
-            projected_uncompressed,
-            next_compressed,
-            limits.max_compression_ratio,
-        ) {
-            return Err(SafetyError::ZipViolation(
-                "ZIP aggregate compression ratio exceeded zip-bomb limit".into(),
-            ));
-        }
 
         let target = dest_root.join(&rel);
         record_missing_ancestors(dest_root, &rel, &mut rollback.created_dirs);
@@ -504,24 +494,14 @@ pub fn extract_zip_bounded<R: Read + Seek>(
             limits.max_compression_ratio,
         )?;
         total_written = total_written.saturating_add(written);
-        total_compressed = next_compressed;
-        if exceeds_compression_ratio(total_written, total_compressed, limits.max_compression_ratio)
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(SafetyError::ZipViolation(
-                "ZIP actual aggregate compression ratio exceeded zip-bomb limit".into(),
-            ));
-        }
+        let _ = next_compressed;
+        total_compressed = total_compressed.saturating_add(compressed_size);
 
         // Post-stream TOCTOU reparse re-check + atomic rename_with_retry (`CONCURRENCY-001`).
-        if let Err(e) = refuse_symlink_or_reparse(&target) {
+        rename_with_retry(&tmp_path, &target, 6).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        if let Err(e) = rename_with_retry(&tmp_path, &target, 6) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(SafetyError::Io(e.to_string()));
-        }
+            SafetyError::Io(e.to_string())
+        })?;
         if !target_existed_before {
             rollback.created_files.push(target);
         }

@@ -17,6 +17,90 @@ fn preceded_by_json_esc(s: &str, pos: usize) -> bool {
         && b[pos - 4..pos].iter().all(u8::is_ascii_hexdigit)
 }
 
+fn preceding_backslashes(b: &[u8], pos: usize) -> usize {
+    let mut k = pos;
+    while k > 0 && b[k - 1] == b'\\' {
+        k -= 1;
+    }
+    pos - k
+}
+
+fn consume_file_uri_sep_unit(b: &[u8], pos: usize) -> Option<usize> {
+    let first = *b.get(pos)?;
+    if first == b'/' {
+        return Some(pos + 1);
+    }
+    if first == b'\\' {
+        if b.get(pos + 1) == Some(&b'/') {
+            return Some(pos + 2);
+        }
+        if pos + 6 <= b.len()
+            && b[pos + 1] == b'u'
+            && b[pos + 2..pos + 6].iter().all(u8::is_ascii_hexdigit)
+            && let Ok(hex_s) = std::str::from_utf8(&b[pos + 2..pos + 6])
+            && matches!(u16::from_str_radix(hex_s, 16), Ok(0x002F | 0x005C))
+        {
+            return Some(pos + 6);
+        }
+        return Some(pos + 1);
+    }
+    None
+}
+
+/// Match `file://`, `file:\/\/`, `file://\`, `file:///C|/`, `file://///host/share/...` (`SEC-007`).
+fn match_file_uri_prefix(tail: &str, pos: usize) -> Option<(usize, bool)> {
+    if !starts_with_ci(tail, "file:") {
+        return None;
+    }
+    let b = tail.as_bytes();
+    let mut idx = 5usize;
+    let mut seps = 0usize;
+    while let Some(next_idx) = consume_file_uri_sep_unit(b, idx) {
+        seps += 1;
+        idx = next_idx;
+    }
+    if seps < 2 || idx >= b.len() {
+        return None;
+    }
+    // Optional Windows drive or legacy RFC 8089 pipe drive (`C:/`, `C|/`, `C:\/`)
+    if idx + 2 < b.len()
+        && b[idx].is_ascii_alphabetic()
+        && matches!(b[idx + 1], b':' | b'|')
+        && let Some(after_drive_sep) = consume_file_uri_sep_unit(b, idx + 2)
+    {
+        return Some((pos + after_drive_sep, false));
+    }
+    if seps >= 3 {
+        if b[idx].is_ascii_whitespace()
+            || matches!(
+                b[idx],
+                b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
+            )
+        {
+            return None;
+        }
+        return Some((pos + idx, false));
+    }
+    // Exactly 2 separators (`file://host/share/...` or `file:\/\/host\/share\/...`)
+    let mut k = idx;
+    let host_lim = b.len().min(idx + 256);
+    while k < host_lim
+        && !b[k].is_ascii_whitespace()
+        && !matches!(
+            b[k],
+            b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
+        )
+    {
+        k += 1;
+    }
+    if k > idx
+        && let Some(after_host_sep) = consume_file_uri_sep_unit(b, k)
+    {
+        return Some((pos + after_host_sep, false));
+    }
+    None
+}
+
 fn consume_optional_volume_guid(s: &str, pos: usize, double_bs: bool) -> usize {
     let tail = &s[pos..];
     if !starts_with_ci(tail, "Volume{") {
@@ -44,6 +128,12 @@ fn consume_optional_volume_guid(s: &str, pos: usize, double_bs: bool) -> usize {
     pos
 }
 
+fn is_valid_posix_or_tilde_prev(prev: Option<u8>) -> bool {
+    prev.is_none_or(|b| {
+        !b.is_ascii_alphanumeric() && !matches!(b, b'/' | b'\\' | b'.' | b'-' | b'_')
+    })
+}
+
 /// Returns `Some((body_start, double_backslash_mode))` when `s[pos..]` starts a local/UNC/NT/env/tilde/POSIX path.
 fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
     if pos >= s.len() || !s.is_char_boundary(pos) {
@@ -58,42 +148,9 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
     };
     let json_esc = preceded_by_json_esc(s, pos);
 
-    // 1. file:// URI pointing to Windows drive, root path, or RFC 8089 UNC host (`file://host/share/...`)
-    if starts_with_ci(tail, "file://") {
-        let after = &tail[7..];
-        let after_b = after.as_bytes();
-        if after_b.len() >= 4
-            && after_b[0] == b'/'
-            && after_b[1].is_ascii_alphabetic()
-            && after_b[2] == b':'
-            && matches!(after_b[3], b'/' | b'\\')
-        {
-            return Some((pos + 11, false));
-        }
-        if after_b.len() >= 3
-            && after_b[0].is_ascii_alphabetic()
-            && after_b[1] == b':'
-            && matches!(after_b[2], b'/' | b'\\')
-        {
-            return Some((pos + 10, false));
-        }
-        if after_b.first() == Some(&b'/') {
-            return Some((pos + 8, false));
-        }
-        let mut k = 0usize;
-        let host_lim = after_b.len().min(256);
-        while k < host_lim
-            && !after_b[k].is_ascii_whitespace()
-            && !matches!(
-                after_b[k],
-                b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*'
-            )
-        {
-            k += 1;
-        }
-        if k > 0 && k < after_b.len() && after_b[k] == b'/' {
-            return Some((pos + 7 + k + 1, false));
-        }
+    // 1. file:// and JSON-escaped file:\/\/ URIs (`SEC-007`)
+    if let Some(res) = match_file_uri_prefix(tail, pos) {
+        return Some(res);
     }
 
     // 2. JSON-escaped / double-encoded extended/UNC prefixes (`\\\\?\\`, `\\\\.\\`, `\\\\host\\`, `\\\\\\\\host\\\\`)
@@ -124,7 +181,7 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
             && !bytes[k].is_ascii_whitespace()
             && !matches!(
                 bytes[k],
-                b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*'
+                b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
             )
         {
             k += 1;
@@ -177,7 +234,7 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
     }
 
     // 4-5. Standard, forward-slash, or mixed-slash UNC path (`\\host\`, `//host/`, `\/host\`, `/\host\`),
-    // guarding against JSON-escaped URLs (`https:\/\/example.com\/api`) and JSON `\uXXXX` escapes (`\\u0073ecret\\`)!
+    // allowing colon-preceded backslash UNC (`target:\\host\share\...`, SEC-007) while guarding URLs (`https://...`).
     let json_escaped_url_slash = bytes.len() >= 4
         && bytes[0] == b'\\'
         && bytes[1] == b'/'
@@ -200,7 +257,7 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
         && matches!(bytes[0], b'\\' | b'/')
         && matches!(bytes[1], b'\\' | b'/')
         && !prev.is_some_and(|b| {
-            b == b':'
+            (bytes[0] == b'/' && b == b':')
                 || (bytes[0] == b'\\' && (b == b'\\' || b == b'/'))
                 || (bytes[0] == b'/' && (b == b'/' || b == b'\\'))
         })
@@ -210,7 +267,7 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
             && !bytes[k].is_ascii_whitespace()
             && !matches!(
                 bytes[k],
-                b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*'
+                b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
             )
         {
             k += 1;
@@ -256,7 +313,19 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
             && !bytes[k].is_ascii_whitespace()
             && !matches!(
                 bytes[k],
-                b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b':' | b'<' | b'>' | b'|' | b'?' | b'*'
+                b'\\'
+                    | b'/'
+                    | b'"'
+                    | b'\''
+                    | b','
+                    | b';'
+                    | b':'
+                    | b'<'
+                    | b'>'
+                    | b'|'
+                    | b'?'
+                    | b'*'
+                    | b'`'
             )
         {
             k += 1;
@@ -289,15 +358,11 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
         }
     }
 
-    // 9. Home tilde path ~/ or ~\ (allowed inside quotes & after JSON escapes)
+    // 9. Home tilde path ~/ or ~\ (expanded preceding delimiters: HTML/Markdown/brace/pipe/semi/backtick, SEC-007)
     if bytes.len() >= 2
         && bytes[0] == b'~'
         && matches!(bytes[1], b'/' | b'\\')
-        && (json_esc
-            || prev.is_none_or(|b| {
-                b.is_ascii_whitespace()
-                    || matches!(b, b'(' | b'[' | b'=' | b',' | b':' | b'"' | b'\'')
-            }))
+        && (json_esc || is_valid_posix_or_tilde_prev(prev))
     {
         if bytes.len() >= 3 && bytes[1] == b'\\' && bytes[2] == b'\\' {
             return Some((pos + 3, true));
@@ -305,14 +370,8 @@ fn match_path_prefix(s: &str, pos: usize) -> Option<(usize, bool)> {
         return Some((pos + 2, false));
     }
 
-    // 10. POSIX user/device paths /Users/, /home/, /Device/, /mnt/<drive>/
-    if bytes.first() == Some(&b'/')
-        && (json_esc
-            || prev.is_none_or(|b| {
-                b.is_ascii_whitespace()
-                    || matches!(b, b'(' | b'[' | b'=' | b',' | b':' | b'"' | b'\'')
-            }))
-    {
+    // 10. POSIX user/device paths /Users/, /home/, /Device/, /mnt/<drive>/ (expanded preceding delimiters, SEC-007)
+    if bytes.first() == Some(&b'/') && (json_esc || is_valid_posix_or_tilde_prev(prev)) {
         for root in ["/Users/", "/home/", "/Device/"] {
             if starts_with_ci(tail, root) {
                 return Some((pos + root.len(), false));
@@ -433,32 +492,116 @@ fn looks_like_file_with_ext(token: &str) -> bool {
         && ext.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// True when `bytes[pos]` is `{` starting an NTFS `{GUID}` or installer brace path token (`{12345678-...}`).
+fn is_path_brace_segment_open(bytes: &[u8], pos: usize) -> bool {
+    if bytes.get(pos) != Some(&b'{') {
+        return false;
+    }
+    let lim = (pos + 68).min(bytes.len());
+    let mut k = pos + 1;
+    while k < lim {
+        if bytes[k] == b'}' {
+            return k > pos + 1;
+        }
+        if !(bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'-' | b'_' | b'.')) {
+            return false;
+        }
+        k += 1;
+    }
+    false
+}
+
+enum JsonPathUEscape {
+    Separator,
+    Printable,
+    Stop,
+}
+
+fn classify_json_path_u_escape(bytes: &[u8], pos: usize) -> Option<JsonPathUEscape> {
+    if pos + 6 > bytes.len()
+        || bytes[pos] != b'\\'
+        || bytes[pos + 1] != b'u'
+        || !bytes[pos + 2..pos + 6].iter().all(u8::is_ascii_hexdigit)
+    {
+        return None;
+    }
+    let hex_s = std::str::from_utf8(&bytes[pos + 2..pos + 6]).ok()?;
+    let code = u16::from_str_radix(hex_s, 16).ok()?;
+    if matches!(code, 0x002F | 0x005C) {
+        return Some(JsonPathUEscape::Separator);
+    }
+    if code <= 0x001F
+        || (0x007F..=0x009F).contains(&code)
+        || matches!(
+            code,
+            0x0022
+                | 0x002A
+                | 0x003A
+                | 0x003B
+                | 0x003C
+                | 0x003E
+                | 0x003F
+                | 0x0060
+                | 0x007C
+                | 0x2028
+                | 0x2029
+        )
+    {
+        return Some(JsonPathUEscape::Stop);
+    }
+    Some(JsonPathUEscape::Printable)
+}
+
 fn has_upcoming_dir_sep(s: &str, start: usize, double_bs: bool, json_esc_ctx: bool) -> bool {
     let bytes = s.as_bytes();
     let mut k = start;
     let limit = (start + 256).min(bytes.len());
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut commas_seen = 0usize;
     while k < limit {
+        if k > start && matches!(bytes[k - 1], b' ' | b'\t') && match_path_prefix(s, k).is_some() {
+            return false;
+        }
         let b = bytes[k];
         if b == b'\\' {
             if k + 1 < bytes.len() && bytes[k + 1] == b'"' {
                 return false;
             }
+            if k + 1 < bytes.len() && bytes[k + 1] == b'/' {
+                return true;
+            }
+            if let Some(esc_kind) = classify_json_path_u_escape(bytes, k) {
+                match esc_kind {
+                    JsonPathUEscape::Separator => return true,
+                    JsonPathUEscape::Stop => return false,
+                    JsonPathUEscape::Printable => {
+                        k += 6;
+                        continue;
+                    }
+                }
+            }
             if k + 1 < bytes.len() && bytes[k + 1] == b'\\' {
-                return double_bs;
+                let mut bs_e = k;
+                while bs_e < bytes.len() && bytes[bs_e] == b'\\' {
+                    bs_e += 1;
+                }
+                if bs_e < bytes.len() && bytes[bs_e] == b'"' {
+                    return false;
+                }
+                return true;
             }
             if (double_bs || json_esc_ctx)
                 && k + 1 < bytes.len()
-                && matches!(bytes[k + 1], b'n' | b'r' | b't')
+                && matches!(bytes[k + 1], b'n' | b'r' | b't' | b'f' | b'b')
             {
                 return false;
             }
             return true;
         }
         if b == b'/' {
-            if k + 1 < bytes.len() && bytes[k + 1] == b'/' {
+            if k > start && bytes[k - 1] == b':' && bytes.get(k + 1) == Some(&b'/') {
                 return false;
             }
             return true;
@@ -486,6 +629,22 @@ fn has_upcoming_dir_sep(s: &str, start: usize, double_bs: bool, json_esc_ctx: bo
                 return false;
             }
             bracket_depth -= 1;
+            k += 1;
+            continue;
+        }
+        if b == b'{' {
+            if is_path_brace_segment_open(bytes, k) {
+                brace_depth += 1;
+                k += 1;
+                continue;
+            }
+            return false;
+        }
+        if b == b'}' {
+            if brace_depth == 0 {
+                return false;
+            }
+            brace_depth -= 1;
             k += 1;
             continue;
         }
@@ -518,13 +677,9 @@ fn has_upcoming_dir_sep(s: &str, start: usize, double_bs: bool, json_esc_ctx: bo
                 | b'|'
                 | b'?'
                 | b'*'
-                | b'{'
-                | b'}'
+                | b'`'
                 | b'='
         ) {
-            return false;
-        }
-        if k > start && matches!(bytes[k - 1], b' ' | b'\t') && match_path_prefix(s, k).is_some() {
             return false;
         }
         let ch_len = s[k..].chars().next().map_or(1, char::len_utf8);
@@ -555,11 +710,13 @@ fn has_upcoming_file_ext(s: &str, start: usize) -> bool {
                     | b'\''
                     | b','
                     | b';'
+                    | b':'
                     | b'<'
                     | b'>'
                     | b'|'
                     | b'?'
                     | b'*'
+                    | b'`'
                     | b'{'
                     | b'}'
                     | b'='
@@ -622,6 +779,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
     let mut i = body_start;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut spaces_in_seg = 0usize;
     let mut seg_start = body_start;
 
@@ -631,24 +789,57 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
             if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
                 break;
             }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                if double_bs {
-                    let mut bs_e = i + 2;
-                    while bs_e < bytes.len() && bytes[bs_e] == b'\\' {
-                        bs_e += 1;
+            if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'/' {
+                    i += 2;
+                }
+                spaces_in_seg = 0;
+                seg_start = i;
+                continue;
+            }
+            if let Some(esc_kind) = classify_json_path_u_escape(bytes, i) {
+                match esc_kind {
+                    JsonPathUEscape::Separator => {
+                        i += 6;
+                        spaces_in_seg = 0;
+                        seg_start = i;
+                        continue;
                     }
-                    i = bs_e;
+                    JsonPathUEscape::Printable => {
+                        i += 6;
+                        continue;
+                    }
+                    JsonPathUEscape::Stop => break,
+                }
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut bs_e = i;
+                while bs_e < bytes.len() && bytes[bs_e] == b'\\' {
+                    bs_e += 1;
+                }
+                let bs_run = bs_e - i;
+                if bs_e < bytes.len() && bytes[bs_e] == b'"' {
+                    if bs_run % 2 == 1 {
+                        i += bs_run - 1;
+                    } else if double_bs {
+                        i = bs_e;
+                    }
+                    break;
+                }
+                if double_bs && bs_run % 2 == 1 && bs_e < bytes.len() && bytes[bs_e] == b'u' {
+                    i += bs_run - 1;
                     spaces_in_seg = 0;
                     seg_start = i;
                     continue;
                 }
-                break;
+                i = bs_e;
+                spaces_in_seg = 0;
+                seg_start = i;
+                continue;
             }
             if i + 1 < bytes.len()
-                && matches!(bytes[i + 1], b'n' | b'r' | b't' | b'u')
-                && (bytes[i + 1] != b'u'
-                    || (i + 6 <= bytes.len()
-                        && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)))
+                && matches!(bytes[i + 1], b'n' | b'r' | b't' | b'f' | b'b')
                 && (double_bs || json_esc_ctx || match_path_prefix(s, i + 2).is_some())
             {
                 break;
@@ -659,12 +850,41 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
             continue;
         }
         if b == b'/' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            if i > body_start && bytes[i - 1] == b':' && bytes.get(i + 1) == Some(&b'/') {
                 break;
             }
-            i += 1;
+            while i < bytes.len() && bytes[i] == b'/' {
+                i += 1;
+            }
             spaces_in_seg = 0;
             seg_start = i;
+            continue;
+        }
+        if b == b':' {
+            // Allow drive colon right after extended `\\?\C:\` prefix; otherwise stop before `: error` / `:port`.
+            if i == body_start + 1
+                && bytes[body_start].is_ascii_alphabetic()
+                && matches!(bytes.get(i + 1), Some(b'\\' | b'/'))
+            {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if b == b'{' {
+            if is_path_brace_segment_open(bytes, i) {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if b == b'}' {
+            if brace_depth == 0 {
+                break;
+            }
+            brace_depth -= 1;
+            i += 1;
             continue;
         }
         if b == b',' {
@@ -688,7 +908,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
         }
         if matches!(
             b,
-            b'\r' | b'\n' | b'"' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'{' | b'}'
+            b'\r' | b'\n' | b'"' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b'`'
         ) {
             break;
         }
@@ -775,6 +995,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
                         | b'|'
                         | b'?'
                         | b'*'
+                        | b'`'
                         | b'{'
                         | b'}'
                 )
@@ -832,6 +1053,8 @@ pub(super) fn scrub_local_paths(input: &str) -> String {
     while i < bytes.len() {
         if matches!(bytes[i], b'"' | b'\'') {
             let quote = bytes[i];
+            let open_bs = preceding_backslashes(bytes, i);
+            let open_is_escaped = !open_bs.is_multiple_of(2);
             let no_close_until = if quote == b'"' {
                 no_close_dquote_until
             } else {
@@ -844,6 +1067,18 @@ pub(super) fn scrub_local_paths(input: &str) -> String {
                 let mut end_q = i + 1;
                 while end_q < bytes.len() && !matches!(bytes[end_q], b'\r' | b'\n') {
                     if bytes[end_q] == quote {
+                        let close_bs = preceding_backslashes(&bytes[i + 1..], end_q - (i + 1));
+                        if open_is_escaped {
+                            if !close_bs.is_multiple_of(2) && close_bs >= open_bs {
+                                break;
+                            }
+                            end_q += 1;
+                            continue;
+                        }
+                        if quote == b'"' && !close_bs.is_multiple_of(2) {
+                            end_q += 1;
+                            continue;
+                        }
                         if quote == b'\'' {
                             let prev_al = input[..end_q]
                                 .chars()
@@ -865,14 +1100,21 @@ pub(super) fn scrub_local_paths(input: &str) -> String {
                 if end_q < bytes.len() && bytes[end_q] == quote {
                     out.push(quote as char);
                     out.push_str("<path>");
+                    if open_is_escaped {
+                        for _ in 0..open_bs {
+                            out.push('\\');
+                        }
+                    }
                     out.push(quote as char);
                     i = end_q + 1;
                     continue;
                 }
-                if quote == b'"' {
-                    no_close_dquote_until = end_q;
-                } else {
-                    no_close_squote_until = end_q;
+                if !open_is_escaped {
+                    if quote == b'"' {
+                        no_close_dquote_until = end_q;
+                    } else {
+                        no_close_squote_until = end_q;
+                    }
                 }
             }
         }

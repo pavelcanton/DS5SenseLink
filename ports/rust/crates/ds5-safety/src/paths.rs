@@ -500,9 +500,8 @@ pub fn rename_with_retry(from: &Path, to: &Path, max_attempts: u32) -> Result<()
 }
 
 /// Remove a regular file with bounded jittered WinError 5/32 retry, verifying full ancestor
-/// symlink/reparse safety first (`SEC-003`, `CONCURRENCY-017`).
+/// symlink/reparse safety before each attempt (`SEC-003`, `CONCURRENCY-017`).
 pub fn remove_file_with_retry(path: &Path, max_attempts: u32) -> Result<(), SafetyError> {
-    refuse_symlink_or_reparse(path)?;
     let attempts = max_attempts.clamp(1, MAX_RETRY_ATTEMPTS);
     let mut attempt = 0u32;
     loop {
@@ -529,11 +528,6 @@ pub fn write_unique_corrupt_backup(original: &Path, bytes: &[u8]) -> Result<Path
         ));
     }
     refuse_symlink_or_reparse(original)?;
-    if let Some(parent) = original.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        refuse_symlink_or_reparse(parent)?;
-    }
     let stem = original
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -573,23 +567,6 @@ pub fn write_unique_corrupt_backup(original: &Path, bytes: &[u8]) -> Result<Path
 /// Snapshot regular file bytes via handle-safe `open_regular_file_no_reparse` with bounded 64 MiB
 /// cap, tolerating concurrent deletion (`None` on `NotFound`, `SEC-003`, `CONCURRENCY-022`).
 pub fn snapshot_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SafetyError> {
-    refuse_symlink_or_reparse(path)?;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(SafetyError::ReparsePointRefused(path.display().to_string()));
-            }
-            if !meta.is_file() {
-                return Err(SafetyError::UnsafePath(format!(
-                    "expected regular file: {}",
-                    path.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(SafetyError::Io(e.to_string())),
-    }
-
     let fh = match open_regular_file_no_reparse(path, 5) {
         Ok(f) => f,
         Err(SafetyError::Io(msg)) if msg.starts_with("file not found:") => return Ok(None),
@@ -601,9 +578,7 @@ pub fn snapshot_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SafetyError
         .read_to_end(&mut buf)
         .map_err(|e| SafetyError::Io(e.to_string()))?;
     if buf.len() > MAX_SNAPSHOT_OR_BACKUP_BYTES {
-        return Err(SafetyError::Io(
-            "regular file snapshot exceeds 64 MiB safety cap".into(),
-        ));
+        return Err(SafetyError::Io("regular file snapshot exceeds 64 MiB safety cap".into()));
     }
     Ok(Some(buf))
 }

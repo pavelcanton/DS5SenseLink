@@ -121,14 +121,6 @@ impl<'de> Deserialize<'de> for StrictJsonValue {
                 Ok(StrictJsonValue(Value::String(v.to_string())))
             }
 
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::String(v)))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::Null))
-            }
-
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
                 Ok(StrictJsonValue(Value::Null))
             }

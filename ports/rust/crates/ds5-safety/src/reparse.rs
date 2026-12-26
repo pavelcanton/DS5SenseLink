@@ -184,9 +184,6 @@ pub fn query_current_user_sid() -> Result<String, SafetyError> {
         // SAFETY: [WAIVER-001] Closing owned `token` handle immediately after `GetTokenInformation`.
         let _ = unsafe { CloseHandle(token) };
         info_res.map_err(|e| SafetyError::Io(format!("GetTokenInformation failed: {e}")))?;
-        if (out_len as usize) < size_of::<TOKEN_USER>() {
-            return Err(SafetyError::Io("truncated TOKEN_USER buffer".into()));
-        }
 
         // SAFETY: [WAIVER-001] `buf` is 8-byte aligned and populated by `GetTokenInformation(TokenUser)`.
         let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
@@ -194,9 +191,6 @@ pub fn query_current_user_sid() -> Result<String, SafetyError> {
         // SAFETY: [WAIVER-001] `user.User.Sid` points into live `buf`; `sid_pwstr` is freed via `LocalFree` below.
         unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr) }
             .map_err(|e| SafetyError::Io(format!("ConvertSidToStringSidW failed: {e}")))?;
-        if sid_pwstr.is_null() {
-            return Err(SafetyError::Io("ConvertSidToStringSidW returned null".into()));
-        }
         // SAFETY: [WAIVER-001] `sid_pwstr` is valid NUL-terminated UTF-16 allocated by `ConvertSidToStringSidW`.
         let sid_res = unsafe { sid_pwstr.to_string() }
             .map_err(|e| SafetyError::Io(format!("invalid UTF-16 user SID: {e}")));
@@ -204,8 +198,7 @@ pub fn query_current_user_sid() -> Result<String, SafetyError> {
         let _ = unsafe { LocalFree(Some(HLOCAL(sid_pwstr.0.cast()))) };
 
         let sid = sid_res?;
-        if !sid.starts_with("S-1-") || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
+        if !sid.starts_with("S-1-") || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(SafetyError::Io("malformed TokenUser SID format".into()));
         }
         Ok(sid)
@@ -321,9 +314,7 @@ pub fn harden_directory_owner_only_acl(dir: &Path) -> Result<(), SafetyError> {
         if got_dacl.is_err() || !dacl_present.as_bool() || dacl_ptr.is_null() {
             // SAFETY: [WAIVER-001] Freeing `sd.0` allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` once.
             let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-            return Err(SafetyError::Io(
-                "owner-only security descriptor missing DACL".into(),
-            ));
+            return Err(SafetyError::Io("owner-only security descriptor missing DACL".into()));
         }
 
         // Open with `FILE_FLAG_OPEN_REPARSE_POINT` so final-component symlinks/junctions are NOT dereferenced.
@@ -345,12 +336,9 @@ pub fn harden_directory_owner_only_acl(dir: &Path) -> Result<(), SafetyError> {
                 let mut info = BY_HANDLE_FILE_INFORMATION::default();
                 // SAFETY: [WAIVER-001] `h` is a valid open handle and `info` is writable stack memory.
                 let info_ok = unsafe { GetFileInformationByHandle(h, &mut info) }.is_ok();
-                if !info_ok {
-                    non_dir_err = Some(SafetyError::Io(
-                        "GetFileInformationByHandle failed during DACL hardening".into(),
-                    ));
-                    WIN32_ERROR(0)
-                } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY_U32) == 0 {
+                let res = if !info_ok
+                    || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY_U32) == 0
+                {
                     non_dir_err = Some(SafetyError::UnsafePath(format!(
                         "refusing to harden non-directory target: {}",
                         dir.display()
@@ -359,9 +347,7 @@ pub fn harden_directory_owner_only_acl(dir: &Path) -> Result<(), SafetyError> {
                 } else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0
                     && is_symlink_or_reparse_point(dir)
                 {
-                    non_dir_err = Some(SafetyError::ReparsePointRefused(
-                        dir.display().to_string(),
-                    ));
+                    non_dir_err = Some(SafetyError::ReparsePointRefused(dir.display().to_string()));
                     WIN32_ERROR(0)
                 } else {
                     // SAFETY: [WAIVER-001] `h` is a verified directory handle with `WRITE_DAC`, and `dacl_ptr` lives inside `sd`.
@@ -376,24 +362,13 @@ pub fn harden_directory_owner_only_acl(dir: &Path) -> Result<(), SafetyError> {
                             None,
                         )
                     }
-                }
-                // Close `h` unconditionally regardless of branch above.
-                // (Placed in a block return below.)
-                .pipe_close(h)
+                };
+                // SAFETY: [WAIVER-001] Closing our owned directory handle `h` exactly once.
+                let _ = unsafe { CloseHandle(h) };
+                res
             }
             _ => ERROR_ACCESS_DENIED,
         };
-
-        trait PipeClose {
-            fn pipe_close(self, h: windows::Win32::Foundation::HANDLE) -> Self;
-        }
-        impl PipeClose for WIN32_ERROR {
-            fn pipe_close(self, h: windows::Win32::Foundation::HANDLE) -> Self {
-                // SAFETY: [WAIVER-001] Closing our owned directory handle `h` exactly once.
-                let _ = unsafe { CloseHandle(h) };
-                self
-            }
-        }
 
         // SAFETY: [WAIVER-001] `sd.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` and freed once here.
         let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
@@ -459,33 +434,22 @@ pub fn open_regular_file_no_reparse(path: &Path, max_attempts: u32) -> Result<Fi
                     let mut info = BY_HANDLE_FILE_INFORMATION::default();
                     // SAFETY: [WAIVER-001] `h` is a valid open file handle and `info` is writable stack memory.
                     let info_ok = unsafe { GetFileInformationByHandle(h, &mut info) }.is_ok();
-                    if !info_ok {
-                        // SAFETY: [WAIVER-001] Closing `h` on `GetFileInformationByHandle` failure.
-                        let _ = unsafe { CloseHandle(h) };
-                        return Err(SafetyError::Io(
-                            "GetFileInformationByHandle failed".into(),
-                        ));
-                    }
-                    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0 {
-                        // SAFETY: [WAIVER-001] Closing `h` when opened target is a reparse point.
-                        let _ = unsafe { CloseHandle(h) };
-                        return Err(SafetyError::ReparsePointRefused(
-                            path.display().to_string(),
-                        ));
-                    }
-                    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY_U32) != 0 {
-                        // SAFETY: [WAIVER-001] Closing `h` when opened target is a directory rather than a regular file.
-                        let _ = unsafe { CloseHandle(h) };
-                        return Err(SafetyError::UnsafePath(format!(
+                    let bad = if !info_ok {
+                        Some(SafetyError::Io("GetFileInformationByHandle failed".into()))
+                    } else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0 {
+                        Some(SafetyError::ReparsePointRefused(path.display().to_string()))
+                    } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY_U32) != 0 {
+                        Some(SafetyError::UnsafePath(format!(
                             "expected regular file, found directory: {}",
                             path.display()
-                        )));
-                    }
-                    // Re-verify ancestor chain did not swap to a junction concurrently before open.
-                    if let Err(e) = refuse_symlink_or_reparse(path) {
-                        // SAFETY: [WAIVER-001] Closing `h` when post-open ancestor reparse check fails.
+                        )))
+                    } else {
+                        refuse_symlink_or_reparse(path).err()
+                    };
+                    if let Some(err) = bad {
+                        // SAFETY: [WAIVER-001] Closing `h` on post-open attribute or ancestor validation failure.
                         let _ = unsafe { CloseHandle(h) };
-                        return Err(e);
+                        return Err(err);
                     }
                     // SAFETY: [WAIVER-001] `h` is a uniquely owned valid Win32 file handle transferred to `std::fs::File`.
                     return Ok(unsafe { File::from_raw_handle(h.0) });
@@ -608,7 +572,6 @@ pub fn ensure_safe_dir_all(dir: &Path) -> Result<(), SafetyError> {
             )));
         }
     }
-    refuse_symlink_or_reparse(dir)?;
 
     let mut cursor = PathBuf::new();
     for comp in dir.components() {
@@ -617,17 +580,10 @@ pub fn ensure_safe_dir_all(dir: &Path) -> Result<(), SafetyError> {
             continue;
         }
         if probe_reparse_surrogate(&cursor)? {
-            return Err(SafetyError::ReparsePointRefused(
-                cursor.display().to_string(),
-            ));
+            return Err(SafetyError::ReparsePointRefused(cursor.display().to_string()));
         }
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || probe_reparse_surrogate(&cursor)? {
-                    return Err(SafetyError::ReparsePointRefused(
-                        cursor.display().to_string(),
-                    ));
-                }
                 if !meta.is_dir() {
                     return Err(SafetyError::UnsafePath(format!(
                         "expected directory at {}",
@@ -644,9 +600,7 @@ pub fn ensure_safe_dir_all(dir: &Path) -> Result<(), SafetyError> {
                 let post_meta = std::fs::symlink_metadata(&cursor)
                     .map_err(|me| SafetyError::Io(me.to_string()))?;
                 if post_meta.file_type().is_symlink() || probe_reparse_surrogate(&cursor)? {
-                    return Err(SafetyError::ReparsePointRefused(
-                        cursor.display().to_string(),
-                    ));
+                    return Err(SafetyError::ReparsePointRefused(cursor.display().to_string()));
                 }
                 if !post_meta.is_dir() {
                     return Err(SafetyError::UnsafePath(format!(

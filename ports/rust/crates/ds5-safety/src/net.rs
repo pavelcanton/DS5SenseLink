@@ -91,7 +91,6 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
             );
             return is_global_v4(embedded);
         }
-        return false;
     }
     // 6to4 (`2002::/16`) embeds an IPv4 address in `segs[1..=2]`
     if segs[0] == 0x2002 {
