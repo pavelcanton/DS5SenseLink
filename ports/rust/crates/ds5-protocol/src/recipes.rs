@@ -1,6 +1,7 @@
 //! Shareable compact deterministic DSB1: / DSB2: trigger & profile recipes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{Read, Write};
 
 use base64::Engine as _;
@@ -9,11 +10,12 @@ use crc32fast::Hasher;
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::error::ProtocolError;
-use crate::triggers::{TriggerEffect, TriggerMode};
+use crate::triggers::{TriggerEffect, TriggerMode, trigger_preset};
 
 pub const RECIPE_PREFIX: &str = "DSB1:";
 pub const RECIPE_V2_PREFIX: &str = "DSB2:";
@@ -36,6 +38,16 @@ const OPTIONAL_MIXER_BOUNDS: &[(&str, i64, i64)] = &[
 ];
 
 const V2_OVERRIDE_KEYS: &[&str] = &["hd", "rt", "td", "lm"];
+
+const VALID_LED_MODES: &[&str] = &[
+    "static",
+    "battery",
+    "charging_pulse",
+    "audio_reactive",
+    "audio_pulse",
+    "trigger_heat",
+    "rainbow",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecodedRecipe {
@@ -70,6 +82,81 @@ impl Default for DecodedRecipe {
     }
 }
 
+/// Duplicate-key-rejecting JSON Value deserializer (SEC-016: defeats JSON key smuggling at every depth).
+struct StrictJsonValue(Value);
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                let n = Number::from_f64(v)
+                    .ok_or_else(|| de::Error::custom("non-finite JSON float rejected"))?;
+                Ok(StrictJsonValue(Value::Number(n)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_string())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictJsonValue(elem)) = seq.next_element()? {
+                    out.push(elem);
+                }
+                Ok(StrictJsonValue(Value::Array(out)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                while let Some((k, StrictJsonValue(v))) = access.next_entry::<String, StrictJsonValue>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate JSON key rejected: {k}")));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(StrictJsonValue(Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
 fn is_disallowed_char(ch: char) -> bool {
     let cp = ch as u32;
     cp < 0x20
@@ -99,6 +186,331 @@ fn validate_text(
         )));
     }
     Ok(value.to_string())
+}
+
+fn require_opt_bool(label: &str, v: &Value) -> Result<Option<bool>, ProtocolError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| ProtocolError::InvalidRecipe(format!("{label} must be bool or null")))
+}
+
+fn require_opt_int(
+    label: &str,
+    v: &Value,
+    lo: i64,
+    hi: i64,
+) -> Result<Option<i64>, ProtocolError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    if !(v.is_i64() || v.is_u64()) {
+        return Err(ProtocolError::InvalidRecipe(format!(
+            "{label} must be an integer"
+        )));
+    }
+    let n = v
+        .as_i64()
+        .ok_or_else(|| ProtocolError::InvalidRecipe(format!("{label} integer out of i64 range")))?;
+    if n < lo || n > hi {
+        return Err(ProtocolError::InvalidRecipe(format!(
+            "{label} out of range [{lo}, {hi}]"
+        )));
+    }
+    Ok(Some(n))
+}
+
+fn require_opt_float(
+    label: &str,
+    v: &Value,
+    lo: f64,
+    hi: f64,
+) -> Result<Option<f64>, ProtocolError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let f = v
+        .as_f64()
+        .ok_or_else(|| ProtocolError::InvalidRecipe(format!("{label} must be numeric")))?;
+    if !f.is_finite() || f < lo || f > hi {
+        return Err(ProtocolError::InvalidRecipe(format!(
+            "{label} out of range [{lo}, {hi}]"
+        )));
+    }
+    Ok(Some(f))
+}
+
+fn require_opt_clean_str<'a>(
+    label: &str,
+    v: &'a Value,
+    max_len: usize,
+) -> Result<Option<&'a str>, ProtocolError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = v
+        .as_str()
+        .ok_or_else(|| ProtocolError::InvalidRecipe(format!("{label} must be a string")))?;
+    if s.chars().any(is_disallowed_char) || s.chars().count() > max_len {
+        return Err(ProtocolError::InvalidRecipe(format!(
+            "{label} contains disallowed characters or exceeds max length"
+        )));
+    }
+    Ok(Some(s))
+}
+
+fn validate_hd_override(val: &Value) -> Result<(), ProtocolError> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ProtocolError::InvalidRecipe("hd override must be an object".into()))?;
+    let mut seen_canon = BTreeSet::new();
+    for (k, v) in obj {
+        let canon = match k.as_str() {
+            "ch" | "crossover_hz" => {
+                let _ = require_opt_float("hd.crossover_hz", v, 40.0, 500.0)?;
+                "crossover_hz"
+            }
+            "hg" | "haptics_gain" => {
+                let _ = require_opt_float("hd.haptics_gain", v, 0.0, 4.0)?;
+                "haptics_gain"
+            }
+            "sp" | "speaker_passthrough_gain" => {
+                let _ = require_opt_float("hd.speaker_passthrough_gain", v, 0.0, 16.0)?;
+                "speaker_passthrough_gain"
+            }
+            "rv" | "rumble_vcm_gain" => {
+                let _ = require_opt_float("hd.rumble_vcm_gain", v, 0.0, 16.0)?;
+                "rumble_vcm_gain"
+            }
+            "ae" | "audio_to_haptics_enabled" => {
+                let _ = require_opt_bool("hd.audio_to_haptics_enabled", v)?;
+                "audio_to_haptics_enabled"
+            }
+            "re" | "rumble_to_vcm_enabled" => {
+                let _ = require_opt_bool("hd.rumble_to_vcm_enabled", v)?;
+                "rumble_to_vcm_enabled"
+            }
+            "hm" | "haptics_mode" => {
+                if let Some(s) = require_opt_clean_str("hd.haptics_mode", v, 48)?
+                    && !matches!(s, "standard" | "transient_center_duck")
+                {
+                    return Err(ProtocolError::InvalidRecipe(format!(
+                        "invalid hd.haptics_mode: {s}"
+                    )));
+                }
+                "haptics_mode"
+            }
+            "cd" | "center_duck_strength" => {
+                let _ = require_opt_float("hd.center_duck_strength", v, 0.0, 1.0)?;
+                "center_duck_strength"
+            }
+            "tb" | "transient_boost" => {
+                let _ = require_opt_float("hd.transient_boost", v, 0.0, 2.0)?;
+                "transient_boost"
+            }
+            other => {
+                return Err(ProtocolError::InvalidRecipe(format!(
+                    "unknown key in hd override: {other}"
+                )));
+            }
+        };
+        if !seen_canon.insert(canon) {
+            return Err(ProtocolError::InvalidRecipe(format!(
+                "duplicate canonical key in hd override: {canon}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rt_override(val: &Value) -> Result<(), ProtocolError> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ProtocolError::InvalidRecipe("rt override must be an object".into()))?;
+    let mut seen_canon = BTreeSet::new();
+    let mut ads_lt: Option<i64> = None;
+    let mut ads_lr: Option<i64> = None;
+    for (k, v) in obj {
+        let canon = match k.as_str() {
+            "en" | "enabled" => {
+                let _ = require_opt_bool("rt.enabled", v)?;
+                "enabled"
+            }
+            "lt" | "ads_l2_threshold" => {
+                ads_lt = require_opt_int("rt.ads_l2_threshold", v, 20, 250)?;
+                "ads_l2_threshold"
+            }
+            "lr" | "ads_l2_release_threshold" => {
+                ads_lr = require_opt_int("rt.ads_l2_release_threshold", v, 0, 249)?;
+                "ads_l2_release_threshold"
+            }
+            "rg" | "r2_release_gate" => {
+                let _ = require_opt_int("rt.r2_release_gate", v, 1, 64)?;
+                "r2_release_gate"
+            }
+            "pr" | "armed_r2_preset" => {
+                if let Some(s) = require_opt_clean_str("rt.armed_r2_preset", v, 48)? {
+                    let key = s.trim();
+                    let eff = trigger_preset(key).ok_or_else(|| {
+                        ProtocolError::InvalidRecipe(format!(
+                            "unknown rt.armed_r2_preset: {s}"
+                        ))
+                    })?;
+                    // Enforce strict official-only Trigger Opcode Firewall on reactive ADS presets.
+                    eff.encode(false)?;
+                }
+                "armed_r2_preset"
+            }
+            "dm" | "disarmed_r2_mode" => {
+                if let Some(s) = require_opt_clean_str("rt.disarmed_r2_mode", v, 24)?
+                    && !matches!(s, "off" | "inherit")
+                {
+                    return Err(ProtocolError::InvalidRecipe(format!(
+                        "invalid rt.disarmed_r2_mode: {s}"
+                    )));
+                }
+                "disarmed_r2_mode"
+            }
+            "iv" | "min_bt_interval_s" => {
+                let _ = require_opt_float("rt.min_bt_interval_s", v, 0.10, 2.0)?;
+                "min_bt_interval_s"
+            }
+            other => {
+                return Err(ProtocolError::InvalidRecipe(format!(
+                    "unknown key in rt override: {other}"
+                )));
+            }
+        };
+        if !seen_canon.insert(canon) {
+            return Err(ProtocolError::InvalidRecipe(format!(
+                "duplicate canonical key in rt override: {canon}"
+            )));
+        }
+    }
+    if let (Some(lt), Some(lr)) = (ads_lt, ads_lr)
+        && lr >= lt
+    {
+        return Err(ProtocolError::InvalidRecipe(
+            "rt.ads_l2_release_threshold must be < rt.ads_l2_threshold".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_td_override(val: &Value) -> Result<(), ProtocolError> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ProtocolError::InvalidRecipe("td override must be an object".into()))?;
+    let mut seen_canon = BTreeSet::new();
+    for (k, v) in obj {
+        let canon = match k.as_str() {
+            "en" | "enabled" => {
+                let _ = require_opt_bool("td.enabled", v)?;
+                "enabled"
+            }
+            "dp" | "detent_positions" => {
+                if !v.is_null() {
+                    let arr = v.as_array().ok_or_else(|| {
+                        ProtocolError::InvalidRecipe("td.detent_positions must be an array".into())
+                    })?;
+                    if arr.is_empty() || arr.len() > 8 {
+                        return Err(ProtocolError::InvalidRecipe(
+                            "td.detent_positions must contain 1..=8 positions".into(),
+                        ));
+                    }
+                    let mut prev_pos: Option<i64> = None;
+                    for item in arr {
+                        let pos = require_opt_int("td.detent_positions[]", item, 16, 245)?
+                            .ok_or_else(|| {
+                                ProtocolError::InvalidRecipe(
+                                    "td.detent_positions item cannot be null".into(),
+                                )
+                            })?;
+                        if let Some(prev) = prev_pos
+                            && pos - prev < 12
+                        {
+                            return Err(ProtocolError::InvalidRecipe(
+                                "td.detent_positions must ascend with spacing >= 12".into(),
+                            ));
+                        }
+                        prev_pos = Some(pos);
+                    }
+                }
+                "detent_positions"
+            }
+            "hy" | "hysteresis" => {
+                let _ = require_opt_int("td.hysteresis", v, 2, 32)?;
+                "hysteresis"
+            }
+            "st" | "strength" => {
+                let _ = require_opt_float("td.strength", v, 0.05, 1.0)?;
+                "strength"
+            }
+            "pm" | "pulse_ms" => {
+                let _ = require_opt_float("td.pulse_ms", v, 4.0, 30.0)?;
+                "pulse_ms"
+            }
+            "hz" | "pulse_hz" => {
+                let _ = require_opt_float("td.pulse_hz", v, 60.0, 320.0)?;
+                "pulse_hz"
+            }
+            "fr" | "fire_on_release" => {
+                let _ = require_opt_bool("td.fire_on_release", v)?;
+                "fire_on_release"
+            }
+            "cm" | "cooldown_ms" => {
+                let _ = require_opt_float("td.cooldown_ms", v, 10.0, 250.0)?;
+                "cooldown_ms"
+            }
+            other => {
+                return Err(ProtocolError::InvalidRecipe(format!(
+                    "unknown key in td override: {other}"
+                )));
+            }
+        };
+        if !seen_canon.insert(canon) {
+            return Err(ProtocolError::InvalidRecipe(format!(
+                "duplicate canonical key in td override: {canon}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_lm_override(val: &Value) -> Result<(), ProtocolError> {
+    if let Some(s) = require_opt_clean_str("lm", val, 32)?
+        && !VALID_LED_MODES.contains(&s)
+    {
+        return Err(ProtocolError::InvalidRecipe(format!(
+            "invalid DSB2 led_mode (lm): {s}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_v2_override_entry(key: &str, val: &Value) -> Result<(), ProtocolError> {
+    // Root payload sits at container depth 1, so each top-level v2 override sits inside depth 1.
+    check_json_depth(val, 1)?;
+    match key {
+        "hd" => validate_hd_override(val),
+        "rt" => validate_rt_override(val),
+        "td" => validate_td_override(val),
+        "lm" => validate_lm_override(val),
+        other => Err(ProtocolError::InvalidRecipe(format!(
+            "unknown v2 key: {other}"
+        ))),
+    }
 }
 
 fn compact_trigger(eff: &TriggerEffect) -> Map<String, Value> {
@@ -204,9 +616,7 @@ pub fn encode_recipe(recipe: &DecodedRecipe) -> Result<String, ProtocolError> {
         payload.insert(k.clone(), Value::from(v));
     }
     for (k, v) in &recipe.v2_overrides {
-        if !V2_OVERRIDE_KEYS.contains(&k.as_str()) {
-            return Err(ProtocolError::InvalidRecipe(format!("unknown v2 key: {k}")));
-        }
+        validate_v2_override_entry(k, v)?;
         payload.insert(k.clone(), v.clone());
     }
 
@@ -247,21 +657,29 @@ pub fn encode_recipe(recipe: &DecodedRecipe) -> Result<String, ProtocolError> {
     Ok(encoded)
 }
 
-fn check_json_depth(val: &Value, depth: usize) -> Result<(), ProtocolError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(ProtocolError::InvalidRecipe(
-            "recipe JSON exceeds max depth".into(),
-        ));
-    }
+/// Counts container (Array / Object) nesting depth only, matching v0.8.3 parity (PROTO-029).
+fn check_json_depth(val: &Value, container_depth: usize) -> Result<(), ProtocolError> {
     match val {
         Value::Array(items) => {
+            let next = container_depth + 1;
+            if next > MAX_JSON_DEPTH {
+                return Err(ProtocolError::InvalidRecipe(
+                    "recipe JSON exceeds max depth".into(),
+                ));
+            }
             for item in items {
-                check_json_depth(item, depth + 1)?;
+                check_json_depth(item, next)?;
             }
         }
         Value::Object(map) => {
+            let next = container_depth + 1;
+            if next > MAX_JSON_DEPTH {
+                return Err(ProtocolError::InvalidRecipe(
+                    "recipe JSON exceeds max depth".into(),
+                ));
+            }
             for item in map.values() {
-                check_json_depth(item, depth + 1)?;
+                check_json_depth(item, next)?;
             }
         }
         _ => {}
@@ -338,7 +756,13 @@ pub fn decode_recipe(code: &str) -> Result<DecodedRecipe, ProtocolError> {
             "recipe exceeds max input length".into(),
         ));
     }
-    let stripped = code.trim_start_matches('\u{feff}').trim();
+    let after_one_bom = code.strip_prefix('\u{feff}').unwrap_or(code);
+    if after_one_bom.starts_with('\u{feff}') {
+        return Err(ProtocolError::InvalidRecipe(
+            "multiple leading UTF-8 BOMs rejected".into(),
+        ));
+    }
+    let stripped = after_one_bom.trim();
     let (expected_ver, body) = if let Some(b) = stripped.strip_prefix(RECIPE_PREFIX) {
         (1u8, b)
     } else if let Some(b) = stripped.strip_prefix(RECIPE_V2_PREFIX) {
@@ -348,7 +772,7 @@ pub fn decode_recipe(code: &str) -> Result<DecodedRecipe, ProtocolError> {
             "recipe must start with DSB1: or DSB2:".into(),
         ));
     };
-    if stripped.len() > MAX_RECIPE_CHARS || body.is_empty() || body.len() % 4 == 1 {
+    if stripped.len() > MAX_RECIPE_CHARS || body.is_empty() {
         return Err(ProtocolError::InvalidRecipe(
             "invalid recipe length/encoding".into(),
         ));
@@ -356,11 +780,6 @@ pub fn decode_recipe(code: &str) -> Result<DecodedRecipe, ProtocolError> {
     let raw = URL_SAFE_NO_PAD
         .decode(body)
         .map_err(|_| ProtocolError::InvalidRecipe("invalid base64url body".into()))?;
-    if URL_SAFE_NO_PAD.encode(&raw) != body {
-        return Err(ProtocolError::InvalidRecipe(
-            "non-canonical base64url rejected".into(),
-        ));
-    }
     if raw.len() < 6 {
         return Err(ProtocolError::InvalidRecipe(
             "truncated recipe payload".into(),
@@ -392,12 +811,17 @@ pub fn decode_recipe(code: &str) -> Result<DecodedRecipe, ProtocolError> {
         ));
     }
 
-    let text = std::str::from_utf8(&raw_json)
-        .map_err(|_| ProtocolError::InvalidRecipe("recipe JSON must be UTF-8".into()))?
-        .trim_start_matches('\u{feff}');
-    let parsed: Value = serde_json::from_str(text)
-        .map_err(|_| ProtocolError::InvalidRecipe("malformed recipe JSON".into()))?;
-    check_json_depth(&parsed, 1)?;
+    let raw_text = std::str::from_utf8(&raw_json)
+        .map_err(|_| ProtocolError::InvalidRecipe("recipe JSON must be UTF-8".into()))?;
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    if text.starts_with('\u{feff}') {
+        return Err(ProtocolError::InvalidRecipe(
+            "multiple UTF-8 BOMs in recipe JSON rejected".into(),
+        ));
+    }
+    let StrictJsonValue(parsed) = serde_json::from_str::<StrictJsonValue>(text)
+        .map_err(|e| ProtocolError::InvalidRecipe(format!("malformed recipe JSON: {e}")))?;
+    check_json_depth(&parsed, 0)?;
     let obj = parsed
         .as_object()
         .ok_or_else(|| ProtocolError::InvalidRecipe("recipe root must be an object".into()))?;
@@ -485,6 +909,9 @@ pub fn decode_recipe(code: &str) -> Result<DecodedRecipe, ProtocolError> {
     let mut extras = BTreeMap::new();
     for &(k, lo, hi) in OPTIONAL_MIXER_BOUNDS {
         if let Some(v) = obj.get(k) {
+            if !(v.is_i64() || v.is_u64()) {
+                return Err(ProtocolError::InvalidRecipe(format!("{k} must be int")));
+            }
             let n = v
                 .as_i64()
                 .ok_or_else(|| ProtocolError::InvalidRecipe(format!("{k} must be int")))?;
@@ -499,6 +926,7 @@ pub fn decode_recipe(code: &str) -> Result<DecodedRecipe, ProtocolError> {
     if expected_ver == 2 {
         for &k in V2_OVERRIDE_KEYS {
             if let Some(v) = obj.get(k) {
+                validate_v2_override_entry(k, v)?;
                 v2_overrides.insert(k.to_string(), v.clone());
             }
         }

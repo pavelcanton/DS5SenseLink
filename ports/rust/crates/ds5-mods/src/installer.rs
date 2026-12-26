@@ -113,11 +113,15 @@ impl ModInstaller {
         };
         for entry in entries.flatten() {
             let dir = entry.path();
-            if !dir.is_dir() || refuse_symlink_or_reparse(&dir).is_err() {
+            if refuse_symlink_or_reparse(&dir).is_err()
+                || !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            {
                 continue;
             }
             let manifest_path = dir.join("install_manifest.json");
-            if !manifest_path.is_file() || refuse_symlink_or_reparse(&manifest_path).is_err() {
+            if refuse_symlink_or_reparse(&manifest_path).is_err()
+                || !fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.is_file())
+            {
                 continue;
             }
             if let Ok(raw) = fs::read_to_string(&manifest_path)
@@ -201,10 +205,10 @@ impl ModInstaller {
 
     fn recover_pending_unlocked(&self) -> Result<usize, ModsError> {
         let pending_path = self.backups_root.join("pending_install.json");
-        if !pending_path.is_file() {
+        refuse_symlink_or_reparse(&pending_path)?;
+        if !fs::symlink_metadata(&pending_path).is_ok_and(|m| m.is_file()) {
             return Ok(0);
         }
-        refuse_symlink_or_reparse(&pending_path)?;
         let raw = fs::read_to_string(&pending_path).map_err(|e| ModsError::Io(e.to_string()))?;
         let pending: PendingTxRecord = serde_json::from_str(&raw)
             .map_err(|e| ModsError::ModHub(format!("corrupt pending_install.json: {e}")))?;
@@ -219,14 +223,16 @@ impl ModInstaller {
                 comps.len() == 1 && matches!(comps[0], std::path::Component::Normal(_))
             });
         if valid_backup_child
-            && backup_dir.is_dir()
-            && !backup_dir.join("install_manifest.json").exists()
             && refuse_symlink_or_reparse(&backup_dir).is_ok()
+            && fs::symlink_metadata(&backup_dir).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(backup_dir.join("install_manifest.json")).is_err()
             && let Ok(safe_game) = validate_safe_game_dir(&game_dir)
         {
             // Restore any backed-up vanilla files from the partial TX back into `game_dir`.
             let files_dir = backup_dir.join("files");
-            if files_dir.is_dir() {
+            if refuse_symlink_or_reparse(&files_dir).is_ok()
+                && fs::symlink_metadata(&files_dir).is_ok_and(|m| m.is_dir())
+            {
                 restore_tree_into(&files_dir, &files_dir, &safe_game)?;
             }
             // BUG-003: Remove any partially extracted newly-created mod files recorded in
@@ -243,7 +249,9 @@ impl ModInstaller {
                 }
                 if let Ok(safe_rel) = sanitize_manifest_rel_path(rel) {
                     let target = safe_game.join(&safe_rel);
-                    if target.is_file() && refuse_symlink_or_reparse(&target).is_ok() {
+                    if refuse_symlink_or_reparse(&target).is_ok()
+                        && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file())
+                    {
                         if let Err(e) = remove_file_with_retry(&target, 6) {
                             recovery_errs.push(format!("{rel}: {e}"));
                         } else {
@@ -288,21 +296,21 @@ impl ModInstaller {
         let _guard = self.tx_lock.lock().unwrap_or_else(|p| p.into_inner());
         let clean_mod = sanitize_mod_id(mod_id)?;
         let safe_game = validate_safe_game_dir(game_dir)?;
-        if !safe_game.is_dir() {
+        if !fs::symlink_metadata(&safe_game).is_ok_and(|m| m.is_dir()) {
             return Err(ModsError::typed(
                 ModOpErrorCode::GameNotFound,
                 "target game_dir does not exist",
                 true,
             ));
         }
-        if !zip_path.is_file() {
+        refuse_symlink_or_reparse(zip_path)?;
+        if !fs::symlink_metadata(zip_path).is_ok_and(|m| m.is_file()) {
             return Err(ModsError::typed(
                 ModOpErrorCode::ModNotStaged,
                 format!("staged archive missing for mod '{clean_mod}'"),
                 true,
             ));
         }
-        refuse_symlink_or_reparse(zip_path)?;
         refuse_symlink_or_reparse(&self.backups_root)?;
 
         // Automatically recover any crashed prior TX before starting a new install (BUG-003).
@@ -348,7 +356,9 @@ impl ModInstaller {
         let mut planned_backed_up = Vec::new();
         for rel in &rel_files {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if safe_game.join(rel).exists() {
+            let candidate = safe_game.join(rel);
+            refuse_symlink_or_reparse(&candidate)?;
+            if fs::symlink_metadata(&candidate).is_ok() {
                 planned_backed_up.push(rel_str);
             } else {
                 planned_created.push(rel_str);
@@ -383,7 +393,7 @@ impl ModInstaller {
                     ensure_safe_dir_all(parent)?;
                 }
                 refuse_symlink_or_reparse(&dst)?;
-                if dst.exists() {
+                if fs::symlink_metadata(&dst).is_ok() {
                     let bak = backup_files_dir.join(rel);
                     if let Some(bp) = bak.parent() {
                         ensure_safe_dir_all(bp)?;
@@ -473,23 +483,23 @@ impl ModInstaller {
             return Err(ModsError::ModHub("invalid tx_id".into()));
         }
         let tx_dir = self.backups_root.join(tx_id);
-        if !tx_dir.is_dir() {
+        refuse_symlink_or_reparse(&tx_dir)?;
+        if !fs::symlink_metadata(&tx_dir).is_ok_and(|m| m.is_dir()) {
             return Err(ModsError::typed(
                 ModOpErrorCode::ModNotInstalled,
                 format!("mod transaction '{tx_id}' is not installed"),
                 false,
             ));
         }
-        refuse_symlink_or_reparse(&tx_dir)?;
         let manifest_path = tx_dir.join("install_manifest.json");
-        if !manifest_path.is_file() {
+        refuse_symlink_or_reparse(&manifest_path)?;
+        if !fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.is_file()) {
             return Err(ModsError::typed(
                 ModOpErrorCode::BackupCorrupt,
                 format!("install_manifest.json missing for '{tx_id}'"),
                 false,
             ));
         }
-        refuse_symlink_or_reparse(&manifest_path)?;
         let raw = fs::read_to_string(&manifest_path).map_err(|e| ModsError::Io(e.to_string()))?;
         let manifest: InstalledModManifest = serde_json::from_str(&raw).map_err(|e| {
             ModsError::typed(
@@ -506,7 +516,9 @@ impl ModInstaller {
         for rel in &manifest.backed_up_files {
             let safe_rel = sanitize_manifest_rel_path(rel)?;
             let bak = backup_files_dir.join(&safe_rel);
-            if !bak.is_file() || refuse_symlink_or_reparse(&bak).is_err() {
+            if refuse_symlink_or_reparse(&bak).is_err()
+                || !fs::symlink_metadata(&bak).is_ok_and(|m| m.is_file())
+            {
                 return Err(ModsError::typed(
                     ModOpErrorCode::BackupCorrupt,
                     format!("backup file missing or unsafe: {rel}"),
@@ -532,7 +544,9 @@ impl ModInstaller {
             for (rel, expected_sha) in &manifest.installed_file_hashes {
                 let safe_rel = sanitize_manifest_rel_path(rel)?;
                 let live = game_dir.join(&safe_rel);
-                if live.is_file() && refuse_symlink_or_reparse(&live).is_ok() {
+                if refuse_symlink_or_reparse(&live).is_ok()
+                    && fs::symlink_metadata(&live).is_ok_and(|m| m.is_file())
+                {
                     let live_sha = sha256_file_safe(&live, MAX_HASHED_FILE_BYTES)?;
                     if !live_sha.eq_ignore_ascii_case(expected_sha) {
                         drifted.push(rel.clone());
@@ -597,7 +611,9 @@ impl ModInstaller {
                     continue;
                 };
                 let live = game_dir.join(&safe_rel);
-                if !live.is_file() || refuse_symlink_or_reparse(&live).is_err() {
+                if refuse_symlink_or_reparse(&live).is_err()
+                    || !fs::symlink_metadata(&live).is_ok_and(|m| m.is_file())
+                {
                     missing_installed += 1;
                 } else if let Some(expected_sha) = m.installed_file_hashes.get(rel) {
                     let ok = sha256_file_safe(&live, MAX_HASHED_FILE_BYTES)
@@ -616,7 +632,9 @@ impl ModInstaller {
                     continue;
                 };
                 let bak = backup_files.join(&safe_rel);
-                if !bak.is_file() || refuse_symlink_or_reparse(&bak).is_err() {
+                if refuse_symlink_or_reparse(&bak).is_err()
+                    || !fs::symlink_metadata(&bak).is_ok_and(|m| m.is_file())
+                {
                     missing_backup += 1;
                 } else if let Some(expected_sha) = m.backed_up_file_hashes.get(rel) {
                     let ok = sha256_file_safe(&bak, MAX_HASHED_FILE_BYTES)
@@ -714,15 +732,15 @@ fn rollback_files(
         refuse_symlink_or_reparse(&target)?;
         if backed_set.contains(&low) {
             let bak = backup_files_dir.join(&safe_rel);
-            if bak.is_file() {
-                refuse_symlink_or_reparse(&bak)?;
+            refuse_symlink_or_reparse(&bak)?;
+            if fs::symlink_metadata(&bak).is_ok_and(|m| m.is_file()) {
                 if let Some(parent) = target.parent() {
                     ensure_safe_dir_all(parent)?;
                 }
                 copy_file_atomic_fsync(&bak, &target)?;
             }
             restored_lower.insert(low);
-        } else if target.is_file() {
+        } else if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
             remove_file_with_retry(&target, 6)?;
             prune_empty_parents(target.parent(), game_dir);
         }
@@ -737,8 +755,8 @@ fn rollback_files(
         let target = game_dir.join(&safe_rel);
         refuse_symlink_or_reparse(&target)?;
         let bak = backup_files_dir.join(&safe_rel);
-        if bak.is_file() {
-            refuse_symlink_or_reparse(&bak)?;
+        refuse_symlink_or_reparse(&bak)?;
+        if fs::symlink_metadata(&bak).is_ok_and(|m| m.is_file()) {
             if let Some(parent) = target.parent() {
                 ensure_safe_dir_all(parent)?;
             }

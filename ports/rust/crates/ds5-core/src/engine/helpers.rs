@@ -1,5 +1,6 @@
 //! Pure stateless Engine helpers (recipe decoding, BT haptics sink adapter, initial snapshot).
 
+use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,7 +8,7 @@ use std::time::Instant;
 use ds5_audio::{
     AudioError, BtHapticsSink, LiveHapticsStatus, MicDspConfig, MicDspProcessor, MicDspTelemetry,
 };
-use ds5_mods::DsxServerCallbacks;
+use ds5_mods::{DsxServerCallbacks, DsxUdpServer, decode_dsx_packet};
 use ds5_protocol::constants::{LedBrightness, MuteLedMode};
 use ds5_protocol::hardware::decode_edge_telemetry;
 use ds5_protocol::recipes::decode_recipe;
@@ -17,16 +18,17 @@ use ds5_telemetry::{TelemetryFrame, telemetry_to_output_command};
 use ds5_transport::{ConnectionMode, ControllerTransport};
 use tokio::sync::{mpsc, watch};
 
-use crate::arbiter::{PrioritySource, ResolvedArbitration};
+use crate::arbiter::{CommandArbiter, PrioritySource, ResolvedArbitration};
 use crate::automation::{PowerAction, YieldState};
 use crate::config::{
     AppSettings, AutoChainRule, EasyModeState, MAX_CONFIG_BYTES, quarantine_corrupt_file,
     read_bounded_json_file, sweep_stale_tmp_files,
 };
 use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
+use crate::engine::gyro_tare::{TareStepOutcome, device_tare_key};
 use crate::error::CoreError;
 use crate::hardware_deck::HardwareDeckState;
-use crate::health_bench::HealthBench;
+use crate::health_bench::{HealthBench, HealthPassport, PassportDeviceMeta};
 use crate::pnp_runtime::{WiretapBuffer, parse_board_revision_from_device};
 use crate::profiles::ProfileConfig;
 use crate::snapshot::{EngineCommand, EngineSnapshot};
@@ -103,7 +105,7 @@ pub(super) fn build_disarm_output_command() -> OutputCommand {
     off.right_trigger = Some(TriggerEffect::off());
     off.motor_left = 0;
     off.motor_right = 0;
-    off.enable_rumble = false;
+    off.enable_rumble = true;
     off
 }
 
@@ -117,7 +119,11 @@ pub(super) fn sweep_startup_tmp_files(data_dir: Option<&Path>) {
 
 pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> AppSettings {
     match settings_path {
-        Some(p) if p.exists() => match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
+        Some(p)
+            if ds5_safety::reparse::refuse_symlink_or_reparse(p).is_ok()
+                && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) =>
+        {
+            match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
             Ok(txt) => match AppSettings::parse_tolerant(&txt) {
                 Ok(parsed) => parsed,
                 Err(_) => {
@@ -130,8 +136,113 @@ pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> AppSe
                 AppSettings::default()
             }
             Err(_) => AppSettings::default(),
+        }
         },
         _ => AppSettings::default(),
+    }
+}
+
+pub(super) fn export_transport_health_passport(
+    health: &HealthBench,
+    transport: &dyn ControllerTransport,
+    battery_percent: u8,
+) -> HealthPassport {
+    let dev = transport.device_info();
+    let jitter = transport.jitter_snapshot();
+    let dongle = transport.ds5_dongle_snapshot();
+    health.build_passport_with_meta(
+        PassportDeviceMeta {
+            model: &dev.product_name,
+            connection_mode: dev.connection_mode.as_str(),
+            is_edge: dev.is_edge,
+            is_ds5_dongle: dev.is_ds5_dongle || dongle.detected,
+            firmware_version: dev.firmware_version.as_deref(),
+            battery_percent,
+        },
+        &jitter,
+    )
+}
+
+pub(super) fn send_or_apply_dsx_test_packet(
+    dsx_server: &DsxUdpServer,
+    arbiter: &mut CommandArbiter,
+    wiretap: &WiretapBuffer,
+    dsx_ttl_seconds: f64,
+    packet_json: &str,
+    now_s: f64,
+    now_ms: u64,
+) -> Result<(), CoreError> {
+    let dsx_st = dsx_server.status();
+    if dsx_st.running && dsx_st.bound_port > 0 {
+        return UdpSocket::bind("127.0.0.1:0")
+            .and_then(|sock| {
+                sock.send_to(
+                    packet_json.as_bytes(),
+                    format!("127.0.0.1:{}", dsx_st.bound_port),
+                )
+            })
+            .map(|_| ())
+            .map_err(|e| CoreError::Storage(format!("DSX loopback test send: {e}")));
+    }
+    let decoded = decode_dsx_packet(packet_json.as_bytes())
+        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+    if decoded.reset_to_user {
+        arbiter.clear_layer(PrioritySource::ModUdp);
+    }
+    if let Some(cmd) = decoded.command {
+        let ttl = if dsx_ttl_seconds > 0.0 {
+            Some(dsx_ttl_seconds)
+        } else {
+            None
+        };
+        let _ = arbiter.set_layer(PrioritySource::ModUdp, cmd, "dsx_test", ttl, false, now_s);
+    }
+    wiretap.push(
+        now_ms,
+        "dsx",
+        "DSX direct test packet",
+        &format!(
+            "instr={} blocked={}",
+            decoded.instruction_count, decoded.blocked_opcodes
+        ),
+    );
+    Ok(())
+}
+
+pub(super) fn record_tare_outcome(
+    outcome: TareStepOutcome,
+    dsu_server: &ds5_telemetry::DsuServer,
+    transport: &dyn ControllerTransport,
+    settings: &mut AppSettings,
+    wiretap: &WiretapBuffer,
+    last_error: &mut Option<String>,
+    now_ms: u64,
+) -> bool {
+    match outcome {
+        TareStepOutcome::Completed {
+            bias_dps,
+            stddev_dps,
+        } => {
+            dsu_server.set_slot_gyro_tare(0, bias_dps);
+            let key = device_tare_key(&transport.device_info());
+            settings.gyro_tare_by_device.insert(key, bias_dps);
+            wiretap.push(
+                now_ms,
+                "imu",
+                "Desk-stillness gyro tare complete",
+                &format!(
+                    "bias=({:.3},{:.3},{:.3}) deg/s sd={:.3}",
+                    bias_dps[0], bias_dps[1], bias_dps[2], stddev_dps
+                ),
+            );
+            true
+        }
+        TareStepOutcome::Failed(reason) => {
+            *last_error = Some(ds5_safety::pii::scrub_pii(&reason));
+            wiretap.push(now_ms, "imu", "Gyro tare rejected", &reason);
+            false
+        }
+        TareStepOutcome::Idle | TareStepOutcome::Collecting { .. } => false,
     }
 }
 

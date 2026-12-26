@@ -140,6 +140,7 @@ pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
     if !frame.is_race_on {
         cmd.left_trigger = Some(TriggerEffect::off());
         cmd.right_trigger = Some(TriggerEffect::off());
+        cmd.enable_rumble = true;
         return cmd;
     }
 

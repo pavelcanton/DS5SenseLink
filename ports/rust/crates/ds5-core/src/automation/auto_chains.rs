@@ -16,20 +16,25 @@ pub struct AutoChainStore {
 impl AutoChainStore {
     pub fn load_or_empty(path: Option<PathBuf>) -> Self {
         let rules = match path.as_ref() {
-            Some(p) if p.exists() => match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
-                Ok(txt) => match serde_json::from_str::<Vec<AutoChainRule>>(&txt) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
+            Some(p)
+                if ds5_safety::reparse::refuse_symlink_or_reparse(p).is_ok()
+                    && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) =>
+            {
+                match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
+                    Ok(txt) => match serde_json::from_str::<Vec<AutoChainRule>>(&txt) {
+                        Ok(parsed) => parsed,
+                        Err(_) => {
+                            quarantine_corrupt_file(p);
+                            Vec::new()
+                        }
+                    },
+                    Err(CoreError::InvalidInput(_)) => {
                         quarantine_corrupt_file(p);
                         Vec::new()
                     }
-                },
-                Err(CoreError::InvalidInput(_)) => {
-                    quarantine_corrupt_file(p);
-                    Vec::new()
+                    Err(_) => Vec::new(),
                 }
-                Err(_) => Vec::new(),
-            },
+            }
             _ => Vec::new(),
         };
         Self { path, rules }

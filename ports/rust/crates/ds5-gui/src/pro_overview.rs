@@ -215,7 +215,7 @@ impl ProOverviewState {
                     cmd.lightbar_rgb = Some(self.rgb_draft);
                     cmd.motor_left = self.motor_l;
                     cmd.motor_right = self.motor_r;
-                    cmd.enable_rumble = self.motor_l > 0 || self.motor_r > 0;
+                    cmd.enable_rumble = true;
                     cmd.player_leds = Some(self.player_leds);
                     cmd.mute_led = Some(match self.mute_led {
                         1 => MuteLedMode::On,

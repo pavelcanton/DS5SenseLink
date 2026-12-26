@@ -49,6 +49,7 @@ pub struct EngineHandle {
     cmd_tx: mpsc::Sender<EngineCommand>,
     snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
     shutdown_token: CancellationToken,
+    actor_thread: thread::Thread,
 }
 
 impl EngineHandle {
@@ -64,9 +65,13 @@ impl EngineHandle {
     pub fn send(&self, mut cmd: EngineCommand) -> Result<(), CoreError> {
         for _ in 0..64 {
             match self.cmd_tx.try_send(cmd) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.actor_thread.unpark();
+                    return Ok(());
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => return Err(CoreError::EngineClosed),
                 Err(mpsc::error::TrySendError::Full(returned)) => {
+                    self.actor_thread.unpark();
                     cmd = returned;
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -100,6 +105,7 @@ impl EngineHandle {
     pub fn shutdown(&self) {
         self.shutdown_token.cancel();
         let _ = self.cmd_tx.try_send(EngineCommand::Shutdown);
+        self.actor_thread.unpark();
     }
 }
 
@@ -139,12 +145,14 @@ impl EngineRuntime {
                 let _ = transport.close();
             })
             .map_err(|e| CoreError::Storage(format!("spawn engine thread: {e}")))?;
+        let actor_thread = join.thread().clone();
 
         Ok(Self {
             handle: EngineHandle {
                 cmd_tx,
                 snap_rx,
                 shutdown_token,
+                actor_thread,
             },
             join: Some(join),
         })

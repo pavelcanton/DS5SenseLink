@@ -7,7 +7,7 @@ use crate::constants::{
     FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID, FEATURE_REPORT_DS5_DONGLE_VERSION_ID,
 };
 use crate::error::ProtocolError;
-use crate::reports::InputState;
+use crate::reports::{InputState, decode_clean_ascii_field};
 
 const DS5_DONGLE_CONFIG_VERSION: u8 = 5;
 const DS5_DONGLE_CONFIG_MIN_BODY: usize = 24;
@@ -217,14 +217,7 @@ pub fn parse_ds5_dongle_version(raw: &[u8]) -> Result<String, ProtocolError> {
             actual: raw[0],
         });
     }
-    let slice = &raw[1..];
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let cleaned: String = slice[..end]
-        .iter()
-        .filter(|&&b| (0x20..=0x7E).contains(&b))
-        .map(|&b| char::from(b))
-        .collect();
-    Ok(cleaned.trim().chars().take(32).collect())
+    Ok(decode_clean_ascii_field(&raw[1..]).chars().take(32).collect())
 }
 
 pub fn parse_ds5_dongle_config(raw: &[u8]) -> Result<Ds5DongleConfig, ProtocolError> {

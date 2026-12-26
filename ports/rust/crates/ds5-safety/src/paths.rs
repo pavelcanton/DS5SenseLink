@@ -1,17 +1,20 @@
-//! Windows path validation, reserved name blocking, protected OS dir checks, and user_data_dir.
+//! Windows path validation, reserved name blocking, protected OS dir checks, and `user_data_dir`.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::SafetyError;
 use crate::reparse::{
-    ensure_safe_dir_all, harden_directory_owner_only_acl, has_reparse_component,
-    is_symlink_or_reparse_point, normalize_win32_long_path,
+    ensure_safe_dir_all, harden_directory_owner_only_acl, normalize_win32_long_path,
+    open_regular_file_no_reparse, refuse_symlink_or_reparse,
 };
 
 pub const APP_DATA_DIR_NAME: &str = "DualSenseBridge";
 pub const ENV_DATA_DIR: &str = "DUALSENSE_DATA_DIR";
 
 const ILLEGAL_WIN_PATH_CHARS: &str = "<>|?*\"";
+const MAX_RETRY_ATTEMPTS: u32 = 16;
+const MAX_SNAPSHOT_OR_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 
 const ALLOWED_PF_GAME_SUBPATHS: &[&[&str]] = &[
     &["steam", "steamapps", "common"],
@@ -38,6 +41,10 @@ const WIN_PROTECTED_ENV_VARS: &[&str] = &[
 fn has_control_chars(text: &str) -> bool {
     text.chars()
         .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7F)
+}
+
+fn fold_unicode_case(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
 }
 
 pub fn is_windows_reserved_filename(filename: &str) -> bool {
@@ -108,8 +115,10 @@ pub fn has_invalid_windows_path_syntax(raw: &str) -> bool {
         if seg.is_empty() {
             continue;
         }
-        if seg == ".."
-            || (seg != "." && (seg.ends_with('.') || seg.ends_with(' ')))
+        if seg == "."
+            || seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
             || is_windows_reserved_filename(seg)
         {
             return true;
@@ -121,7 +130,7 @@ pub fn has_invalid_windows_path_syntax(raw: &str) -> bool {
 /// Resolves the longest existing prefix of `path` through Win32 `GetLongPathNameW` and
 /// re-attaches any non-existent trailing components so Windows 8.3 short aliases
 /// (`C:\PROGRA~1`, `C:\PROGRA~3`, `%USERPROFILE%\SSH~1`, `CARGO~1`) can never bypass
-/// protected OS directory or SEC-006 user dot-directory guards.
+/// protected OS directory or `SEC-006` user dot-directory guards.
 pub fn resolve_longest_long_path(path: &Path) -> PathBuf {
     let mut cur = path;
     loop {
@@ -144,18 +153,78 @@ pub fn resolve_longest_long_path(path: &Path) -> PathBuf {
 fn normalized_lower_segments(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|c| match c {
-            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            Component::Normal(os) => Some(fold_unicode_case(&os.to_string_lossy())),
             _ => None,
         })
         .collect()
 }
 
+fn is_bare_or_top_user_root_segments(segs: &[String]) -> bool {
+    if segs.is_empty() {
+        return true;
+    }
+    if segs.len() == 1
+        && matches!(
+            segs[0].as_str(),
+            "users" | "documents and settings" | "home"
+        )
+    {
+        return true;
+    }
+    for var in ["USERPROFILE", "HOME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || has_control_chars(trimmed) {
+                continue;
+            }
+            let home_raw = PathBuf::from(trimmed);
+            let home_long = resolve_longest_long_path(&home_raw);
+            for home_segs in [
+                normalized_lower_segments(&home_raw),
+                normalized_lower_segments(&home_long),
+            ] {
+                if !home_segs.is_empty() && segs == home_segs.as_slice() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_bare_or_top_user_root(path: &Path) -> bool {
+    if is_bare_or_top_user_root_segments(&normalized_lower_segments(path)) {
+        return true;
+    }
+    let long_path = resolve_longest_long_path(path);
+    long_path != path && is_bare_or_top_user_root_segments(&normalized_lower_segments(&long_path))
+}
+
 fn is_protected_system_segments(segs: &[String]) -> bool {
+    if segs.is_empty() {
+        return true;
+    }
     if let Some(first) = segs.first()
         && (first == "windows"
             || first == "programdata"
             || first.starts_with("program files")
-            || matches!(first.as_str(), "etc" | "usr" | "bin" | "sbin" | "system"))
+            || matches!(
+                first.as_str(),
+                "boot"
+                    | "recovery"
+                    | "efi"
+                    | "system volume information"
+                    | "$recycle.bin"
+                    | "$winreagent"
+                    | "perflogs"
+                    | "msocache"
+                    | "config.msi"
+                    | "etc"
+                    | "usr"
+                    | "bin"
+                    | "sbin"
+                    | "system"
+            ))
     {
         return true;
     }
@@ -226,6 +295,11 @@ pub fn validate_user_data_dir(path: &Path) -> Result<PathBuf, SafetyError> {
         ));
     }
     let long_path = resolve_longest_long_path(path);
+    if is_bare_or_top_user_root(path) || is_bare_or_top_user_root(&long_path) {
+        return Err(SafetyError::UnsafePath(
+            "drive root, Users root, or top-level user profile directory refused".into(),
+        ));
+    }
     if is_protected_system_dir(path) || is_protected_system_dir(&long_path) {
         return Err(SafetyError::UnsafePath(
             "protected OS directory refused".into(),
@@ -238,14 +312,9 @@ pub fn validate_user_data_dir(path: &Path) -> Result<PathBuf, SafetyError> {
             "sensitive user dot-directory refused".into(),
         ));
     }
-    if is_symlink_or_reparse_point(path)
-        || has_reparse_component(path)
-        || is_symlink_or_reparse_point(&long_path)
-        || has_reparse_component(&long_path)
-    {
-        return Err(SafetyError::ReparsePointRefused(
-            "symlink or NTFS junction in user data path".into(),
-        ));
+    refuse_symlink_or_reparse(path)?;
+    if long_path != path {
+        refuse_symlink_or_reparse(&long_path)?;
     }
     Ok(path.to_path_buf())
 }
@@ -265,14 +334,8 @@ pub fn resolve_user_data_dir(create: bool) -> Result<PathBuf, SafetyError> {
     let validated = validate_user_data_dir(&candidate)?;
     if create {
         ensure_safe_dir_all(&validated)?;
-        // Re-verify post-creation against TOCTOU NTFS junctions (CONCURRENCY-018) and
-        // harden owner-only protected DACL on custom/fallback dirs (SEC-003).
-        if is_symlink_or_reparse_point(&validated) || has_reparse_component(&validated) {
-            return Err(SafetyError::ReparsePointRefused(
-                "TOCTOU symlink or NTFS junction detected after user data dir creation".into(),
-            ));
-        }
-        let _ = harden_directory_owner_only_acl(&validated);
+        refuse_symlink_or_reparse(&validated)?;
+        harden_directory_owner_only_acl(&validated)?;
     }
     Ok(validated)
 }
@@ -316,7 +379,7 @@ fn is_protected_user_dot_dir_except_app(path: &Path) -> bool {
 
 /// Returns `true` if `path` resides inside any top-level dot-directory directly under
 /// `%USERPROFILE%` or `%HOME%` (e.g. `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`,
-/// `.config`, `.gemini`, `.cargo`), including via Windows 8.3 short aliases — SEC-006.
+/// `.config`, `.gemini`, `.cargo`), including via Windows 8.3 short aliases — `SEC-006`.
 pub fn is_protected_user_dot_dir(path: &Path) -> bool {
     if is_user_dot_segments(&normalized_lower_segments(path), false) {
         return true;
@@ -356,6 +419,11 @@ pub fn validate_safe_game_dir(path: &Path) -> Result<PathBuf, SafetyError> {
         ));
     }
     let long_path = resolve_longest_long_path(path);
+    if is_bare_or_top_user_root(path) || is_bare_or_top_user_root(&long_path) {
+        return Err(SafetyError::UnsafePath(
+            "drive root, Users root, or top-level user profile directory refused".into(),
+        ));
+    }
     if (is_protected_system_dir(path) || is_protected_system_dir(&long_path))
         && !is_allowed_program_files_game_subpath(&long_path)
     {
@@ -368,14 +436,9 @@ pub fn validate_safe_game_dir(path: &Path) -> Result<PathBuf, SafetyError> {
             "sensitive user dot-directory refused".into(),
         ));
     }
-    if is_symlink_or_reparse_point(path)
-        || has_reparse_component(path)
-        || is_symlink_or_reparse_point(&long_path)
-        || has_reparse_component(&long_path)
-    {
-        return Err(SafetyError::ReparsePointRefused(
-            "symlink or NTFS junction in game directory".into(),
-        ));
+    refuse_symlink_or_reparse(path)?;
+    if long_path != path {
+        refuse_symlink_or_reparse(&long_path)?;
     }
     Ok(path.to_path_buf())
 }
@@ -392,65 +455,85 @@ fn retry_delay_ms(attempt: u32) -> u64 {
     base.saturating_add(jitter)
 }
 
-/// Read file bytes with bounded jittered WinError 5/32 sharing-lock retry (CONCURRENCY-017/022).
+/// Read file bytes with bounded jittered WinError 5/32 sharing-lock retry (`CONCURRENCY-017`/`022`).
 pub fn read_file_with_retry(path: &Path, max_attempts: u32) -> Result<Vec<u8>, std::io::Error> {
-    let attempts = max_attempts.max(1);
-    for idx in 0..attempts {
+    if let Err(e) = refuse_symlink_or_reparse(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            e.to_string(),
+        ));
+    }
+    let attempts = max_attempts.clamp(1, MAX_RETRY_ATTEMPTS);
+    let mut attempt = 0u32;
+    loop {
         match std::fs::read(path) {
             Ok(bytes) => return Ok(bytes),
-            Err(e) if idx + 1 < attempts && is_transient_win_lock(&e) => {
-                std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms(idx)));
+            Err(e) if attempt + 1 < attempts && is_transient_win_lock(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms(attempt)));
+                attempt += 1;
             }
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "exhausted retries",
-    ))
 }
 
-/// Rename/replace a file with bounded jittered WinError 5/32 sharing-lock retry (CONCURRENCY-022).
+/// Rename/replace a file with bounded jittered WinError 5/32 sharing-lock retry (`CONCURRENCY-022`).
 pub fn rename_with_retry(from: &Path, to: &Path, max_attempts: u32) -> Result<(), std::io::Error> {
-    let attempts = max_attempts.max(1);
-    for idx in 0..attempts {
+    if let Err(e) = refuse_symlink_or_reparse(from).and_then(|()| refuse_symlink_or_reparse(to)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            e.to_string(),
+        ));
+    }
+    let attempts = max_attempts.clamp(1, MAX_RETRY_ATTEMPTS);
+    let mut attempt = 0u32;
+    loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if idx + 1 < attempts && is_transient_win_lock(&e) => {
-                std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms(idx)));
+            Err(e) if attempt + 1 < attempts && is_transient_win_lock(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms(attempt)));
+                attempt += 1;
             }
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "exhausted rename retries",
-    ))
 }
 
-/// Remove a file with bounded jittered WinError 5/32 retry, checking symlink/reparse first (CONCURRENCY-017).
+/// Remove a regular file with bounded jittered WinError 5/32 retry, verifying full ancestor
+/// symlink/reparse safety first (`SEC-003`, `CONCURRENCY-017`).
 pub fn remove_file_with_retry(path: &Path, max_attempts: u32) -> Result<(), SafetyError> {
-    if is_symlink_or_reparse_point(path) {
-        return Err(SafetyError::ReparsePointRefused(path.display().to_string()));
-    }
-    let attempts = max_attempts.max(1);
-    for idx in 0..attempts {
+    refuse_symlink_or_reparse(path)?;
+    let attempts = max_attempts.clamp(1, MAX_RETRY_ATTEMPTS);
+    let mut attempt = 0u32;
+    loop {
+        refuse_symlink_or_reparse(path)?;
         match std::fs::remove_file(path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if idx + 1 < attempts && is_transient_win_lock(&e) => {
-                std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms(idx)));
+            Err(e) if attempt + 1 < attempts && is_transient_win_lock(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms(attempt)));
+                attempt += 1;
             }
             Err(e) => return Err(SafetyError::Io(e.to_string())),
         }
     }
-    Ok(())
 }
 
 /// Atomically create a unique corrupt-backup file (`O_CREAT | O_EXCL` via `create_new(true)`)
-/// so concurrent threads never clobber each other's backup files (CONCURRENCY-022).
+/// verifying full ancestor reparse safety and bounded size (`SEC-003`, `CONCURRENCY-022`).
 pub fn write_unique_corrupt_backup(original: &Path, bytes: &[u8]) -> Result<PathBuf, SafetyError> {
     use std::io::Write;
+    if bytes.len() > MAX_SNAPSHOT_OR_BACKUP_BYTES {
+        return Err(SafetyError::Io(
+            "corrupt backup payload exceeds 64 MiB safety cap".into(),
+        ));
+    }
+    refuse_symlink_or_reparse(original)?;
+    if let Some(parent) = original.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        refuse_symlink_or_reparse(parent)?;
+    }
     let stem = original
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -462,7 +545,7 @@ pub fn write_unique_corrupt_backup(original: &Path, bytes: &[u8]) -> Result<Path
         } else {
             original.with_file_name(format!("{stem}.corrupt.{pid}.{seq}.bak"))
         };
-        if is_symlink_or_reparse_point(&candidate) {
+        if refuse_symlink_or_reparse(&candidate).is_err() {
             continue;
         }
         match std::fs::OpenOptions::new()
@@ -471,9 +554,11 @@ pub fn write_unique_corrupt_backup(original: &Path, bytes: &[u8]) -> Result<Path
             .open(&candidate)
         {
             Ok(mut fh) => {
-                fh.write_all(bytes)
-                    .and_then(|()| fh.sync_all())
-                    .map_err(|e| SafetyError::Io(e.to_string()))?;
+                if let Err(e) = fh.write_all(bytes).and_then(|()| fh.sync_all()) {
+                    drop(fh);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(SafetyError::Io(e.to_string()));
+                }
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -485,14 +570,40 @@ pub fn write_unique_corrupt_backup(original: &Path, bytes: &[u8]) -> Result<Path
     ))
 }
 
-/// Snapshot regular file bytes tolerating concurrent deletion (`None` on NotFound, CONCURRENCY-022).
+/// Snapshot regular file bytes via handle-safe `open_regular_file_no_reparse` with bounded 64 MiB
+/// cap, tolerating concurrent deletion (`None` on `NotFound`, `SEC-003`, `CONCURRENCY-022`).
 pub fn snapshot_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SafetyError> {
-    if is_symlink_or_reparse_point(path) {
-        return Err(SafetyError::ReparsePointRefused(path.display().to_string()));
+    refuse_symlink_or_reparse(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SafetyError::ReparsePointRefused(path.display().to_string()));
+            }
+            if !meta.is_file() {
+                return Err(SafetyError::UnsafePath(format!(
+                    "expected regular file: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SafetyError::Io(e.to_string())),
     }
-    match read_file_with_retry(path, 5) {
-        Ok(b) => Ok(Some(b)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(SafetyError::Io(e.to_string())),
+
+    let fh = match open_regular_file_no_reparse(path, 5) {
+        Ok(f) => f,
+        Err(SafetyError::Io(msg)) if msg.starts_with("file not found:") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::new();
+    let mut limited = fh.take((MAX_SNAPSHOT_OR_BACKUP_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| SafetyError::Io(e.to_string()))?;
+    if buf.len() > MAX_SNAPSHOT_OR_BACKUP_BYTES {
+        return Err(SafetyError::Io(
+            "regular file snapshot exceeds 64 MiB safety cap".into(),
+        ));
     }
+    Ok(Some(buf))
 }

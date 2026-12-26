@@ -241,7 +241,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    let data_dir = resolve_user_data_dir(true).ok();
+    let data_dir = Some(resolve_user_data_dir(true).map_err(|e| scrub_pii(&e.to_string()))?);
     cleanup_stale_pid_marker(data_dir.as_deref());
     let catalog = load_game_catalog_for_engine(data_dir.as_deref());
     let transport: Arc<dyn ControllerTransport> =

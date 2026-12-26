@@ -12,6 +12,10 @@ use crate::reports::InputState;
 pub const DEFAULT_GYRO_SCALE_DPS_PER_LSB: f64 = 1.0 / 16.0;
 pub const DEFAULT_ACCEL_SCALE_G_PER_LSB: f64 = 1.0 / 8192.0;
 pub const SENSOR_TIMESTAMP_TICKS_PER_US: u32 = 3;
+/// Realistic physical stationary desk gyro bias limit (deg/s) for Zero-NVS desk tare (MATH-002 / BUG-011).
+pub const MAX_DESK_STILLNESS_GYRO_BIAS_DPS: f64 = 15.0;
+/// Maximum persisted software gyro tare bias magnitude permitted by settings schema (BUG-011).
+pub const MAX_PERSISTED_GYRO_TARE_BIAS_DPS: f64 = 50.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImuCalibration {
@@ -54,9 +58,13 @@ pub struct GyroTareOffset {
     pub max_stddev_dps: f64,
 }
 
-/// Computes a safe software-only gyro zero-bias offset from stationary desk samples (Zero-NVS).
-/// Rejects capture if fewer than `min_samples` are provided, any value is non-finite,
-/// or motion standard deviation exceeds `max_stillness_stddev_dps`.
+#[inline]
+fn canonical_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Computes a safe software-only gyro zero-bias offset from stationary desk samples (Zero-NVS)
+/// using Welford online mean/variance (MATH-002) and enforcing stationary bias bounds (BUG-011).
 pub fn compute_desk_stillness_tare(
     samples_dps: &[[f64; 3]],
     min_samples: usize,
@@ -72,30 +80,45 @@ pub fn compute_desk_stillness_tare(
             "invalid stillness threshold for gyro tare",
         ));
     }
-    let mut sum = [0.0f64; 3];
+    let mut count = 0usize;
+    let mut mean = [0.0f64; 3];
+    let mut m2 = [0.0f64; 3];
     for s in samples_dps {
+        count += 1;
+        let n = count as f64;
         for axis in 0..3 {
-            if !s[axis].is_finite() {
+            let x = s[axis];
+            if !x.is_finite() {
                 return Err(ProtocolError::InvalidCalibration(
                     "non-finite gyro sample during desk tare",
                 ));
             }
-            sum[axis] += s[axis];
+            let delta = x - mean[axis];
+            mean[axis] += delta / n;
+            let delta2 = x - mean[axis];
+            m2[axis] += delta * delta2;
+            if !mean[axis].is_finite() || !m2[axis].is_finite() {
+                return Err(ProtocolError::InvalidCalibration(
+                    "gyro sample magnitude overflowed Welford accumulator during desk tare",
+                ));
+            }
         }
     }
-    let n = samples_dps.len() as f64;
-    let mean = [sum[0] / n, sum[1] / n, sum[2] / n];
+    let total_n = samples_dps.len() as f64;
     let mut max_sd = 0.0f64;
     for axis in 0..3 {
-        let var = samples_dps
-            .iter()
-            .map(|s| {
-                let d = s[axis] - mean[axis];
-                d * d
-            })
-            .sum::<f64>()
-            / n;
+        let var = m2[axis] / total_n;
+        if !var.is_finite() || var < 0.0 {
+            return Err(ProtocolError::InvalidCalibration(
+                "invalid gyro variance during desk tare",
+            ));
+        }
         let sd = var.sqrt();
+        if !sd.is_finite() {
+            return Err(ProtocolError::InvalidCalibration(
+                "non-finite gyro stddev during desk tare",
+            ));
+        }
         if sd > max_sd {
             max_sd = sd;
         }
@@ -105,24 +128,65 @@ pub fn compute_desk_stillness_tare(
             "controller moved during desk stillness gyro tare",
         ));
     }
+    for val in &mut mean {
+        if !val.is_finite()
+            || val.abs() > MAX_DESK_STILLNESS_GYRO_BIAS_DPS
+            || val.abs() > MAX_PERSISTED_GYRO_TARE_BIAS_DPS
+        {
+            return Err(ProtocolError::InvalidCalibration(
+                "gyro bias exceeds physical stationary desk limit",
+            ));
+        }
+        *val = canonical_zero(*val);
+    }
     Ok(GyroTareOffset {
         bias_dps: mean,
         sample_count: samples_dps.len(),
-        max_stddev_dps: max_sd,
+        max_stddev_dps: canonical_zero(max_sd),
     })
 }
 
-/// Subtracts a software-only gyro tare bias from a calibrated IMU sample (Zero-NVS).
+/// Atomically subtracts a software-only gyro tare bias from a calibrated IMU sample (Zero-NVS, MATH-014).
 pub fn apply_gyro_tare(
     mut sample: CalibratedImuSample,
     tare: Option<GyroTareOffset>,
 ) -> CalibratedImuSample {
-    if let Some(t) = tare {
-        for axis in 0..3 {
-            if t.bias_dps[axis].is_finite() {
-                sample.gyro_dps[axis] -= t.bias_dps[axis];
+    if !sample.gyro_dps.iter().all(|v| v.is_finite())
+        || !sample.accel_g.iter().all(|v| v.is_finite())
+    {
+        sample.calibrated = false;
+        for v in &mut sample.gyro_dps {
+            if v.is_finite() {
+                *v = canonical_zero(*v);
             }
         }
+        return sample;
+    }
+    if let Some(t) = tare {
+        if !t.bias_dps.iter().all(|b| b.is_finite()) {
+            sample.calibrated = false;
+        } else {
+            let mut next_gyro = [0.0f64; 3];
+            let mut all_finite = true;
+            for axis in 0..3 {
+                let diff = sample.gyro_dps[axis] - t.bias_dps[axis];
+                if !diff.is_finite() {
+                    all_finite = false;
+                }
+                next_gyro[axis] = canonical_zero(diff);
+            }
+            if all_finite {
+                sample.gyro_dps = next_gyro;
+            } else {
+                sample.calibrated = false;
+            }
+        }
+    }
+    for v in &mut sample.gyro_dps {
+        *v = canonical_zero(*v);
+    }
+    for v in &mut sample.accel_g {
+        *v = canonical_zero(*v);
     }
     sample
 }

@@ -722,7 +722,9 @@ impl ProfileStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, CoreError> {
         let dir = dir.as_ref().to_path_buf();
         refuse_symlink_or_reparse(&dir)?;
-        if dir.exists() && !dir.is_dir() {
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && !meta.is_dir()
+        {
             return Err(CoreError::Storage(format!(
                 "profile path is not a directory: {}",
                 dir.display()
@@ -745,10 +747,10 @@ impl ProfileStore {
         let Some(ref dir) = self.dir else {
             return Ok(());
         };
-        if !dir.exists() {
+        refuse_symlink_or_reparse(dir)?;
+        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
             return Ok(());
         }
-        refuse_symlink_or_reparse(dir)?;
         let entries = fs::read_dir(dir)
             .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?;
         let mut paths: Vec<PathBuf> = entries
@@ -883,7 +885,7 @@ impl ProfileStore {
         if let Some(ref dir) = self.dir {
             let dest = dir.join(format!("{clean}.json"));
             refuse_symlink_or_reparse(&dest)?;
-            if dest.exists() {
+            if fs::symlink_metadata(&dest).is_ok() {
                 fs::remove_file(&dest)
                     .map_err(|e| CoreError::Storage(format!("remove {}: {e}", dest.display())))?;
             }

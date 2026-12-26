@@ -717,50 +717,7 @@ mod win32_pipe {
     }
 
     pub(crate) fn query_current_user_sid() -> Option<String> {
-        let mut token = HANDLE::default();
-        // SAFETY: Querying own current process token (`GetCurrentProcess`, never another PID) (WAIVER-006).
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-
-        let mut needed = 0u32;
-        // SAFETY: Querying required buffer size for TokenUser (WAIVER-006).
-        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-        if needed == 0 || needed > 4096 {
-            // SAFETY: Closing owned process token handle on early exit (WAIVER-006).
-            let _ = unsafe { CloseHandle(token) };
-            return None;
-        }
-        // Allocate 8-byte-aligned backing storage for TOKEN_USER on x64.
-        let qwords = (needed as usize).div_ceil(size_of::<u64>());
-        let mut buf = vec![0u64; qwords];
-        let mut out_len = (buf.len() * size_of::<u64>()) as u32;
-        // SAFETY: Reading TokenUser into 8-byte-aligned buffer (WAIVER-006).
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast()),
-                out_len,
-                &mut out_len,
-            )
-        }
-        .is_ok();
-        // SAFETY: Closing owned process token handle (WAIVER-006).
-        let _ = unsafe { CloseHandle(token) };
-        if !ok || (out_len as usize) < size_of::<TOKEN_USER>() {
-            return None;
-        }
-        // SAFETY: `buf` is 8-byte aligned and starts with a valid TOKEN_USER struct (WAIVER-006).
-        let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-        let mut sid_pwstr = PWSTR::null();
-        // SAFETY: Converting user SID to SDDL string; freed with LocalFree below (WAIVER-006).
-        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr) }.is_err() {
-            return None;
-        }
-        // SAFETY: `sid_pwstr` is valid NUL-terminated UTF-16 returned by ConvertSidToStringSidW (WAIVER-006).
-        let s = unsafe { sid_pwstr.to_string() }.ok();
-        // SAFETY: Freeing string allocated by ConvertSidToStringSidW (WAIVER-006).
-        let _ = unsafe { LocalFree(Some(HLOCAL(sid_pwstr.0.cast()))) };
-        s
+        ds5_safety::reparse::query_current_user_sid().ok()
     }
 
     pub(crate) fn create_user_dacl_pipe(

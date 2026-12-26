@@ -270,7 +270,9 @@ impl EasyPresetController {
             Some(state)
         };
         let try_load_or_quarantine = |p: &Path| -> Option<EasyModeState> {
-            if !p.exists() {
+            if ds5_safety::reparse::refuse_symlink_or_reparse(p).is_err()
+                || !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+            {
                 return None;
             }
             match read_bounded_json_file(p, MAX_CONFIG_BYTES) {

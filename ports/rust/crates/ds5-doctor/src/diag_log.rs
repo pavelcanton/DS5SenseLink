@@ -43,7 +43,9 @@ impl RotatingDiagLog {
     }
 
     pub fn read_tail(&self, max_bytes: usize) -> String {
-        if !self.path.is_file() || refuse_symlink_or_reparse(&self.path).is_err() {
+        if refuse_symlink_or_reparse(&self.path).is_err()
+            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
+        {
             return String::new();
         }
         let raw = read_file_with_retry(&self.path, 6)
@@ -69,7 +71,7 @@ impl RotatingDiagLog {
             {
                 return Err("refused symlink/reparse point during log rotation".to_string());
             }
-            if src.exists() {
+            if fs::symlink_metadata(&src).is_ok() {
                 let _ = rename_with_retry(&src, &dst, 8);
             }
         }

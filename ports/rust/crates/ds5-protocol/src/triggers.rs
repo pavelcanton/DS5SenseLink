@@ -74,31 +74,72 @@ pub enum TriggerSide {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "TriggerEffectWire")]
 pub struct TriggerEffect {
-    #[serde(default)]
     pub mode: TriggerMode,
-    #[serde(default)]
     pub position: u8,
-    #[serde(default = "default_end_position")]
     pub end_position: u8,
-    #[serde(default)]
     pub strength: u8,
-    #[serde(default = "default_snap_force")]
     pub snap_force: u8,
-    #[serde(default = "default_frequency")]
     pub frequency: u8,
-    #[serde(default = "default_first_foot")]
     pub first_foot: u8,
-    #[serde(default = "default_second_foot")]
     pub second_foot: u8,
-    #[serde(default = "default_amplitude_a")]
     pub amplitude_a: u8,
-    #[serde(default = "default_amplitude_b")]
     pub amplitude_b: u8,
-    #[serde(default = "default_period")]
     pub period: u8,
-    #[serde(default)]
     pub zones: Option<[u8; 10]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriggerEffectWire {
+    #[serde(default)]
+    mode: TriggerMode,
+    #[serde(default)]
+    position: u8,
+    #[serde(default = "default_end_position")]
+    end_position: u8,
+    #[serde(default)]
+    strength: u8,
+    #[serde(default = "default_snap_force")]
+    snap_force: u8,
+    #[serde(default = "default_frequency")]
+    frequency: u8,
+    #[serde(default = "default_first_foot")]
+    first_foot: u8,
+    #[serde(default = "default_second_foot")]
+    second_foot: u8,
+    #[serde(default = "default_amplitude_a")]
+    amplitude_a: u8,
+    #[serde(default = "default_amplitude_b")]
+    amplitude_b: u8,
+    #[serde(default = "default_period")]
+    period: u8,
+    #[serde(default)]
+    zones: Option<[u8; 10]>,
+}
+
+impl TryFrom<TriggerEffectWire> for TriggerEffect {
+    type Error = ProtocolError;
+
+    fn try_from(w: TriggerEffectWire) -> Result<Self, Self::Error> {
+        let eff = Self {
+            mode: w.mode,
+            position: w.position,
+            end_position: w.end_position,
+            strength: w.strength,
+            snap_force: w.snap_force,
+            frequency: w.frequency,
+            first_foot: w.first_foot,
+            second_foot: w.second_foot,
+            amplitude_a: w.amplitude_a,
+            amplitude_b: w.amplitude_b,
+            period: w.period,
+            zones: w.zones,
+        };
+        eff.validate()?;
+        Ok(eff)
+    }
 }
 
 fn default_end_position() -> u8 {
@@ -447,38 +488,52 @@ impl TriggerEffect {
     }
 
     pub fn sample_force_curve(&self) -> [f32; 10] {
+        #[inline]
+        fn round_unit_ties_even(val: f64) -> f32 {
+            if !val.is_finite() {
+                return 0.0;
+            }
+            let clamped = val.clamp(0.0, 1.0);
+            (((clamped * 1000.0).round_ties_even()) / 1000.0).clamp(0.0, 1.0) as f32
+        }
+
         match self.mode {
             TriggerMode::Off => [0.0; 10],
             TriggerMode::Feedback => self
                 .effective_zones()
-                .map(|v| (f32::from(v) / 8.0 * 1000.0).round() / 1000.0),
+                .map(|v| round_unit_ties_even(f64::from(v) / 8.0)),
             TriggerMode::Vibration => {
                 if self.frequency == 0 {
                     [0.0; 10]
                 } else {
                     self.effective_zones()
-                        .map(|v| (f32::from(v) / 8.0 * 1000.0).round() / 1000.0)
+                        .map(|v| round_unit_ties_even(f64::from(v) / 8.0))
                 }
             }
-            TriggerMode::Weapon => std::array::from_fn(|i| {
-                let idx = i as u8;
-                if idx >= self.position && idx < self.end_position {
-                    (f32::from(self.strength) / 8.0 * 1000.0).round() / 1000.0
-                } else {
-                    0.0
+            TriggerMode::Weapon => {
+                if self.strength == 0 {
+                    return [0.0; 10];
                 }
-            }),
+                let level = round_unit_ties_even(f64::from(self.strength) / 8.0);
+                std::array::from_fn(|i| {
+                    let idx = i as u8;
+                    if idx >= self.position && idx < self.end_position {
+                        level
+                    } else {
+                        0.0
+                    }
+                })
+            }
             TriggerMode::Bow => {
                 if self.strength == 0 || self.snap_force == 0 {
                     return [0.0; 10];
                 }
-                let steps = f32::from(self.end_position.saturating_sub(self.position)) + 1.0;
+                let steps = f64::from(self.end_position.saturating_sub(self.position)) + 1.0;
                 std::array::from_fn(|i| {
                     let idx = i as u8;
                     if idx >= self.position && idx <= self.end_position {
-                        let ratio = (f32::from(idx - self.position) + 1.0) / steps;
-                        (((f32::from(self.strength) / 8.0) * ratio).min(1.0) * 1000.0).round()
-                            / 1000.0
+                        let ratio = (f64::from(idx - self.position) + 1.0) / steps;
+                        round_unit_ties_even((f64::from(self.strength) / 8.0) * ratio)
                     } else {
                         0.0
                     }
@@ -499,12 +554,11 @@ impl TriggerEffect {
                 }
             }
             TriggerMode::Machine => {
-                if self.frequency == 0 {
+                if self.frequency == 0 || (self.amplitude_a == 0 && self.amplitude_b == 0) {
                     return [0.0; 10];
                 }
-                let peak = (f32::from(self.amplitude_a.max(self.amplitude_b)) / 7.0 * 1000.0)
-                    .round()
-                    / 1000.0;
+                let peak =
+                    round_unit_ties_even(f64::from(self.amplitude_a.max(self.amplitude_b)) / 7.0);
                 std::array::from_fn(|i| {
                     let idx = i as u8;
                     if idx >= self.position && idx <= self.end_position {

@@ -52,7 +52,9 @@ pub(crate) fn write_backup_journal(
 
 pub(crate) fn clear_backup_journal(data_dir: &Path) {
     let jp = journal_path(data_dir);
-    if jp.exists() {
+    if refuse_symlink_or_reparse(&jp).is_ok()
+        && std::fs::symlink_metadata(&jp).is_ok_and(|m| m.is_file())
+    {
         let _ = remove_file_with_retry(&jp, 6);
     }
 }
@@ -66,7 +68,9 @@ pub(crate) fn recover_backup_journal_on_startup(
     profiles: &mut ProfileStore,
 ) -> bool {
     let jp = journal_path(data_dir);
-    if !jp.is_file() || refuse_symlink_or_reparse(&jp).is_err() {
+    if refuse_symlink_or_reparse(&jp).is_err()
+        || !std::fs::symlink_metadata(&jp).is_ok_and(|m| m.is_file())
+    {
         return false;
     }
     let Ok(raw) = read_bounded_json_file(&jp, MAX_CONFIG_BYTES) else {

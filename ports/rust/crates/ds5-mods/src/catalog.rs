@@ -135,14 +135,14 @@ impl CatalogManager {
             mods.iter().map(|m| m.id.to_ascii_lowercase()).collect();
 
         if let Some(dir) = user_catalogs_dir
-            && dir.is_dir()
             && refuse_symlink_or_reparse(dir).is_ok()
+            && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         {
             // Load synced upstream catalogs if present, then overlay user custom additions.
             for fname in ["games_catalog.json", "user_games.json"] {
                 let p = dir.join(fname);
-                if p.is_file()
-                    && refuse_symlink_or_reparse(&p).is_ok()
+                if refuse_symlink_or_reparse(&p).is_ok()
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
                     && let Ok(txt) = fs::read_to_string(&p)
                     && txt.len() <= MAX_CATALOG_BYTES
                     && let Ok(extra_games) = serde_json::from_str::<Vec<CatalogGame>>(&txt)
@@ -151,8 +151,8 @@ impl CatalogManager {
                 }
             }
             let synced_mods = dir.join("mods_catalog.json");
-            if synced_mods.is_file()
-                && refuse_symlink_or_reparse(&synced_mods).is_ok()
+            if refuse_symlink_or_reparse(&synced_mods).is_ok()
+                && fs::symlink_metadata(&synced_mods).is_ok_and(|m| m.is_file())
                 && let Ok(txt) = fs::read_to_string(&synced_mods)
                 && txt.len() <= MAX_CATALOG_BYTES
                 && let Ok(extra_mods) = serde_json::from_str::<Vec<ModCatalogEntry>>(&txt)
@@ -165,8 +165,8 @@ impl CatalogManager {
                 merge_mods(&mut mods, extra_mods);
             }
             let user_mods = dir.join("user_mods.json");
-            if user_mods.is_file()
-                && refuse_symlink_or_reparse(&user_mods).is_ok()
+            if refuse_symlink_or_reparse(&user_mods).is_ok()
+                && fs::symlink_metadata(&user_mods).is_ok_and(|m| m.is_file())
                 && let Ok(txt) = fs::read_to_string(&user_mods)
                 && txt.len() <= MAX_CATALOG_BYTES
                 && let Ok(extra_mods) = serde_json::from_str::<Vec<ModCatalogEntry>>(&txt)

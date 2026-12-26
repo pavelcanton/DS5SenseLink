@@ -3,7 +3,6 @@
 //! deck overrides (QW-FEAT-02), software gyro tare (QW-FEAT-03), and crash-safe backup tx.
 
 use std::collections::VecDeque;
-use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -14,11 +13,11 @@ use ds5_audio::{
     AudioEndpointController, BtHapticsSink, LiveHapticsWorker, LiveSinkMode, MicDspTelemetry,
     MockAudioEndpointController, ProcessLoopbackMode,
 };
-use ds5_mods::{DsxUdpServer, decode_dsx_packet};
+use ds5_mods::DsxUdpServer;
 use ds5_protocol::calibration::{ImuCalibration, calibrate_input_state, parse_feature_calibration};
 use ds5_protocol::constants::AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS;
 use ds5_protocol::hardware::decode_edge_telemetry;
-use ds5_protocol::reports::{InputState, OutputCommand};
+use ds5_protocol::reports::{HidRumbleArbiter, InputState, OutputCommand};
 use ds5_protocol::triggers::TriggerEffect;
 use ds5_safety::pii::scrub_pii;
 use ds5_telemetry::{
@@ -53,15 +52,14 @@ use crate::engine::gyro_tare::{GyroTareCollector, TareStepOutcome, device_tare_k
 use crate::engine::helpers::{
     InitSnapshotParts, PowerLedContext, TransportBtSink, apply_power_and_led_overrides,
     build_disarm_output_command, build_dsx_callbacks, build_initial_snapshot,
-    build_telemetry_callback, decode_recipe_to_output, evaluate_mic_dsp_config, format_tx_hex,
-    input_meaningfully_changed, load_or_quarantine_settings, push_tx_wiretap,
-    sweep_startup_tmp_files,
+    build_telemetry_callback, decode_recipe_to_output, evaluate_mic_dsp_config,
+    export_transport_health_passport, format_tx_hex, input_meaningfully_changed,
+    load_or_quarantine_settings, push_tx_wiretap, record_tare_outcome,
+    send_or_apply_dsx_test_packet, sweep_startup_tmp_files,
 };
 use crate::error::CoreError;
 use crate::hardware_deck::{DeckOverrideEvaluator, DeckOverrideOutcome, HardwareDeck};
-use crate::health_bench::{
-    ActuatorBenchStep, HealthBench, PassportDeviceMeta, actuator_bench_command,
-};
+use crate::health_bench::{ActuatorBenchStep, HealthBench, actuator_bench_command};
 use crate::pnp_runtime::{
     CouchAction, CouchControlTracker, PnpAutomationState, PnpEvalContext, SecondaryPadsManager,
     WiretapBuffer, parse_board_revision_from_device,
@@ -93,6 +91,9 @@ pub(super) struct EngineActor {
     pending_easy_output: Option<EasyPresetOutput>,
     pending_auto_adapt_disable: bool,
     was_yielding: bool,
+    prev_idle_disarm: bool,
+    rumble_arbiter: HidRumbleArbiter,
+    last_imu_rx_s: Option<f64>,
     auto_chains: AutoChainStore,
     detector: GameDetector,
     yield_ctrl: YieldPolicyController,
@@ -312,6 +313,9 @@ impl EngineActor {
             pending_easy_output: None,
             pending_auto_adapt_disable: false,
             was_yielding: false,
+            prev_idle_disarm: false,
+            rumble_arbiter: HidRumbleArbiter::default(),
+            last_imu_rx_s: None,
             auto_chains,
             detector,
             yield_ctrl,
@@ -402,7 +406,7 @@ impl EngineActor {
                 dirty = true;
             }
             let active = self.tick(dirty);
-            thread::sleep(if dirty || active {
+            thread::park_timeout(if dirty || active {
                 TICK_INTERVAL
             } else {
                 IDLE_TICK_INTERVAL
@@ -424,6 +428,12 @@ impl EngineActor {
     }
 
     fn start_haptics_internal(&mut self, mode: LiveSinkMode) -> Result<(), CoreError> {
+        if !self.yield_ctrl.snapshot().paused
+            && self.transport.is_connected()
+            && let Some(stop_cmd) = self.rumble_arbiter.take_pre_vcm_stop_command()
+        {
+            let _ = self.transport.send_output(&stop_cmd);
+        }
         if mode == LiveSinkMode::Mock || self.transport.wire_mode() == ConnectionMode::Mock {
             self.haptics
                 .start_with_backends(
@@ -500,6 +510,8 @@ impl EngineActor {
         });
         self.transport = next_tr;
         self.last_sent_cmd = None;
+        self.rumble_arbiter.reset();
+        self.last_imu_rx_s = None;
         self.gyro_tare.cancel();
         let key = device_tare_key(&info);
         let bias = self
@@ -566,6 +578,7 @@ impl EngineActor {
         if self.transport.is_connected() {
             let _ = self.send_disarm_now();
         }
+        self.rumble_arbiter.reset();
         self.wiretap.push(
             self.now_ms(),
             "arbiter",
@@ -800,10 +813,15 @@ impl EngineActor {
                 if source == PrioritySource::Telemetry {
                     self.arbiter
                         .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
+                    self.arbiter
+                        .clear_layer_if_label(PrioritySource::ManualLab, "actuator_bench");
                 }
                 let res =
                     self.arbiter
                         .set_layer(source, *command, &label, ttl_s, restore_previous, now);
+                if res.is_ok() && reply.is_some() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -982,6 +1000,9 @@ impl EngineActor {
             EngineCommand::StartHaptics { mode, reply } => {
                 self.pnp.mark_user_started_haptics();
                 let res = self.start_haptics_internal(mode);
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -1048,7 +1069,7 @@ impl EngineActor {
             EngineCommand::RunActuatorBench { step } => {
                 let cmd = actuator_bench_command(step);
                 let ttl = if step == ActuatorBenchStep::Off {
-                    Some(0.3)
+                    Some(0.02)
                 } else {
                     Some(2.0)
                 };
@@ -1057,27 +1078,19 @@ impl EngineActor {
                     cmd,
                     "actuator_bench",
                     ttl,
-                    true,
+                    false,
                     now,
                 );
+                self.tick(true);
             }
             EngineCommand::ResetHealthBench => {
                 self.health.reset();
             }
             EngineCommand::ExportHealthPassport { reply } => {
-                let dev = self.transport.device_info();
-                let jitter = self.transport.jitter_snapshot();
-                let dongle = self.transport.ds5_dongle_snapshot();
-                let passport = self.health.build_passport_with_meta(
-                    PassportDeviceMeta {
-                        model: &dev.product_name,
-                        connection_mode: dev.connection_mode.as_str(),
-                        is_edge: dev.is_edge,
-                        is_ds5_dongle: dev.is_ds5_dongle || dongle.detected,
-                        firmware_version: dev.firmware_version.as_deref(),
-                        battery_percent: self.latest_input.battery_percent,
-                    },
-                    &jitter,
+                let passport = export_transport_health_passport(
+                    &self.health,
+                    self.transport.as_ref(),
+                    self.latest_input.battery_percent,
                 );
                 let _ = reply.send(passport);
             }
@@ -1248,52 +1261,16 @@ impl EngineActor {
                 }
             }
             EngineCommand::SendDsxTestPacket { packet_json, reply } => {
-                let dsx_st = self.dsx_server.status();
-                let res = if dsx_st.running && dsx_st.bound_port > 0 {
-                    UdpSocket::bind("127.0.0.1:0")
-                        .and_then(|sock| {
-                            sock.send_to(
-                                packet_json.as_bytes(),
-                                format!("127.0.0.1:{}", dsx_st.bound_port),
-                            )
-                        })
-                        .map(|_| ())
-                        .map_err(|e| CoreError::Storage(format!("DSX loopback test send: {e}")))
-                } else {
-                    match decode_dsx_packet(packet_json.as_bytes()) {
-                        Ok(decoded) => {
-                            if decoded.reset_to_user {
-                                self.arbiter.clear_layer(PrioritySource::ModUdp);
-                            }
-                            if let Some(cmd) = decoded.command {
-                                let ttl = if self.settings.dsx_ttl_seconds > 0.0 {
-                                    Some(self.settings.dsx_ttl_seconds)
-                                } else {
-                                    None
-                                };
-                                let _ = self.arbiter.set_layer(
-                                    PrioritySource::ModUdp,
-                                    cmd,
-                                    "dsx_test",
-                                    ttl,
-                                    false,
-                                    now,
-                                );
-                            }
-                            self.wiretap.push(
-                                self.now_ms(),
-                                "dsx",
-                                "DSX direct test packet",
-                                &format!(
-                                    "instr={} blocked={}",
-                                    decoded.instruction_count, decoded.blocked_opcodes
-                                ),
-                            );
-                            Ok(())
-                        }
-                        Err(e) => Err(CoreError::InvalidInput(e.to_string())),
-                    }
-                };
+                let ts_ms = self.now_ms();
+                let res = send_or_apply_dsx_test_packet(
+                    &self.dsx_server,
+                    &mut self.arbiter,
+                    &self.wiretap,
+                    self.settings.dsx_ttl_seconds,
+                    &packet_json,
+                    now,
+                    ts_ms,
+                );
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -1320,6 +1297,8 @@ impl EngineActor {
             EngineCommand::InjectTelemetryFrame { frame } => {
                 self.arbiter
                     .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
+                self.arbiter
+                    .clear_layer_if_label(PrioritySource::ManualLab, "actuator_bench");
                 let cmd = telemetry_to_output_command(&frame);
                 let label = if frame.is_race_on {
                     format!("telemetry_sim:{}", frame.source.as_str())
@@ -1441,32 +1420,8 @@ impl EngineActor {
             if input_changed || force_flush || self.gyro_tare.is_active() || self.dsu_running {
                 let cal = calibrate_input_state(&inp, self.imu_cal.as_ref());
                 if self.gyro_tare.is_active() {
-                    match self.gyro_tare.feed_sample(cal.gyro_dps, rx_now) {
-                        TareStepOutcome::Completed {
-                            bias_dps,
-                            stddev_dps,
-                        } => {
-                            self.dsu_server.set_slot_gyro_tare(0, bias_dps);
-                            let key = device_tare_key(&self.transport.device_info());
-                            self.settings.gyro_tare_by_device.insert(key, bias_dps);
-                            self.persist_settings();
-                            self.wiretap.push(
-                                self.now_ms(),
-                                "imu",
-                                "Desk-stillness gyro tare complete",
-                                &format!(
-                                    "bias=({:.3},{:.3},{:.3}) deg/s sd={:.3}",
-                                    bias_dps[0], bias_dps[1], bias_dps[2], stddev_dps
-                                ),
-                            );
-                        }
-                        TareStepOutcome::Failed(reason) => {
-                            self.last_error = Some(scrub_pii(&reason));
-                            self.wiretap
-                                .push(self.now_ms(), "imu", "Gyro tare rejected", &reason);
-                        }
-                        TareStepOutcome::Idle | TareStepOutcome::Collecting { .. } => {}
-                    }
+                    let out = self.gyro_tare.feed_sample(cal.gyro_dps, rx_now);
+                    self.apply_tare_outcome(out);
                 }
                 let bias = self.gyro_tare.active_bias();
                 let tared_gyro = [
@@ -1474,8 +1429,12 @@ impl EngineActor {
                     cal.gyro_dps[1] - bias[1],
                     cal.gyro_dps[2] - bias[2],
                 ];
-                self.ahrs
-                    .update(cal.accel_g, tared_gyro, TICK_INTERVAL.as_secs_f64());
+                let ahrs_dt_s = self
+                    .last_imu_rx_s
+                    .map(|prev| (rx_now - prev).clamp(0.000_5, 0.250))
+                    .unwrap_or(TICK_INTERVAL.as_secs_f64());
+                self.last_imu_rx_s = Some(rx_now);
+                self.ahrs.update(cal.accel_g, tared_gyro, ahrs_dt_s);
                 if self.dsu_running && !self.yield_ctrl.snapshot().paused {
                     self.dsu_server.push_slot_input(
                         0,
@@ -1489,6 +1448,17 @@ impl EngineActor {
             self.latest_input = inp;
         }
         let now = self.now_s();
+        if !self.transport.is_connected() {
+            if self.gyro_tare.is_active() {
+                self.gyro_tare.cancel();
+                self.apply_tare_outcome(TareStepOutcome::Failed(
+                    "gyro tare cancelled: controller disconnected".to_string(),
+                ));
+            }
+            self.last_imu_rx_s = None;
+        } else if let Some(out) = self.gyro_tare.poll_timeout(now) {
+            self.apply_tare_outcome(out);
+        }
 
         // HW-001: flush deferred auto_adapt=False only once BOTH L2 and R2 are released (< 16).
         if self.pending_auto_adapt_disable
@@ -1773,9 +1743,21 @@ impl EngineActor {
             resolved.command.audio_control = Some(AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS);
         }
 
-        self.haptics.set_rumble_motors(
-            resolved.command.motor_left.max(detent_motors.0),
-            resolved.command.motor_right.max(detent_motors.1),
+        let live_vcm_active = haptics_status.running && !should_pause_haptics;
+        if !yield_state.disarm_triggers && power_action != PowerAction::IdleDisarm {
+            resolved.command.motor_left = resolved.command.motor_left.max(detent_motors.0);
+            resolved.command.motor_right = resolved.command.motor_right.max(detent_motors.1);
+        }
+        self.haptics
+            .set_rumble_motors(resolved.command.motor_left, resolved.command.motor_right);
+
+        let entered_idle_disarm = power_action == PowerAction::IdleDisarm && !self.prev_idle_disarm;
+        self.prev_idle_disarm = power_action == PowerAction::IdleDisarm;
+        let mut wire_cmd = resolved.command.clone();
+        let one_shot_rumble_stop = self.rumble_arbiter.arbitrate(
+            &mut wire_cmd,
+            live_vcm_active,
+            entered_yield || entered_idle_disarm,
         );
 
         // BUG-008: While yield_state.paused is true, emit ONLY the single entered_yield disarm write;
@@ -1783,19 +1765,26 @@ impl EngineActor {
         let should_send = if yield_state.paused {
             entered_yield
         } else {
-            force_flush || exited_yield || self.last_sent_cmd.as_ref() != Some(&resolved.command)
+            force_flush
+                || exited_yield
+                || one_shot_rumble_stop
+                || self.last_sent_cmd.as_ref() != Some(&wire_cmd)
         };
 
         if should_send && self.transport.is_connected() {
-            match self.transport.send_output(&resolved.command) {
+            match self.transport.send_output(&wire_cmd) {
                 Ok(raw) => {
                     self.tx_count = self.tx_count.saturating_add(1);
                     self.last_tx_hex = format_tx_hex(&raw);
                     self.recorder.capture(&resolved.command, now);
-                    if self.last_sent_cmd.as_ref() != Some(&resolved.command) {
+                    if self.last_sent_cmd.as_ref() != Some(&wire_cmd) {
                         push_tx_wiretap(&self.wiretap, self.now_ms(), self.tx_count, &resolved, raw.len());
                     }
-                    self.last_sent_cmd = Some(resolved.command.clone());
+                    let mut stored = wire_cmd;
+                    if one_shot_rumble_stop {
+                        stored.enable_rumble = false;
+                    }
+                    self.last_sent_cmd = Some(stored);
                     self.last_error = None;
                 }
                 Err(e) => {
@@ -1956,6 +1945,20 @@ impl EngineActor {
             last_error: self.last_error.clone(),
         }));
         active
+    }
+
+    fn apply_tare_outcome(&mut self, outcome: TareStepOutcome) {
+        if record_tare_outcome(
+            outcome,
+            &self.dsu_server,
+            self.transport.as_ref(),
+            &mut self.settings,
+            &self.wiretap,
+            &mut self.last_error,
+            self.now_ms(),
+        ) {
+            self.persist_settings();
+        }
     }
 
     fn send_disarm_now(&self) -> Result<(), CoreError> {

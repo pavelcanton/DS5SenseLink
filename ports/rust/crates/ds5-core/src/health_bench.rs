@@ -62,14 +62,17 @@ pub fn actuator_bench_command(step: ActuatorBenchStep) -> OutputCommand {
         ActuatorBenchStep::L2Soft => {
             cmd.left_trigger = Some(soft);
             cmd.right_trigger = Some(TriggerEffect::off());
+            cmd.enable_rumble = true;
         }
         ActuatorBenchStep::R2Soft => {
             cmd.left_trigger = Some(TriggerEffect::off());
             cmd.right_trigger = Some(soft);
+            cmd.enable_rumble = true;
         }
         ActuatorBenchStep::BothMedium => {
             cmd.left_trigger = Some(med.clone());
             cmd.right_trigger = Some(med);
+            cmd.enable_rumble = true;
         }
         ActuatorBenchStep::RumbleLeft => {
             cmd.left_trigger = Some(TriggerEffect::off());

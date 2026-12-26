@@ -807,7 +807,9 @@ pub fn atomic_write_json_file(path: &Path, content: &str) -> Result<(), CoreErro
 
 /// Sweep orphan `.tmp.<pid>` files left behind in `dir` after a hard `TerminateProcess` crash.
 pub fn sweep_stale_tmp_files(dir: &Path) {
-    if !dir.is_dir() || refuse_symlink_or_reparse(dir).is_err() {
+    if refuse_symlink_or_reparse(dir).is_err()
+        || !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+    {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -819,7 +821,7 @@ pub fn sweep_stale_tmp_files(dir: &Path) {
             && name.starts_with('.')
             && name.contains(".tmp.")
             && refuse_symlink_or_reparse(&p).is_ok()
-            && p.is_file()
+            && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
         {
             let _ = fs::remove_file(&p);
         }
@@ -828,7 +830,9 @@ pub fn sweep_stale_tmp_files(dir: &Path) {
 
 /// Quarantine a corrupt JSON file atomically without clobbering prior backups (CONCURRENCY-022).
 pub fn quarantine_corrupt_file(path: &Path) {
-    if !path.is_file() || refuse_symlink_or_reparse(path).is_err() {
+    if refuse_symlink_or_reparse(path).is_err()
+        || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    {
         return;
     }
     if let Ok(bytes) = fs::read(path)

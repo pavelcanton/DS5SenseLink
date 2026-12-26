@@ -20,7 +20,21 @@ use crate::device_fx::{MultiPadManager, PadSlotId};
 
 const MAX_WIRETAP_ENTRIES: usize = 128;
 const SNAPSHOT_WIRETAP_LIMIT: usize = 48;
+const MAX_WIRETAP_CHANNEL_BYTES: usize = 64;
+const MAX_WIRETAP_SUMMARY_BYTES: usize = 512;
+const MAX_WIRETAP_DETAIL_BYTES: usize = 2048;
 const MUTE_LONG_PRESS_S: f64 = 0.8;
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WiretapEntry {
@@ -44,6 +58,9 @@ struct WiretapInner {
 
 impl WiretapBuffer {
     pub fn push(&self, ts_ms: u64, channel: &str, summary: &str, detail: &str) {
+        let clean_channel = truncate_utf8_prefix(channel, MAX_WIRETAP_CHANNEL_BYTES).to_string();
+        let clean_summary = scrub_pii(truncate_utf8_prefix(summary, MAX_WIRETAP_SUMMARY_BYTES));
+        let clean_detail = scrub_pii(truncate_utf8_prefix(detail, MAX_WIRETAP_DETAIL_BYTES));
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.next_seq = g.next_seq.saturating_add(1);
         let seq = g.next_seq;
@@ -53,9 +70,9 @@ impl WiretapBuffer {
         g.entries.push_back(WiretapEntry {
             seq,
             ts_ms,
-            channel: channel.to_string(),
-            summary: scrub_pii(summary),
-            detail: scrub_pii(detail),
+            channel: clean_channel,
+            summary: clean_summary,
+            detail: clean_detail,
         });
     }
 

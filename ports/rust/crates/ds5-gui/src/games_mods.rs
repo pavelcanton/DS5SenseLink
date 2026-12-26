@@ -16,6 +16,7 @@ use ds5_mods::{
 };
 use ds5_safety::paths::resolve_user_data_dir;
 use ds5_safety::pii::scrub_pii;
+use ds5_safety::reparse::refuse_symlink_or_reparse;
 use egui::{RichText, Ui};
 
 use crate::i18n::{Lang, Tr};
@@ -90,7 +91,13 @@ fn load_installed_with_health(data_dir: Option<&std::path::Path>) -> Vec<Install
     let Some(dir) = data_dir else {
         return Vec::new();
     };
-    let Ok(inst) = ModInstaller::new(dir.join("downloads/backups")) else {
+    let backups_dir = dir.join("downloads/backups");
+    if refuse_symlink_or_reparse(&backups_dir).is_err()
+        || !std::fs::symlink_metadata(&backups_dir).is_ok_and(|m| m.is_dir())
+    {
+        return Vec::new();
+    }
+    let Ok(inst) = ModInstaller::new(backups_dir) else {
         return Vec::new();
     };
     let Ok(list) = inst.list_installed() else {
@@ -813,7 +820,15 @@ impl GamesModsState {
                         match resolve_user_data_dir(false)
                             .map_err(|e| e.to_string())
                             .and_then(|data_dir| {
-                                let inst = ModInstaller::new(data_dir.join("downloads/backups"))
+                                let backups_dir = data_dir.join("downloads/backups");
+                                refuse_symlink_or_reparse(&backups_dir)
+                                    .map_err(|e| e.to_string())?;
+                                if !std::fs::symlink_metadata(&backups_dir)
+                                    .is_ok_and(|m| m.is_dir())
+                                {
+                                    return Err("mod backups directory not initialized".into());
+                                }
+                                let inst = ModInstaller::new(backups_dir)
                                     .map_err(|e| e.to_string())?;
                                 inst.uninstall_tx(&tx).map_err(|e| e.to_string())?;
                                 Ok(load_installed_with_health(Some(&data_dir)))

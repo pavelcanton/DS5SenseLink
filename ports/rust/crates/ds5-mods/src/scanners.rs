@@ -58,7 +58,9 @@ pub fn scan_installed_games(
     for base in standard_drive_bases() {
         for &(launcher, sub) in launcher_subpaths {
             let dir = base.join(sub);
-            if dir.is_dir() && refuse_symlink_or_reparse(&dir).is_ok() {
+            if refuse_symlink_or_reparse(&dir).is_ok()
+                && fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            {
                 candidate_roots.push((launcher, dir));
             }
         }
@@ -84,13 +86,13 @@ pub fn scan_installed_games(
             continue;
         }
         let long_custom = ds5_safety::paths::resolve_longest_long_path(custom);
-        if custom.is_dir()
+        if refuse_symlink_or_reparse(custom).is_ok()
+            && refuse_symlink_or_reparse(&long_custom).is_ok()
+            && fs::symlink_metadata(custom).is_ok_and(|m| m.is_dir())
             && !ds5_safety::paths::is_protected_user_dot_dir(custom)
             && !ds5_safety::paths::is_protected_user_dot_dir(&long_custom)
             && !ds5_safety::paths::is_protected_system_dir(custom)
             && !ds5_safety::paths::is_protected_system_dir(&long_custom)
-            && refuse_symlink_or_reparse(custom).is_ok()
-            && refuse_symlink_or_reparse(&long_custom).is_ok()
         {
             scan_root_for_catalog(
                 custom,
@@ -110,7 +112,9 @@ fn default_steam_roots() -> Vec<PathBuf> {
     for env_key in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
         if let Ok(base) = std::env::var(env_key) {
             let p = PathBuf::from(base).join("Steam");
-            if p.is_dir() && refuse_symlink_or_reparse(&p).is_ok() {
+            if refuse_symlink_or_reparse(&p).is_ok()
+                && fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+            {
                 roots.push(p);
             }
         }
@@ -138,7 +142,9 @@ fn standard_drive_bases() -> Vec<PathBuf> {
 pub fn parse_steam_library_folders(steam_root: &Path) -> Vec<PathBuf> {
     let mut libs = vec![steam_root.to_path_buf()];
     let vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
-    if !vdf.is_file() || refuse_symlink_or_reparse(&vdf).is_err() {
+    if refuse_symlink_or_reparse(&vdf).is_err()
+        || !fs::symlink_metadata(&vdf).is_ok_and(|m| m.is_file())
+    {
         return libs;
     }
     let Ok(text) = fs::read_to_string(&vdf) else {
@@ -154,7 +160,10 @@ pub fn parse_steam_library_folders(steam_root: &Path) -> Vec<PathBuf> {
                     continue;
                 }
                 let p = PathBuf::from(raw);
-                if p.is_dir() && refuse_symlink_or_reparse(&p).is_ok() && !libs.contains(&p) {
+                if refuse_symlink_or_reparse(&p).is_ok()
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+                    && !libs.contains(&p)
+                {
                     libs.push(p);
                 }
             }
@@ -172,7 +181,9 @@ fn parse_epic_installed_dirs() -> Vec<PathBuf> {
         .join("Epic")
         .join("UnrealEngineLauncher")
         .join("LauncherInstalled.dat");
-    if !manifest.is_file() || refuse_symlink_or_reparse(&manifest).is_err() {
+    if refuse_symlink_or_reparse(&manifest).is_err()
+        || !fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file())
+    {
         return dirs;
     }
     let Ok(txt) = fs::read_to_string(&manifest) else {
@@ -188,7 +199,9 @@ fn parse_epic_installed_dirs() -> Vec<PathBuf> {
                     continue;
                 }
                 let p = PathBuf::from(loc);
-                if p.is_dir() && refuse_symlink_or_reparse(&p).is_ok() {
+                if refuse_symlink_or_reparse(&p).is_ok()
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+                {
                     dirs.push(p);
                 }
             }

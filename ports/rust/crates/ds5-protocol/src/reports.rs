@@ -146,13 +146,22 @@ impl FirmwareInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingInfo {
     pub mac_address: String,
     pub host_mac_address: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+impl std::fmt::Debug for PairingInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingInfo")
+            .field("mac_address", &"<redacted>")
+            .field("host_mac_address", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputCommand {
     pub left_trigger: Option<TriggerEffect>,
     pub right_trigger: Option<TriggerEffect>,
@@ -178,16 +187,47 @@ pub struct OutputCommand {
     pub allow_unofficial_triggers: bool,
 }
 
+impl Default for OutputCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OutputCommand {
     pub fn new() -> Self {
         Self {
+            left_trigger: None,
+            right_trigger: None,
+            motor_left: 0,
+            motor_right: 0,
+            enable_rumble: false,
+            preserve_audio_haptics: None,
+            lightbar_rgb: None,
+            lightbar_fade_out: false,
+            player_leds: None,
             player_leds_instant: true,
+            led_brightness: LedBrightness::High,
+            explicit_led_brightness: false,
+            mute_led: None,
+            mute_control: None,
+            speaker_volume: None,
+            headphone_volume: None,
+            mic_volume: None,
+            audio_control: None,
+            audio_control2: None,
+            motor_power_reduction: None,
+            haptic_lpf: None,
             allow_unofficial_triggers: true,
-            ..Self::default()
         }
     }
 
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        if let Some(ref lt) = self.left_trigger {
+            lt.encode(self.allow_unofficial_triggers)?;
+        }
+        if let Some(ref rt) = self.right_trigger {
+            rt.encode(self.allow_unofficial_triggers)?;
+        }
         if let Some(pl) = self.player_leds
             && pl > 0x1F
         {
@@ -219,6 +259,71 @@ impl OutputCommand {
             });
         }
         Ok(())
+    }
+}
+
+/// Transition-aware DualSense HID rumble vs VCM audio-haptics arbitrator (PROTO-006).
+///
+/// Mirrors Linux `hid-playstation.c` one-shot `update_rumble` semantics:
+/// - Emits a one-shot HID stop-rumble packet (`motor_left=0, motor_right=0, enable_rumble=true`)
+///   whenever active HID rumble transitions to `(0, 0)` or an explicit disarm occurs.
+/// - Clears `enable_rumble = false` (`HAPTICS_SELECT = 0x00`) on all subsequent idle reports.
+/// - Never asserts `HAPTICS_SELECT (0x02)` while `LiveHapticsWorker` is streaming VCM PCM audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HidRumbleArbiter {
+    hid_motors_active: bool,
+}
+
+impl HidRumbleArbiter {
+    pub fn is_active(&self) -> bool {
+        self.hid_motors_active
+    }
+
+    pub fn reset(&mut self) {
+        self.hid_motors_active = false;
+    }
+
+    /// If HID rumble motors were spinning prior to starting Live VCM audio haptics,
+    /// returns a one-shot stop-rumble `OutputCommand` and resets `hid_motors_active`.
+    pub fn take_pre_vcm_stop_command(&mut self) -> Option<OutputCommand> {
+        if !self.hid_motors_active {
+            return None;
+        }
+        self.hid_motors_active = false;
+        let mut stop = OutputCommand::new();
+        stop.enable_rumble = true;
+        Some(stop)
+    }
+
+    /// Arbitrates `cmd` in place and returns `true` iff a one-shot HID stop-rumble write must be flushed.
+    pub fn arbitrate(
+        &mut self,
+        cmd: &mut OutputCommand,
+        live_vcm_active: bool,
+        force_one_shot_stop: bool,
+    ) -> bool {
+        if live_vcm_active {
+            self.hid_motors_active = false;
+            cmd.motor_left = 0;
+            cmd.motor_right = 0;
+            cmd.enable_rumble = false;
+            return false;
+        }
+        if !force_one_shot_stop && (cmd.motor_left > 0 || cmd.motor_right > 0) {
+            cmd.enable_rumble = true;
+            self.hid_motors_active = true;
+            return false;
+        }
+        cmd.motor_left = 0;
+        cmd.motor_right = 0;
+        if self.hid_motors_active || force_one_shot_stop {
+            self.hid_motors_active = false;
+            cmd.enable_rumble = true;
+            true
+        } else {
+            cmd.enable_rumble = false;
+            false
+        }
     }
 }
 
@@ -425,15 +530,94 @@ pub fn parse_bt_input_report(
     Ok(BtInputPacket::Gameplay(parse_common_input(&report[2..])))
 }
 
-fn decode_clean_ascii_field(raw: &[u8]) -> String {
+pub(crate) fn decode_clean_ascii_field(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    raw[..end]
-        .iter()
-        .filter(|&&b| (0x20..=0x7E).contains(&b))
-        .map(|&b| char::from(b))
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let slice = &raw[..end];
+    let mut out = String::with_capacity(slice.len());
+    let mut i = 0usize;
+    while i < slice.len() {
+        let b = slice[i];
+        if b == 0x1B {
+            i += 1;
+            if i >= slice.len() {
+                break;
+            }
+            match slice[i] {
+                b'[' => {
+                    i += 1;
+                    while i < slice.len() && (0x30..=0x3F).contains(&slice[i]) {
+                        i += 1;
+                    }
+                    while i < slice.len() && (0x20..=0x2F).contains(&slice[i]) {
+                        i += 1;
+                    }
+                    if i < slice.len() && (0x40..=0x7E).contains(&slice[i]) {
+                        i += 1;
+                    }
+                }
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    while i < slice.len() {
+                        if slice[i] == 0x07 || slice[i] == 0x9C {
+                            i += 1;
+                            break;
+                        }
+                        if slice[i] == 0x1B && slice.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                0x20..=0x2F => {
+                    while i < slice.len() && (0x20..=0x2F).contains(&slice[i]) {
+                        i += 1;
+                    }
+                    if i < slice.len() && (0x30..=0x7E).contains(&slice[i]) {
+                        i += 1;
+                    }
+                }
+                0x30..=0x7E => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if b == 0x9B {
+            i += 1;
+            while i < slice.len() && (0x30..=0x3F).contains(&slice[i]) {
+                i += 1;
+            }
+            while i < slice.len() && (0x20..=0x2F).contains(&slice[i]) {
+                i += 1;
+            }
+            if i < slice.len() && (0x40..=0x7E).contains(&slice[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if b == 0x9D {
+            i += 1;
+            while i < slice.len() {
+                if slice[i] == 0x07 || slice[i] == 0x9C {
+                    i += 1;
+                    break;
+                }
+                if slice[i] == 0x1B && slice.get(i + 1) == Some(&b'\\') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (0x20..=0x7E).contains(&b) {
+            out.push(char::from(b));
+        }
+        i += 1;
+    }
+    out.trim().to_string()
 }
 
 pub fn parse_feature_firmware_info(
@@ -646,27 +830,24 @@ pub fn build_bt_haptics_report(
     Ok(buf)
 }
 
-fn append_sized_tlv(
+fn append_sized_tlv<const N: usize>(
     buf: &mut [u8],
     cursor: usize,
     tag: BtTlvTag,
-    payload: &[u8],
+    payload: &[u8; N],
     limit: usize,
 ) -> Result<usize, ProtocolError> {
-    if payload.len() > 255 {
-        return Err(ProtocolError::CapacityExceeded(format!(
-            "TLV 0x{:02X} payload exceeds 255 bytes",
-            tag as u8
-        )));
+    const {
+        assert!(N <= 255);
     }
-    let needed = 2 + payload.len();
+    let needed = 2 + N;
     if cursor + needed > limit {
         return Err(ProtocolError::CapacityExceeded(format!(
             "BT report body capacity ({limit}B) exceeded at offset {cursor}"
         )));
     }
     buf[cursor] = (tag as u8) | BT_TLV_SIZED_FLAG;
-    buf[cursor + 1] = payload.len() as u8;
+    buf[cursor + 1] = N as u8;
     buf[cursor + 2..cursor + needed].copy_from_slice(payload);
     Ok(cursor + needed)
 }

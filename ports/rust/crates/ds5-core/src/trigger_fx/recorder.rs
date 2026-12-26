@@ -73,6 +73,7 @@ pub struct RecordingReplayer {
     active: Option<TriggerRecording>,
     started_at_s: f64,
     cursor: usize,
+    prev_had_rumble: bool,
 }
 
 impl RecordingReplayer {
@@ -88,11 +89,13 @@ impl RecordingReplayer {
         };
         self.started_at_s = now_s;
         self.cursor = 0;
+        self.prev_had_rumble = false;
     }
 
     pub fn stop(&mut self) {
         self.active = None;
         self.cursor = 0;
+        self.prev_had_rumble = false;
     }
 
     pub fn poll(&mut self, now_s: f64) -> Option<OutputCommand> {
@@ -101,18 +104,21 @@ impl RecordingReplayer {
         let mut latest = None;
         while self.cursor < rec.events.len() && rec.events[self.cursor].offset_s <= elapsed {
             let ev = &rec.events[self.cursor];
+            let has_rumble = ev.motor_left > 0 || ev.motor_right > 0;
             let mut cmd = OutputCommand::new();
             cmd.left_trigger = ev.left_trigger.as_ref().and_then(|t| t.to_effect().ok());
             cmd.right_trigger = ev.right_trigger.as_ref().and_then(|t| t.to_effect().ok());
             cmd.lightbar_rgb = ev.lightbar_rgb;
             cmd.motor_left = ev.motor_left;
             cmd.motor_right = ev.motor_right;
-            cmd.enable_rumble = ev.motor_left > 0 || ev.motor_right > 0;
+            cmd.enable_rumble = has_rumble || self.prev_had_rumble;
+            self.prev_had_rumble = has_rumble;
             latest = Some(cmd);
             self.cursor += 1;
         }
         if self.cursor >= rec.events.len() {
             self.active = None;
+            self.prev_had_rumble = false;
         }
         latest
     }

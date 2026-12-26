@@ -5,9 +5,11 @@ use ds5_safety::pii::scrub_pii;
 use ds5_transport::DeviceInfo;
 
 const TARE_DURATION_S: f64 = 2.0;
+const TARE_INPUT_STALL_GRACE_S: f64 = 0.5;
 const TARE_MIN_SAMPLES: usize = 16;
 const TARE_MAX_SAMPLES: usize = 512;
 const TARE_MAX_STILLNESS_STDDEV_DPS: f64 = 2.0;
+const MAX_TARE_BIAS_DPS: f64 = 50.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TareStepOutcome {
@@ -27,7 +29,10 @@ pub(crate) struct GyroTareCollector {
 
 impl GyroTareCollector {
     pub(crate) fn set_active_bias(&mut self, bias_dps: [f64; 3]) {
-        if bias_dps.iter().all(|v| v.is_finite() && v.abs() <= 50.0) {
+        if bias_dps
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_TARE_BIAS_DPS)
+        {
             self.active_bias_dps = bias_dps;
         }
     }
@@ -62,6 +67,34 @@ impl GyroTareCollector {
         self.active_bias_dps = [0.0; 3];
     }
 
+    fn finalize_samples(&mut self) -> TareStepOutcome {
+        self.started_at_s = None;
+        let res = compute_desk_stillness_tare(
+            &self.samples,
+            TARE_MIN_SAMPLES,
+            TARE_MAX_STILLNESS_STDDEV_DPS,
+        );
+        self.samples.clear();
+        match res {
+            Ok(offset)
+                if offset
+                    .bias_dps
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= MAX_TARE_BIAS_DPS) =>
+            {
+                self.active_bias_dps = offset.bias_dps;
+                TareStepOutcome::Completed {
+                    bias_dps: offset.bias_dps,
+                    stddev_dps: offset.max_stddev_dps,
+                }
+            }
+            Ok(_) => TareStepOutcome::Failed(
+                "gyro tare bias exceeds +-50 deg/s safety bound".to_string(),
+            ),
+            Err(e) => TareStepOutcome::Failed(e.to_string()),
+        }
+    }
+
     pub(crate) fn feed_sample(&mut self, gyro_dps: [f64; 3], now_s: f64) -> TareStepOutcome {
         let Some(t0) = self.started_at_s else {
             return TareStepOutcome::Idle;
@@ -75,23 +108,25 @@ impl GyroTareCollector {
                 progress: (elapsed / TARE_DURATION_S).clamp(0.0, 1.0) as f32,
             };
         }
-        self.started_at_s = None;
-        let res = compute_desk_stillness_tare(
-            &self.samples,
-            TARE_MIN_SAMPLES,
-            TARE_MAX_STILLNESS_STDDEV_DPS,
-        );
-        self.samples.clear();
-        match res {
-            Ok(offset) => {
-                self.active_bias_dps = offset.bias_dps;
-                TareStepOutcome::Completed {
-                    bias_dps: offset.bias_dps,
-                    stddev_dps: offset.max_stddev_dps,
-                }
-            }
-            Err(e) => TareStepOutcome::Failed(e.to_string()),
+        self.finalize_samples()
+    }
+
+    pub(crate) fn poll_timeout(&mut self, now_s: f64) -> Option<TareStepOutcome> {
+        let t0 = self.started_at_s?;
+        let elapsed = (now_s - t0).max(0.0);
+        if elapsed < TARE_DURATION_S {
+            return None;
         }
+        if self.samples.len() >= TARE_MIN_SAMPLES {
+            return Some(self.finalize_samples());
+        }
+        if elapsed >= TARE_DURATION_S + TARE_INPUT_STALL_GRACE_S {
+            self.cancel();
+            return Some(TareStepOutcome::Failed(
+                "gyro tare timed out waiting for HID input".to_string(),
+            ));
+        }
+        None
     }
 }
 
