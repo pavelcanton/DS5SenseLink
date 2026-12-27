@@ -1,4 +1,5 @@
-//! Opt-in Audio-to-Trigger (A2T) transient recoil synthesizer (official opcodes only, BT rate-guarded).
+//! Opt-in Audio-to-Trigger (A2T) transient recoil synthesizer (official opcodes only,
+//! exact fractional Bluetooth rate & inter-pulse spacing guard, `PROTO-023` & `BUG-021`).
 
 use std::collections::VecDeque;
 
@@ -133,7 +134,8 @@ impl AudioTriggerConfig {
 pub struct AudioTriggerEngine {
     config: AudioTriggerConfig,
     ema_floor: f64,
-    last_fire_s: f64,
+    last_fire_s: Option<f64>,
+    last_seen_now_s: Option<f64>,
     fire_timestamps: VecDeque<f64>,
     fire_count: u64,
 }
@@ -144,7 +146,8 @@ impl AudioTriggerEngine {
         Ok(Self {
             config,
             ema_floor: 0.0,
-            last_fire_s: -1e9,
+            last_fire_s: None,
+            last_seen_now_s: None,
             fire_timestamps: VecDeque::with_capacity(64),
             fire_count: 0,
         })
@@ -176,9 +179,16 @@ impl AudioTriggerEngine {
         mode: ConnectionMode,
         now_s: f64,
     ) -> Option<(OutputCommand, f64)> {
-        if !self.config.enabled || !audio_peak.is_finite() {
+        // BUG-021 / PROTO-023: reject non-finite or backward now_s BEFORE mutating EMA or rate-limiter queues.
+        if !self.config.enabled
+            || !audio_peak.is_finite()
+            || !now_s.is_finite()
+            || self.last_seen_now_s.is_some_and(|prev| now_s < prev)
+        {
             return None;
         }
+        self.last_seen_now_s = Some(now_s);
+
         let level = f64::from(audio_peak.clamp(0.0, 1.0));
         let delta = level - self.ema_floor;
         self.ema_floor += EMA_ALPHA * (level - self.ema_floor);
@@ -189,12 +199,23 @@ impl AudioTriggerEngine {
         if self.config.require_ads_l2 && input.l2 < ADS_L2_THRESHOLD {
             return None;
         }
+
+        let max_hz = match mode {
+            ConnectionMode::Bluetooth => self.config.bt_max_hz,
+            ConnectionMode::Usb | ConnectionMode::Mock => USB_MAX_HZ,
+        };
         let cooldown_s = f64::from(self.config.cooldown_ms) / 1000.0;
-        if now_s - self.last_fire_s < cooldown_s {
+        // PROTO-023: enforce minimum inter-pulse spacing (1.0 / max_hz) so cooldown_ms=50 cannot
+        // emit 20 Hz bursts over Bluetooth when bt_max_hz <= 10.0.
+        let min_spacing_s = cooldown_s.max(1.0 / max_hz);
+        if self
+            .last_fire_s
+            .is_some_and(|last| now_s - last < min_spacing_s)
+        {
             return None;
         }
 
-        // Sliding 1-second transport rate guard (BT <= 10 Hz, USB <= 30 Hz).
+        // Sliding 1.0-second transport rate guard using exact floor budget (fixes fractional bt_max_hz off-by-one).
         while self
             .fire_timestamps
             .front()
@@ -202,15 +223,11 @@ impl AudioTriggerEngine {
         {
             self.fire_timestamps.pop_front();
         }
-        let max_hz = match mode {
-            ConnectionMode::Bluetooth => self.config.bt_max_hz,
-            ConnectionMode::Usb | ConnectionMode::Mock => USB_MAX_HZ,
-        };
-        if (self.fire_timestamps.len() as f64) >= max_hz {
+        let max_per_sec = (max_hz.floor() as usize).max(1);
+        if self.fire_timestamps.len() >= max_per_sec {
             return None;
         }
 
-        // Official opcodes only (0x21 / 0x25 / 0x26).
         let eff = match self.config.effect_style {
             AudioTriggerStyle::RecoilKick => TriggerEffect {
                 mode: TriggerMode::Weapon,
@@ -257,7 +274,7 @@ impl AudioTriggerEngine {
             cmd.right_trigger = Some(eff);
         }
 
-        self.last_fire_s = now_s;
+        self.last_fire_s = Some(now_s);
         self.fire_timestamps.push_back(now_s);
         self.fire_count = self.fire_count.saturating_add(1);
         let ttl_s = f64::from(self.config.pulse_ms) / 1000.0;

@@ -246,6 +246,18 @@ fn yield_policy_health_circularity_passport_and_config_backup() -> TestResult {
         };
         bench.record(&inp, f64::from(deg) * 0.001);
     }
+    // MATH-011: 0 rest center samples must report InsufficientData until >= 30 rest samples exist.
+    assert_eq!(bench.summary().overall_grade, HealthGrade::InsufficientData);
+    for i in 0..35 {
+        let rest_inp = InputState {
+            lx: 128,
+            ly: 128,
+            rx: 128,
+            ry: 128,
+            ..InputState::default()
+        };
+        bench.record(&rest_inp, 0.500 + f64::from(i) * 0.004);
+    }
     let summary = bench.summary();
     assert_eq!(summary.left_stick.sectors_hit, 36);
     assert!(summary.left_stick.avg_circularity_error_pct < 3.0);

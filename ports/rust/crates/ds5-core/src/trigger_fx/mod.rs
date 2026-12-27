@@ -8,8 +8,11 @@ mod recorder;
 pub use audio_trigger::{
     AudioTriggerConfig, AudioTriggerEngine, AudioTriggerStyle, AudioTriggerTarget,
 };
-pub use detents::TriggerDetentsConfig;
-pub(crate) use detents::TriggerDetentsEngine;
-pub use reactive::{ReactiveEvalMeta, ReactiveTriggerConfig, ReactiveTriggerEngine};
-pub use recorder::TriggerRecording;
-pub(crate) use recorder::{RecordingReplayer, SessionRecorder};
+pub use detents::{TriggerDetentsConfig, TriggerDetentsEngine};
+pub use reactive::{
+    DEFAULT_MIN_BT_INTERVAL_S, MAX_MIN_BT_INTERVAL_S, ReactiveEvalMeta, ReactiveTriggerConfig,
+    ReactiveTriggerEngine,
+};
+pub use recorder::{
+    MAX_RECORDING_EVENTS, RecordedEvent, RecordingReplayer, SessionRecorder, TriggerRecording,
+};

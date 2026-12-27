@@ -1,4 +1,6 @@
-//! Automatic yield/pause policy preventing HID/audio conflicts with native DualSense games.
+//! Automatic yield/pause policy preventing HID/audio conflicts with native DualSense games
+//! (`BUG-019`: deterministic priority recomputation, false-signal clearing, `PowerSuspend`
+//! precedence over `ManualPause`, zero leaked `game_id`, and `native_dualsense_usb`/`bt` support).
 
 use ds5_transport::ConnectionMode;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,8 @@ pub struct YieldPolicyController {
     power_suspended: bool,
     override_no_pause: bool,
     direct_hid_yield_games: Vec<String>,
+    last_detected: Option<DetectedGame>,
+    last_mode: ConnectionMode,
     state: YieldState,
     last_eval_paused: bool,
 }
@@ -52,6 +56,8 @@ impl YieldPolicyController {
             power_suspended: false,
             override_no_pause,
             direct_hid_yield_games: Vec::new(),
+            last_detected: None,
+            last_mode: ConnectionMode::Usb,
             state: YieldState::default(),
             last_eval_paused: false,
         }
@@ -63,45 +69,76 @@ impl YieldPolicyController {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        self.state = self.compute_state(self.last_detected.as_ref(), self.last_mode);
     }
 
-    /// Apply a policy transition signal and immediately keep cached yield state consistent.
-    pub fn apply_signal(&mut self, signal: YieldSignal) {
-        match signal {
-            YieldSignal::ManualPause(p) => {
-                self.manual_pause = p;
-                if p {
-                    self.state.paused = true;
-                    self.state.reason = YieldReason::ManualPause;
-                    self.state.disarm_triggers = true;
-                    self.state.pause_live_haptics = true;
-                }
+    fn compute_state(&self, detected: Option<&DetectedGame>, mode: ConnectionMode) -> YieldState {
+        if self.power_suspended {
+            return YieldState {
+                paused: true,
+                reason: YieldReason::PowerSuspend,
+                game_id: None,
+                game_title: None,
+                disarm_triggers: true,
+                pause_live_haptics: true,
+            };
+        }
+        if self.manual_pause {
+            return YieldState {
+                paused: true,
+                reason: YieldReason::ManualPause,
+                game_id: None,
+                game_title: None,
+                disarm_triggers: true,
+                pause_live_haptics: true,
+            };
+        }
+        if !self.override_no_pause
+            && self.auto_yield_enabled
+            && let Some(game) = detected
+        {
+            let custom_direct_hid = self
+                .direct_hid_yield_games
+                .iter()
+                .any(|id| id == &game.id.to_ascii_lowercase());
+            if game.passthrough_mode == PassthroughMode::DirectHidModYield || custom_direct_hid {
+                return YieldState {
+                    paused: true,
+                    reason: YieldReason::DirectHidModGame,
+                    game_id: Some(game.id.clone()),
+                    game_title: Some(game.title.clone()),
+                    disarm_triggers: true,
+                    pause_live_haptics: true,
+                };
             }
-            YieldSignal::AutoYield(en) => {
-                self.auto_yield_enabled = en;
-                if !en
-                    && matches!(
-                        self.state.reason,
-                        YieldReason::NativeUsbGame | YieldReason::DirectHidModGame
-                    )
-                {
-                    self.state = YieldState::default();
-                }
-            }
-            YieldSignal::PowerSuspended(s) => {
-                self.power_suspended = s;
-                if s {
-                    self.state = YieldState {
-                        paused: true,
-                        reason: YieldReason::PowerSuspend,
-                        game_id: None,
-                        game_title: None,
-                        disarm_triggers: true,
-                        pause_live_haptics: true,
-                    };
-                }
+            // BUG-019: honor native_dualsense_usb and native_dualsense_bt across PassthroughMode variants.
+            let native_usb_match = mode == ConnectionMode::Usb
+                && (game.native_dualsense_usb
+                    || (game.passthrough_mode == PassthroughMode::NativeUsbYield
+                        && !game.native_dualsense_bt));
+            let native_bt_match = mode == ConnectionMode::Bluetooth && game.native_dualsense_bt;
+            if native_usb_match || native_bt_match {
+                return YieldState {
+                    paused: true,
+                    reason: YieldReason::NativeUsbGame,
+                    game_id: Some(game.id.clone()),
+                    game_title: Some(game.title.clone()),
+                    disarm_triggers: true,
+                    pause_live_haptics: true,
+                };
             }
         }
+        YieldState::default()
+    }
+
+    /// Apply a policy transition signal and deterministically recompute cached yield state (`BUG-019`).
+    pub fn apply_signal(&mut self, signal: YieldSignal) {
+        match signal {
+            YieldSignal::ManualPause(p) => self.manual_pause = p,
+            YieldSignal::AutoYield(en) => self.auto_yield_enabled = en,
+            YieldSignal::PowerSuspended(s) => self.power_suspended = s,
+        }
+        self.state = self.compute_state(self.last_detected.as_ref(), self.last_mode);
     }
 
     pub fn snapshot(&self) -> YieldState {
@@ -114,70 +151,10 @@ impl YieldPolicyController {
         detected: Option<&DetectedGame>,
         mode: ConnectionMode,
     ) -> (YieldState, bool) {
+        self.last_detected = detected.cloned();
+        self.last_mode = mode;
         let was_paused = self.last_eval_paused;
-
-        let next = if self.power_suspended {
-            YieldState {
-                paused: true,
-                reason: YieldReason::PowerSuspend,
-                game_id: None,
-                game_title: None,
-                disarm_triggers: true,
-                pause_live_haptics: true,
-            }
-        } else if self.manual_pause {
-            YieldState {
-                paused: true,
-                reason: YieldReason::ManualPause,
-                game_id: None,
-                game_title: None,
-                disarm_triggers: true,
-                pause_live_haptics: true,
-            }
-        } else if !self.override_no_pause
-            && self.auto_yield_enabled
-            && let Some(game) = detected
-        {
-            let custom_direct_hid = self
-                .direct_hid_yield_games
-                .iter()
-                .any(|id| id == &game.id.to_ascii_lowercase());
-            match game.passthrough_mode {
-                PassthroughMode::DirectHidModYield => YieldState {
-                    paused: true,
-                    reason: YieldReason::DirectHidModGame,
-                    game_id: Some(game.id.clone()),
-                    game_title: Some(game.title.clone()),
-                    disarm_triggers: true,
-                    pause_live_haptics: true,
-                },
-                _ if custom_direct_hid => YieldState {
-                    paused: true,
-                    reason: YieldReason::DirectHidModGame,
-                    game_id: Some(game.id.clone()),
-                    game_title: Some(game.title.clone()),
-                    disarm_triggers: true,
-                    pause_live_haptics: true,
-                },
-                PassthroughMode::NativeUsbYield
-                    if mode == ConnectionMode::Usb
-                        || (mode == ConnectionMode::Bluetooth && game.native_dualsense_bt) =>
-                {
-                    YieldState {
-                        paused: true,
-                        reason: YieldReason::NativeUsbGame,
-                        game_id: Some(game.id.clone()),
-                        game_title: Some(game.title.clone()),
-                        disarm_triggers: true,
-                        pause_live_haptics: true,
-                    }
-                }
-                _ => YieldState::default(),
-            }
-        } else {
-            YieldState::default()
-        };
-
+        let next = self.compute_state(detected, mode);
         let entered = !was_paused && next.paused;
         self.last_eval_paused = next.paused;
         self.state = next.clone();

@@ -33,7 +33,9 @@ pub use easy_preset::{
     EasyPresetController, PlaygroundOutcome, PlaygroundSensation, evaluate_playground_safety,
     scale_trigger_effect,
 };
-pub use engine::{EngineConfig, EngineHandle, EngineRuntime};
+pub use engine::{
+    EngineConfig, EngineHandle, EnginePlatform, EngineRuntime, Win32EnginePlatform,
+};
 pub use error::CoreError;
 pub use hardware_deck::{DeckOverrideEvaluator, DeckOverrideOutcome, HardwareDeckState};
 pub use health_bench::{
@@ -45,9 +47,9 @@ pub use profiles::{
     DeckAction, DeckOverrides, ProfileConfig, ProfileOrigin, ProfileStore, TriggerConfig,
     derive_unique_profile_slug, sanitize_profile_id,
 };
-pub use snapshot::{EngineCommand, EngineSnapshot};
+pub use snapshot::{EngineCommand, EngineSnapshot, SharedList};
 pub use trigger_fx::{
     AudioTriggerConfig, AudioTriggerEngine, AudioTriggerStyle, AudioTriggerTarget,
-    ReactiveEvalMeta, ReactiveTriggerConfig, ReactiveTriggerEngine, TriggerDetentsConfig,
-    TriggerRecording,
+    ReactiveEvalMeta, ReactiveTriggerConfig, ReactiveTriggerEngine, RecordedEvent,
+    TriggerDetentsConfig, TriggerRecording,
 };

@@ -1,10 +1,16 @@
-//! Deep application Engine facade uniting bounded-channel command dispatch, lock-free
-//! `watch<Arc<EngineSnapshot>>` broadcasting, and clean `CancellationToken` lifecycle teardown.
+//! Deep application Engine facade uniting 3-lane priority bounded-channel command dispatch
+//! (`CONCURRENCY-010`), lock-free `watch<Arc<EngineSnapshot>>` broadcasting (`PERF-003`),
+//! injectable OS hardware platform boundaries (`ARCH-001`, `TEST-007`), and clean
+//! `CancellationToken` lifecycle teardown.
 
 mod actor;
 mod backup_tx;
+mod core_state;
+mod device_link;
 mod gyro_tare;
 mod helpers;
+mod platform;
+mod services;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +27,11 @@ use crate::engine::actor::EngineActor;
 use crate::error::CoreError;
 use crate::snapshot::{EngineCommand, EngineSnapshot};
 
+pub use platform::{EnginePlatform, Win32EnginePlatform};
+
+const ENGINE_PRIORITY_CHANNEL_CAPACITY: usize = 64;
 const ENGINE_CMD_CHANNEL_CAPACITY: usize = 256;
+const ENGINE_BG_CHANNEL_CAPACITY: usize = 64;
 
 pub struct EngineConfig {
     pub data_dir: Option<PathBuf>,
@@ -43,9 +53,11 @@ impl Default for EngineConfig {
 
 /// Narrow, lock-free facade for GUI, OBS overlay, Win32 tray, and Named Pipe IPC.
 /// Exposes 6 orthogonal primitives (`snapshot`, `subscribe`, `send`, `request`, `query`, `shutdown`)
-/// over the typed `EngineCommand` protocol while hiding the entire actor, backup-TX, and HID loop.
+/// over the typed `EngineCommand` protocol while routing safety-critical commands (`DisarmTriggers`,
+/// `NotifyPowerEvent`, `Shutdown`) onto a dedicated preemptive lane (`CONCURRENCY-010`).
 #[derive(Clone)]
 pub struct EngineHandle {
+    priority_tx: mpsc::Sender<EngineCommand>,
     cmd_tx: mpsc::Sender<EngineCommand>,
     snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
     shutdown_token: CancellationToken,
@@ -61,10 +73,24 @@ impl EngineHandle {
         self.snap_rx.clone()
     }
 
-    /// Sends a fire-and-forget command across the bounded channel with short backpressure retries.
+    /// Sends a command across the bounded priority or user channel with short backpressure retries,
+    /// aborting immediately with `CoreError::EngineClosed` once shutdown is initiated (`CONCURRENCY-010`).
     pub fn send(&self, mut cmd: EngineCommand) -> Result<(), CoreError> {
+        let is_shutdown_cmd = matches!(cmd, EngineCommand::Shutdown);
+        if !is_shutdown_cmd && self.shutdown_token.is_cancelled() {
+            return Err(CoreError::EngineClosed);
+        }
+        let target_tx = if cmd.is_safety_priority() {
+            &self.priority_tx
+        } else {
+            &self.cmd_tx
+        };
+
         for _ in 0..64 {
-            match self.cmd_tx.try_send(cmd) {
+            if !is_shutdown_cmd && self.shutdown_token.is_cancelled() {
+                return Err(CoreError::EngineClosed);
+            }
+            match target_tx.try_send(cmd) {
                 Ok(()) => {
                     self.actor_thread.unpark();
                     return Ok(());
@@ -104,7 +130,7 @@ impl EngineHandle {
 
     pub fn shutdown(&self) {
         self.shutdown_token.cancel();
-        let _ = self.cmd_tx.try_send(EngineCommand::Shutdown);
+        let _ = self.priority_tx.try_send(EngineCommand::Shutdown);
         self.actor_thread.unpark();
     }
 }
@@ -121,16 +147,38 @@ impl EngineRuntime {
         probe: Option<Box<dyn ProcessWindowProbe>>,
         endpoint_ctrl: Option<Arc<dyn AudioEndpointController>>,
     ) -> Result<Self, CoreError> {
+        Self::start_with_platform(
+            transport,
+            cfg,
+            probe,
+            endpoint_ctrl,
+            Arc::new(Win32EnginePlatform),
+        )
+    }
+
+    /// Starts the Engine runtime with a custom `EnginePlatform` (for deterministic hotplug,
+    /// Multi-Pad P2..P4, and mock/custom audio stream tests, `ARCH-001`, `HW-003`, `TEST-007`).
+    pub fn start_with_platform(
+        transport: Arc<dyn ControllerTransport>,
+        cfg: EngineConfig,
+        probe: Option<Box<dyn ProcessWindowProbe>>,
+        endpoint_ctrl: Option<Arc<dyn AudioEndpointController>>,
+        platform: Arc<dyn EnginePlatform>,
+    ) -> Result<Self, CoreError> {
         transport.open()?;
 
+        let (priority_tx, priority_rx) = mpsc::channel(ENGINE_PRIORITY_CHANNEL_CAPACITY);
         let (cmd_tx, cmd_rx) = mpsc::channel(ENGINE_CMD_CHANNEL_CAPACITY);
+        let (bg_tx, bg_rx) = mpsc::channel(ENGINE_BG_CHANNEL_CAPACITY);
         let shutdown_token = CancellationToken::new();
+
         let (actor, snap_rx) = EngineActor::build(
+            platform,
             Arc::clone(&transport),
             cfg,
             probe,
             endpoint_ctrl,
-            cmd_tx.clone(),
+            bg_tx,
             shutdown_token.clone(),
         )
         .inspect_err(|_| {
@@ -140,7 +188,7 @@ impl EngineRuntime {
 
         let join = thread::Builder::new()
             .name("ds5-core-engine".to_string())
-            .spawn(move || actor.run(cmd_rx))
+            .spawn(move || actor.run(priority_rx, cmd_rx, bg_rx))
             .inspect_err(|_| {
                 let _ = transport.close();
             })
@@ -149,6 +197,7 @@ impl EngineRuntime {
 
         Ok(Self {
             handle: EngineHandle {
+                priority_tx,
                 cmd_tx,
                 snap_rx,
                 shutdown_token,

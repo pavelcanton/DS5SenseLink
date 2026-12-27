@@ -1,5 +1,5 @@
-//! Read-only Controller Health Lab: 36-sector Stick Circularity Lab, Snapback & Rest Drift,
-//! safe Actuator Bench, and Zero-PII Health Passport export.
+//! Read-only Controller Health Lab: 36-sector Stick Circularity Lab, opposite-cone Snapback &
+//! Rest Drift (`MATH-011`, `MATH-012`), safe Actuator Bench, and Zero-PII Health Passport export.
 
 use ds5_protocol::reports::{InputState, OutputCommand};
 use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
@@ -8,6 +8,8 @@ use ds5_transport::JitterSnapshot;
 use serde::{Deserialize, Serialize};
 
 const NUM_SECTORS: usize = 36;
+const MIN_REQUIRED_SECTORS: u8 = 18;
+const MIN_REQUIRED_REST_SAMPLES: u64 = 30;
 const REST_THRESHOLD: f64 = 0.25;
 const OUTER_THRESHOLD: f64 = 0.50;
 const SNAPBACK_ARM_THRESHOLD: f64 = 0.85;
@@ -130,6 +132,10 @@ impl StickTracker {
         *self = Self::default();
     }
 
+    fn disarm_snapback(&mut self) {
+        self.armed_axis = None;
+    }
+
     fn record(&mut self, raw_x: u8, raw_y: u8, now_s: f64) {
         let nx = (f64::from(raw_x) - 127.5) / 127.5;
         let ny = (f64::from(raw_y) - 127.5) / 127.5;
@@ -158,19 +164,26 @@ impl StickTracker {
             }
         }
 
-        if r >= SNAPBACK_ARM_THRESHOLD {
-            self.armed_axis = Some((nx / r, ny / r, now_s));
-        } else if let Some((ax, ay, armed_ts)) = self.armed_axis {
+        // MATH-012: Evaluate opposite-cone snapback BEFORE re-arming on r >= 0.85 so violent
+        // opposite-rim snapbacks (r >= 0.85) are counted rather than overwritten, while
+        // tangential 100-degree circular sweeps (|perp| > opp) are never counted as snapback.
+        let mut snapback_counted = false;
+        if let Some((ax, ay, armed_ts)) = self.armed_axis {
             if now_s - armed_ts > SNAPBACK_WINDOW_S {
                 self.armed_axis = None;
             } else {
-                // Opposite-direction projection detects stick snapback overshoot past center.
                 let opp = -(nx * ax + ny * ay);
-                if opp >= SNAPBACK_OVERSHOOT {
+                let perp = (nx * ay - ny * ax).abs();
+                if opp >= SNAPBACK_OVERSHOOT && opp >= perp {
                     self.snapback_events = self.snapback_events.saturating_add(1);
                     self.armed_axis = None;
+                    snapback_counted = true;
                 }
             }
+        }
+
+        if !snapback_counted && r >= SNAPBACK_ARM_THRESHOLD {
+            self.armed_axis = Some((nx / r, ny / r, now_s));
         }
     }
 
@@ -190,7 +203,9 @@ impl StickTracker {
         } else {
             0.0
         };
-        let grade = if hit < 18 && self.rest_samples < 30 {
+        // MATH-011: Require BOTH sufficient rest samples (>= 30) AND minimum circularity
+        // coverage (sectors_hit >= 18) before awarding Excellent/Good/Warn/Degraded.
+        let grade = if hit < MIN_REQUIRED_SECTORS || self.rest_samples < MIN_REQUIRED_REST_SAMPLES {
             HealthGrade::InsufficientData
         } else if self.max_rest_drift > 0.14 || avg_err > 15.0 || self.snapback_events >= 5 {
             HealthGrade::Degraded
@@ -221,6 +236,14 @@ pub struct HealthSummary {
     pub overall_grade: HealthGrade,
 }
 
+fn sanitize_polling_hz(hz: f64) -> f64 {
+    if hz.is_finite() && hz >= 0.0 {
+        hz
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthPassport {
     pub schema_version: u32,
@@ -240,13 +263,16 @@ pub struct HealthPassport {
 impl HealthPassport {
     /// Export strictly Zero-PII JSON (scrubbed for paths, MACs, serials, IPs, emails, tokens).
     pub fn to_scrubbed_json(&self) -> Result<String, String> {
-        let val = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let mut safe = self.clone();
+        safe.polling_hz = sanitize_polling_hz(safe.polling_hz);
+        let val = serde_json::to_value(&safe).map_err(|e| e.to_string())?;
         let scrubbed = scrub_json_value(&val);
         serde_json::to_string_pretty(&scrubbed).map_err(|e| e.to_string())
     }
 
     /// Export strictly Zero-PII Markdown summary for sharing/diagnostics.
     pub fn to_scrubbed_markdown(&self) -> String {
+        let safe_hz = sanitize_polling_hz(self.polling_hz);
         let raw = format!(
             "# DS5SenseLink Controller Health Passport (Zero-PII)\n\
              - **Model:** {}\n\
@@ -261,7 +287,7 @@ impl HealthPassport {
             self.connection_mode,
             self.firmware_version.as_deref().unwrap_or("unknown"),
             self.battery_percent,
-            self.polling_hz,
+            safe_hz,
             self.jitter_p99_us,
             self.health.left_stick.avg_circularity_error_pct,
             self.health.left_stick.max_rest_drift,
@@ -277,7 +303,7 @@ impl HealthPassport {
     }
 }
 
-/// Structured Zero-PII device link metadata for Health Passport generation (QW-UI-05).
+/// Structured Zero-PII device link metadata for Health Passport generation (`QW-UI-05`).
 #[derive(Debug, Clone, Copy)]
 pub struct PassportDeviceMeta<'a> {
     pub model: &'a str,
@@ -291,6 +317,7 @@ pub struct PassportDeviceMeta<'a> {
 #[derive(Debug, Default)]
 pub struct HealthBench {
     samples: u64,
+    last_now_s: Option<f64>,
     left: StickTracker,
     right: StickTracker,
 }
@@ -298,11 +325,19 @@ pub struct HealthBench {
 impl HealthBench {
     pub fn reset(&mut self) {
         self.samples = 0;
+        self.last_now_s = None;
         self.left.reset();
         self.right.reset();
     }
 
     pub fn record(&mut self, input: &InputState, now_s: f64) {
+        // MATH-012: guard non-finite or non-monotonic now_s without leaving snapback armed indefinitely.
+        if !now_s.is_finite() || self.last_now_s.is_some_and(|prev| now_s < prev) {
+            self.left.disarm_snapback();
+            self.right.disarm_snapback();
+            return;
+        }
+        self.last_now_s = Some(now_s);
         self.samples = self.samples.saturating_add(1);
         self.left.record(input.lx, input.ly, now_s);
         self.right.record(input.rx, input.ry, now_s);
@@ -353,21 +388,23 @@ impl HealthBench {
             is_edge: meta.is_edge,
             is_ds5_dongle: meta.is_ds5_dongle,
             firmware_version: meta.firmware_version.map(scrub_pii),
-            battery_percent: meta.battery_percent,
-            polling_hz: jitter.polling_hz,
+            battery_percent: meta.battery_percent.min(100),
+            polling_hz: sanitize_polling_hz(jitter.polling_hz),
             jitter_p99_us: jitter.p99_us,
             health: self.summary(),
         }
     }
 }
 
+/// Combines stick grades so passing grades (`Excellent`/`Good`) never mask `InsufficientData`
+/// on an untested opposite stick, while confirmed faults (`Warn`/`Degraded`) still surface (`MATH-011`).
 fn worse_grade(a: HealthGrade, b: HealthGrade) -> HealthGrade {
     let rank = |g| match g {
-        HealthGrade::InsufficientData => 0,
         HealthGrade::Excellent => 1,
         HealthGrade::Good => 2,
-        HealthGrade::Warn => 3,
-        HealthGrade::Degraded => 4,
+        HealthGrade::InsufficientData => 3,
+        HealthGrade::Warn => 4,
+        HealthGrade::Degraded => 5,
     };
     if rank(a) >= rank(b) { a } else { b }
 }

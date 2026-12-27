@@ -1,38 +1,59 @@
-//! Pure stateless Engine helpers (recipe decoding, BT haptics sink adapter, initial snapshot).
+//! Pure Engine leaf helpers: Eco/Dim transition unlatching (`PROTO-024`), zero-alloc hex formatting
+//! (`PERF-003`), 192 kHz lookahead-aware Mic DSP probe (`MATH-021`), full DSB1/DSB2 recipe decoder
+//! (`PROTO-010`), incremental DSX merge (`PROTO-014`), and bounded DSX WAV audio sink (`PROTO-017`).
 
 use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ds5_audio::wav_guard::{MAX_WAV_RESAMPLED_FRAMES, decode_wav_to_48k_stereo};
 use ds5_audio::{
-    AudioError, BtHapticsSink, LiveHapticsStatus, MicDspConfig, MicDspProcessor, MicDspTelemetry,
+    AudioError, BtHapticsSink, HapticsConfig, HapticsMode, LiveHapticsStatus, LiveSinkMode,
+    LiveStreamFactory, MicDspConfig, MicDspProcessor, MicDspTelemetry,
 };
-use ds5_mods::{DsxServerCallbacks, DsxUdpServer, decode_dsx_packet};
+use ds5_mods::{DsxAudioSink, DsxServerCallbacks, DsxUdpServer, decode_dsx_packet};
 use ds5_protocol::constants::{LedBrightness, MuteLedMode};
 use ds5_protocol::hardware::decode_edge_telemetry;
 use ds5_protocol::recipes::decode_recipe;
-use ds5_protocol::reports::{InputState, OutputCommand};
-use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
+use ds5_protocol::reports::{BatteryStatus, InputState, OutputCommand};
+use ds5_protocol::triggers::{TriggerEffect, TriggerMode, trigger_preset};
+use ds5_safety::pii::scrub_pii;
 use ds5_telemetry::{TelemetryFrame, telemetry_to_output_command};
-use ds5_transport::{ConnectionMode, ControllerTransport};
+use ds5_transport::{ConnectionMode, ControllerTransport, DeviceInfo, JitterSnapshot};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::arbiter::{CommandArbiter, PrioritySource, ResolvedArbitration};
 use crate::automation::{PowerAction, YieldState};
 use crate::config::{
-    AppSettings, AutoChainRule, EasyModeState, MAX_CONFIG_BYTES, quarantine_corrupt_file,
-    read_bounded_json_file, sweep_stale_tmp_files,
+    AppSettings, AutoChainRule, BoundedReadOutcome, EasyModeState, MAX_CONFIG_BYTES,
+    read_bounded_json_classified, sweep_stale_tmp_files, try_quarantine_corrupt_file,
 };
 use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
-use crate::engine::gyro_tare::{TareStepOutcome, device_tare_key};
 use crate::error::CoreError;
 use crate::hardware_deck::HardwareDeckState;
 use crate::health_bench::{HealthBench, HealthPassport, PassportDeviceMeta};
-use crate::pnp_runtime::{WiretapBuffer, parse_board_revision_from_device};
+use crate::pnp_runtime::{PnpActions, WiretapBuffer, parse_board_revision_from_device};
 use crate::profiles::ProfileConfig;
-use crate::snapshot::{EngineCommand, EngineSnapshot};
+use crate::snapshot::{EngineCommand, EngineSnapshot, SharedList};
 use crate::trigger_fx::{AudioTriggerConfig, ReactiveTriggerConfig, TriggerDetentsConfig};
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+pub(super) struct HapticsLaunchPrep {
+    pub(super) effective_mode: LiveSinkMode,
+    pub(super) is_mock: bool,
+    pub(super) bt_sink: Option<Box<dyn BtHapticsSink>>,
+    pub(super) custom_factory: Option<Box<dyn LiveStreamFactory>>,
+}
+
+pub(super) struct PassportHardwareSnapshot {
+    pub(super) device: DeviceInfo,
+    pub(super) jitter: JitterSnapshot,
+    pub(super) dongle_detected: bool,
+    pub(super) battery_percent: u8,
+}
 
 pub(super) struct TransportBtSink {
     pub(super) transport: Arc<dyn ControllerTransport>,
@@ -54,18 +75,44 @@ pub(super) fn input_meaningfully_changed(prev: &InputState, next: &InputState) -
     &normalized != prev
 }
 
+/// Tracks prior Eco/Dim hardware state across ticks so exiting Eco/Dim explicitly sends
+/// `motor_power_reduction = Some(0x00)` and `LedBrightness::High` (`PROTO-024`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct PowerLedState {
+    was_eco_active: bool,
+    was_dim_active: bool,
+    pending_eco_exit: bool,
+    pending_dim_exit: bool,
+}
+
+impl PowerLedState {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn on_wire_sent(&mut self) {
+        self.pending_eco_exit = false;
+        self.pending_dim_exit = false;
+    }
+}
+
 pub(super) struct PowerLedContext<'a> {
     pub(super) yield_disarm: bool,
     pub(super) power_action: PowerAction,
     pub(super) settings: &'a AppSettings,
+    pub(super) easy_eco_active: bool,
     pub(super) mode: ConnectionMode,
     pub(super) input: &'a InputState,
-    pub(super) led_fx: &'a LedEffectsEngine,
+    pub(super) led_fx: &'a mut LedEffectsEngine,
     pub(super) vcm_peak: f32,
     pub(super) now_s: f64,
 }
 
-pub(super) fn apply_power_and_led_overrides(cmd: &mut OutputCommand, ctx: &PowerLedContext<'_>) {
+pub(super) fn apply_power_and_led_overrides(
+    cmd: &mut OutputCommand,
+    ctx: &mut PowerLedContext<'_>,
+    state: &mut PowerLedState,
+) {
     if ctx.yield_disarm || ctx.power_action == PowerAction::IdleDisarm {
         cmd.left_trigger = Some(TriggerEffect::off());
         cmd.right_trigger = Some(TriggerEffect::off());
@@ -73,20 +120,16 @@ pub(super) fn apply_power_and_led_overrides(cmd: &mut OutputCommand, ctx: &Power
         cmd.motor_right = 0;
         cmd.enable_rumble = false;
     }
-    let eco_active = ctx.settings.eco_battery_enabled
-        && ctx.mode == ConnectionMode::Bluetooth
-        && ctx.input.battery_percent <= ctx.settings.eco_battery_threshold_pct;
-    if ctx.power_action == PowerAction::DimLeds
-        || ctx.power_action == PowerAction::IdleDisarm
-        || eco_active
-    {
-        cmd.led_brightness = LedBrightness::Low;
-        cmd.explicit_led_brightness = true;
-        if eco_active {
-            cmd.motor_power_reduction = Some(0x33);
-        }
-    } else if ctx.led_fx.mode() != DynamicLightbarMode::Static {
-        cmd.lightbar_rgb = Some(ctx.led_fx.compute_rgb(ctx.input, ctx.vcm_peak, ctx.now_s));
+
+    // PROTO-024: Decouple lightbar RGB updates (DynamicLightbarMode & battery_led_indicator)
+    // from Dim/Eco brightness & motor-reduction overrides so low-battery red RGB still renders during Eco!
+    if ctx.led_fx.mode() != DynamicLightbarMode::Static {
+        cmd.lightbar_rgb = Some(ctx.led_fx.evaluate_transport(
+            ctx.input,
+            ctx.vcm_peak,
+            ctx.mode,
+            ctx.now_s,
+        ));
     } else if ctx.settings.battery_led_indicator {
         let pct = ctx.input.battery_percent;
         cmd.lightbar_rgb = Some(if pct >= 60 {
@@ -97,6 +140,45 @@ pub(super) fn apply_power_and_led_overrides(cmd: &mut OutputCommand, ctx: &Power
             [239, 68, 68]
         });
     }
+
+    // BUG-019: Restrict BT battery eco throttling strictly to Discharging battery states.
+    let battery_eco = ctx.settings.eco_battery_enabled
+        && ctx.mode == ConnectionMode::Bluetooth
+        && ctx.input.battery_status == BatteryStatus::Discharging
+        && ctx.input.battery_percent <= ctx.settings.eco_battery_threshold_pct;
+    let eco_active = battery_eco || ctx.easy_eco_active;
+    let dim_active = matches!(
+        ctx.power_action,
+        PowerAction::DimLeds | PowerAction::IdleDisarm
+    ) || eco_active;
+
+    if state.was_eco_active && !eco_active {
+        state.pending_eco_exit = true;
+    } else if eco_active {
+        state.pending_eco_exit = false;
+    }
+    state.was_eco_active = eco_active;
+
+    if state.was_dim_active && !dim_active {
+        state.pending_dim_exit = true;
+    } else if dim_active {
+        state.pending_dim_exit = false;
+    }
+    state.was_dim_active = dim_active;
+
+    if eco_active {
+        cmd.motor_power_reduction = Some(0x33);
+    } else if state.pending_eco_exit && cmd.motor_power_reduction.is_none() {
+        cmd.motor_power_reduction = Some(0x00);
+    }
+
+    if dim_active {
+        cmd.led_brightness = LedBrightness::Low;
+        cmd.explicit_led_brightness = true;
+    } else if state.pending_dim_exit && !cmd.explicit_led_brightness {
+        cmd.led_brightness = LedBrightness::High;
+        cmd.explicit_led_brightness = true;
+    }
 }
 
 pub(super) fn build_disarm_output_command() -> OutputCommand {
@@ -106,6 +188,7 @@ pub(super) fn build_disarm_output_command() -> OutputCommand {
     off.motor_left = 0;
     off.motor_right = 0;
     off.enable_rumble = true;
+    off.allow_unofficial_triggers = false;
     off
 }
 
@@ -117,54 +200,70 @@ pub(super) fn sweep_startup_tmp_files(data_dir: Option<&Path>) {
     }
 }
 
-pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> AppSettings {
-    match settings_path {
-        Some(p)
-            if ds5_safety::reparse::refuse_symlink_or_reparse(p).is_ok()
-                && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) =>
-        {
-            match read_bounded_json_file(p, MAX_CONFIG_BYTES) {
-            Ok(txt) => match AppSettings::parse_tolerant(&txt) {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    quarantine_corrupt_file(p);
-                    AppSettings::default()
-                }
-            },
-            Err(CoreError::InvalidInput(_)) => {
-                quarantine_corrupt_file(p);
-                AppSettings::default()
-            }
-            Err(_) => AppSettings::default(),
+/// Loads `settings.json`, quarantining corrupt/invalid files while returning `locked_on_load = true`
+/// when `settings.json` exists on disk and could not be read due to a transient `WinError 32` lock
+/// (`BUG-016` / `SEC-013`).
+pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> (AppSettings, bool) {
+    let Some(p) = settings_path else {
+        return (AppSettings::default(), false);
+    };
+    match read_bounded_json_classified(p, MAX_CONFIG_BYTES) {
+        BoundedReadOutcome::NotFound => (AppSettings::default(), false),
+        BoundedReadOutcome::LockedOrIo(_) | BoundedReadOutcome::RefusedSafety => {
+            (AppSettings::default(), true)
         }
+        BoundedReadOutcome::Corrupt(_) => {
+            let _ = try_quarantine_corrupt_file(p);
+            (AppSettings::default(), false)
+        }
+        BoundedReadOutcome::Text(txt) => match AppSettings::parse_tolerant(&txt) {
+            Ok(parsed) => (parsed, false),
+            Err(_) => {
+                let _ = try_quarantine_corrupt_file(p);
+                (AppSettings::default(), false)
+            }
         },
-        _ => AppSettings::default(),
     }
 }
 
-pub(super) fn export_transport_health_passport(
+pub(super) fn build_health_passport(
     health: &HealthBench,
-    transport: &dyn ControllerTransport,
-    battery_percent: u8,
+    hw: &PassportHardwareSnapshot,
 ) -> HealthPassport {
-    let dev = transport.device_info();
-    let jitter = transport.jitter_snapshot();
-    let dongle = transport.ds5_dongle_snapshot();
     health.build_passport_with_meta(
         PassportDeviceMeta {
-            model: &dev.product_name,
-            connection_mode: dev.connection_mode.as_str(),
-            is_edge: dev.is_edge,
-            is_ds5_dongle: dev.is_ds5_dongle || dongle.detected,
-            firmware_version: dev.firmware_version.as_deref(),
-            battery_percent,
+            model: &hw.device.product_name,
+            connection_mode: hw.device.connection_mode.as_str(),
+            is_edge: hw.device.is_edge,
+            is_ds5_dongle: hw.device.is_ds5_dongle || hw.dongle_detected,
+            firmware_version: hw.device.firmware_version.as_deref(),
+            battery_percent: hw.battery_percent,
         },
-        &jitter,
+        &hw.jitter,
     )
 }
 
-pub(super) fn send_or_apply_dsx_test_packet(
+pub(super) fn try_send_dsx_loopback(
     dsx_server: &DsxUdpServer,
+    packet_json: &str,
+) -> Result<bool, CoreError> {
+    let dsx_st = dsx_server.status();
+    if dsx_st.running && dsx_st.bound_port > 0 {
+        UdpSocket::bind("127.0.0.1:0")
+            .and_then(|sock| {
+                sock.send_to(
+                    packet_json.as_bytes(),
+                    format!("127.0.0.1:{}", dsx_st.bound_port),
+                )
+            })
+            .map(|_| true)
+            .map_err(|e| CoreError::Storage(format!("DSX loopback test send: {e}")))
+    } else {
+        Ok(false)
+    }
+}
+
+pub(super) fn apply_offline_dsx_test_packet(
     arbiter: &mut CommandArbiter,
     wiretap: &WiretapBuffer,
     dsx_ttl_seconds: f64,
@@ -172,20 +271,15 @@ pub(super) fn send_or_apply_dsx_test_packet(
     now_s: f64,
     now_ms: u64,
 ) -> Result<(), CoreError> {
-    let dsx_st = dsx_server.status();
-    if dsx_st.running && dsx_st.bound_port > 0 {
-        return UdpSocket::bind("127.0.0.1:0")
-            .and_then(|sock| {
-                sock.send_to(
-                    packet_json.as_bytes(),
-                    format!("127.0.0.1:{}", dsx_st.bound_port),
-                )
-            })
-            .map(|_| ())
-            .map_err(|e| CoreError::Storage(format!("DSX loopback test send: {e}")));
-    }
     let decoded = decode_dsx_packet(packet_json.as_bytes())
         .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+    if !decoded.errors.is_empty() && decoded.applied_count == 0 {
+        return Err(CoreError::InvalidInput(decoded.errors.join("; ")));
+    }
+    if let Some(ref wav_bytes) = decoded.wav_audio {
+        // PROTO-017: prevalidate & decode Type 10 WAV audio via wav_guard even on offline test packets.
+        let _ = decode_wav_to_48k_stereo(wav_bytes, MAX_WAV_RESAMPLED_FRAMES)?;
+    }
     if decoded.reset_to_user {
         arbiter.clear_layer(PrioritySource::ModUdp);
     }
@@ -195,7 +289,8 @@ pub(super) fn send_or_apply_dsx_test_packet(
         } else {
             None
         };
-        let _ = arbiter.set_layer(PrioritySource::ModUdp, cmd, "dsx_test", ttl, false, now_s);
+        // PROTO-014: merge incremental DSX test packets onto active non-expired MOD_UDP layer.
+        arbiter.merge_layer(PrioritySource::ModUdp, cmd, "dsx_test", ttl, now_s)?;
     }
     wiretap.push(
         now_ms,
@@ -209,62 +304,48 @@ pub(super) fn send_or_apply_dsx_test_packet(
     Ok(())
 }
 
-pub(super) fn record_tare_outcome(
-    outcome: TareStepOutcome,
-    dsu_server: &ds5_telemetry::DsuServer,
-    transport: &dyn ControllerTransport,
-    settings: &mut AppSettings,
-    wiretap: &WiretapBuffer,
-    last_error: &mut Option<String>,
-    now_ms: u64,
-) -> bool {
-    match outcome {
-        TareStepOutcome::Completed {
-            bias_dps,
-            stddev_dps,
-        } => {
-            dsu_server.set_slot_gyro_tare(0, bias_dps);
-            let key = device_tare_key(&transport.device_info());
-            settings.gyro_tare_by_device.insert(key, bias_dps);
-            wiretap.push(
-                now_ms,
-                "imu",
-                "Desk-stillness gyro tare complete",
-                &format!(
-                    "bias=({:.3},{:.3},{:.3}) deg/s sd={:.3}",
-                    bias_dps[0], bias_dps[1], bias_dps[2], stddev_dps
-                ),
-            );
-            true
+/// Zero-allocation hex formatter reusing a pre-sized `String` scratch buffer (`PERF-003`).
+pub(super) fn format_tx_hex_into(raw: &[u8], out: &mut String) {
+    out.clear();
+    if raw.is_empty() {
+        return;
+    }
+    let needed = raw.len() * 3 - 1;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
+    for (i, &b) in raw.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
         }
-        TareStepOutcome::Failed(reason) => {
-            *last_error = Some(ds5_safety::pii::scrub_pii(&reason));
-            wiretap.push(now_ms, "imu", "Gyro tare rejected", &reason);
-            false
-        }
-        TareStepOutcome::Idle | TareStepOutcome::Collecting { .. } => false,
+        out.push(char::from(HEX_UPPER[(b >> 4) as usize]));
+        out.push(char::from(HEX_UPPER[(b & 0x0F) as usize]));
     }
 }
 
-pub(super) fn format_tx_hex(raw: &[u8]) -> String {
-    raw.iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Validates `config`, constructs `MicDspProcessor`, and executes `process_in_place` on a
-/// deterministic 50 ms 440 Hz reference speech frame so `EngineSnapshot::mic_dsp_telemetry`
-/// always reflects live DSP gate/HPF/boost metrics (W5-1-F01).
+/// Validates `config`, warms up the lookahead delay line (`MATH-021`: supports up to 192 kHz &
+/// 200 ms lookahead), and measures a 50 ms 440 Hz reference speech frame.
 pub(super) fn evaluate_mic_dsp_config(config: &MicDspConfig) -> Result<MicDspTelemetry, CoreError> {
+    config.validate()?;
     let mut proc = MicDspProcessor::new(config.clone())?;
     let sr = f64::from(config.sample_rate.max(8_000));
-    let n = ((sr * 0.05).round() as usize).clamp(128, 4_800);
-    let mut samples = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = (i as f64) / sr;
-        // 440 Hz speech-band probe @ -24 dBFS (~0.063 linear)
-        samples.push((0.063 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32);
+    let lookahead_s = (config.lookahead_ms.clamp(0.0, 200.0)) / 1000.0;
+    let warmup_n = ((sr * lookahead_s).ceil() as usize).min(38_400);
+    let window_n = ((sr * 0.050).round() as usize).clamp(256, 9_600);
+    let omega = 2.0 * std::f64::consts::PI * 440.0 / sr;
+
+    if warmup_n > 0 {
+        let mut warmup = Vec::with_capacity(warmup_n);
+        for i in 0..warmup_n {
+            warmup.push((0.063 * (omega * (i as f64)).sin()) as f32);
+        }
+        let _ = proc.process_in_place(&mut warmup);
+    }
+
+    let mut samples = Vec::with_capacity(window_n);
+    for i in 0..window_n {
+        let idx = warmup_n + i;
+        samples.push((0.063 * (omega * (idx as f64)).sin()) as f32);
     }
     Ok(proc.process_in_place(&mut samples))
 }
@@ -305,14 +386,68 @@ pub(super) fn push_tx_wiretap(
     );
 }
 
+/// Bounded off-tick-thread DSX Type 10 (`AudioPlayBase64`) WAV audio sink (`PROTO-017`).
+pub(super) fn build_dsx_wav_audio_sink(
+    bg_tx: mpsc::Sender<EngineCommand>,
+    snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
+    tap: WiretapBuffer,
+    started: Instant,
+) -> DsxAudioSink {
+    Arc::new(move |wav_bytes: Vec<u8>| {
+        let (left_48k, right_48k) =
+            decode_wav_to_48k_stereo(&wav_bytes, MAX_WAV_RESAMPLED_FRAMES)
+                .map_err(|e| scrub_pii(&e.to_string()))?;
+        {
+            let s = snap_rx.borrow();
+            if s.yield_state.paused || !s.connected {
+                return Err("DSX WAV audio suppressed while yielding or disconnected".into());
+            }
+        }
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        for (&l, &r) in left_48k.iter().zip(right_48k.iter()) {
+            peak_l = peak_l.max(l.abs());
+            peak_r = peak_r.max(r.abs());
+        }
+        let duration_s = ((left_48k.len() as f64) / 48_000.0).clamp(0.04, 5.0);
+        if peak_l > 0.01 || peak_r > 0.01 {
+            let mut cmd = OutputCommand::new();
+            cmd.motor_left = (peak_l.clamp(0.0, 1.0) * 180.0).round() as u8;
+            cmd.motor_right = (peak_r.clamp(0.0, 1.0) * 180.0).round() as u8;
+            cmd.enable_rumble = true;
+            cmd.allow_unofficial_triggers = false;
+            let _ = bg_tx.try_send(EngineCommand::ApplyManualCommand {
+                source: PrioritySource::ModUdp,
+                command: Box::new(cmd),
+                label: "dsx_udp".to_string(),
+                ttl_s: Some(duration_s),
+                restore_previous: false,
+                reply: None,
+            });
+        }
+        tap.push(
+            started.elapsed().as_millis() as u64,
+            "dsx_audio",
+            "DSX AudioPlayBase64 WAV decoded",
+            &format!(
+                "frames_48k={} peak=({:.3},{:.3})",
+                left_48k.len(),
+                peak_l,
+                peak_r
+            ),
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn build_dsx_callbacks(
-    cmd_tx: &mpsc::Sender<EngineCommand>,
+    bg_tx: &mpsc::Sender<EngineCommand>,
     snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
     tap: WiretapBuffer,
     started: Instant,
 ) -> DsxServerCallbacks {
-    let tx_cmd = cmd_tx.clone();
-    let tx_reset = cmd_tx.clone();
+    let tx_cmd = bg_tx.clone();
+    let tx_reset = bg_tx.clone();
     DsxServerCallbacks {
         on_command: Arc::new(move |out_cmd, ttl| {
             let _ = tx_cmd.try_send(EngineCommand::ApplyManualCommand {
@@ -364,20 +499,41 @@ pub(super) fn build_dsx_callbacks(
     }
 }
 
+pub(super) fn apply_injected_telemetry_frame(
+    arbiter: &mut CommandArbiter,
+    frame: &TelemetryFrame,
+    wiretap: &WiretapBuffer,
+    now_s: f64,
+    now_ms: u64,
+) {
+    arbiter.clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
+    arbiter.clear_layer_if_label(PrioritySource::ManualLab, "actuator_bench");
+    let cmd = telemetry_to_output_command(frame);
+    let label = if frame.is_race_on {
+        format!("telemetry_sim:{}", frame.source.as_str())
+    } else {
+        format!("telemetry_sim:{}:paused", frame.source.as_str())
+    };
+    let detail = format!(
+        "{:.0} km/h | {:.0} rpm | G{} | ABS={} TC={}",
+        frame.speed_kmh, frame.rpm, frame.gear, frame.abs_active, frame.tc_active
+    );
+    let _ = arbiter.set_layer(PrioritySource::Telemetry, cmd, &label, Some(2.5), false, now_s);
+    wiretap.push(now_ms, "telemetry", &label, &detail);
+}
+
 pub(super) fn build_telemetry_callback(
-    tx_frame: mpsc::Sender<EngineCommand>,
+    bg_tx: mpsc::Sender<EngineCommand>,
     paused_ttl_s: f64,
 ) -> Arc<dyn Fn(TelemetryFrame) + Send + Sync> {
     Arc::new(move |frame| {
         let cmd = telemetry_to_output_command(&frame);
-        // BUG-015: ALWAYS attach a finite TTL (even when paused / !is_race_on)
-        // so stopping or exiting a racing game cleanly expires the TELEMETRY layer.
         let label = if frame.is_race_on {
             format!("telemetry:{}", frame.source.as_str())
         } else {
             format!("telemetry:{}:paused", frame.source.as_str())
         };
-        let _ = tx_frame.try_send(EngineCommand::ApplyManualCommand {
+        let _ = bg_tx.try_send(EngineCommand::ApplyManualCommand {
             source: PrioritySource::Telemetry,
             command: Box::new(cmd),
             label,
@@ -388,7 +544,302 @@ pub(super) fn build_telemetry_callback(
     })
 }
 
-pub(super) fn decode_recipe_to_output(code: &str) -> Result<(String, OutputCommand), CoreError> {
+pub(super) struct ActiveServiceFlags {
+    pub(super) manual_audio_pid: Option<u32>,
+    pub(super) haptics_running: bool,
+    pub(super) dsu_running: bool,
+    pub(super) dsx_running: bool,
+    pub(super) telemetry_active: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ChainServiceState {
+    pub(super) active_rule_id: Option<String>,
+    pub(super) started_haptics: bool,
+    pub(super) started_dsu: bool,
+    pub(super) started_dsx: bool,
+    pub(super) user_stopped_haptics: Option<String>,
+    pub(super) user_stopped_dsu: Option<String>,
+    pub(super) user_stopped_dsx: Option<String>,
+}
+
+pub(super) struct ChainReconcileParams<'a> {
+    pub(super) chain_rule: Option<&'a AutoChainRule>,
+    pub(super) chain_pid: Option<u32>,
+    pub(super) per_process_audio_follow: bool,
+    pub(super) panic_active: bool,
+    pub(super) yield_paused: bool,
+    pub(super) svc: &'a ActiveServiceFlags,
+}
+
+pub(super) fn reconcile_chain_service_actions(
+    st: &mut ChainServiceState,
+    params: &ChainReconcileParams<'_>,
+    pnp_actions: &mut PnpActions,
+) {
+    if let Some(rule) = params.chain_rule {
+        if params.per_process_audio_follow
+            && params.svc.manual_audio_pid.is_none()
+            && !params.yield_paused
+            && pnp_actions.audio_follow_pid.is_none()
+            && let Some(pid) = params.chain_pid
+        {
+            pnp_actions.audio_follow_pid = Some(Some(pid));
+        }
+
+        apply_chain_toggle(
+            rule.start_haptics,
+            &rule.id,
+            !params.yield_paused && !params.panic_active,
+            params.svc.haptics_running,
+            st.user_stopped_haptics.as_deref(),
+            &mut st.started_haptics,
+            &mut pnp_actions.start_haptics,
+            &mut pnp_actions.stop_haptics,
+        );
+        apply_chain_toggle(
+            rule.start_dsu,
+            &rule.id,
+            !params.yield_paused,
+            params.svc.dsu_running,
+            st.user_stopped_dsu.as_deref(),
+            &mut st.started_dsu,
+            &mut pnp_actions.start_dsu,
+            &mut pnp_actions.stop_dsu,
+        );
+        apply_chain_toggle(
+            rule.start_dsx,
+            &rule.id,
+            !params.yield_paused,
+            params.svc.dsx_running,
+            st.user_stopped_dsx.as_deref(),
+            &mut st.started_dsx,
+            &mut pnp_actions.start_dsx,
+            &mut pnp_actions.stop_dsx,
+        );
+    } else {
+        if st.started_haptics {
+            st.started_haptics = false;
+            if params.svc.haptics_running {
+                pnp_actions.stop_haptics = true;
+            }
+        }
+        if st.started_dsu {
+            st.started_dsu = false;
+            if params.svc.dsu_running {
+                pnp_actions.stop_dsu = true;
+            }
+        }
+        if st.started_dsx {
+            st.started_dsx = false;
+            if params.svc.dsx_running {
+                pnp_actions.stop_dsx = true;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_chain_toggle(
+    setting: Option<bool>,
+    rule_id: &str,
+    can_start: bool,
+    currently_running: bool,
+    user_stopped_for_rule: Option<&str>,
+    started_flag: &mut bool,
+    start_out: &mut bool,
+    stop_out: &mut bool,
+) {
+    match setting {
+        Some(true) => {
+            *stop_out = false;
+            let suppressed = user_stopped_for_rule == Some(rule_id);
+            if can_start && !currently_running && !suppressed {
+                *started_flag = true;
+                *start_out = true;
+            }
+        }
+        Some(false) => {
+            *start_out = false;
+            if *started_flag {
+                *started_flag = false;
+                if currently_running {
+                    *stop_out = true;
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// Complete decoded DSB1/DSB2 recipe application payload (`PROTO-010`).
+pub(super) struct DecodedRecipeApplication {
+    pub(super) name: String,
+    pub(super) command: OutputCommand,
+    pub(super) lightbar_rgb: [u8; 3],
+    pub(super) haptics_override: Option<Value>,
+    pub(super) reactive_override: Option<Value>,
+    pub(super) detents_override: Option<Value>,
+    pub(super) led_mode_override: Option<DynamicLightbarMode>,
+}
+
+fn map_recipe_led_mode(raw: &str) -> Option<DynamicLightbarMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "static" => Some(DynamicLightbarMode::Static),
+        "battery" | "charging_pulse" => Some(DynamicLightbarMode::Battery),
+        "audio_pulse" | "audio_reactive" => Some(DynamicLightbarMode::AudioPulse),
+        "trigger_heat" => Some(DynamicLightbarMode::TriggerHeat),
+        "rainbow" => Some(DynamicLightbarMode::Rainbow),
+        _ => None,
+    }
+}
+
+pub(super) fn apply_hd_v2_override(base: &HapticsConfig, ov: &Value) -> Result<HapticsConfig, CoreError> {
+    let Some(obj) = ov.as_object() else {
+        return Ok(base.clone());
+    };
+    let mut cfg = base.clone();
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "ch" | "crossover_hz" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.crossover_hz = f;
+                }
+            }
+            "hg" | "haptics_gain" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.haptics_gain = f;
+                }
+            }
+            "sp" | "speaker_passthrough_gain" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.speaker_passthrough_gain = f;
+                }
+            }
+            "rv" | "rumble_vcm_gain" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.rumble_vcm_gain = f;
+                }
+            }
+            "ae" | "audio_to_haptics_enabled" => {
+                if let Some(b) = v.as_bool() {
+                    cfg.audio_to_haptics_enabled = b;
+                }
+            }
+            "re" | "rumble_to_vcm_enabled" => {
+                if let Some(b) = v.as_bool() {
+                    cfg.rumble_to_vcm_enabled = b;
+                }
+            }
+            "hm" | "haptics_mode" => {
+                if let Some(s) = v.as_str() {
+                    cfg.haptics_mode = if s == "transient_center_duck" {
+                        HapticsMode::TransientCenterDuck
+                    } else {
+                        HapticsMode::Standard
+                    };
+                }
+            }
+            "cd" | "center_duck_strength" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.center_duck_strength = f;
+                }
+            }
+            "tb" | "transient_boost" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.transient_boost = f;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub(super) fn apply_rt_v2_override(base: &ReactiveTriggerConfig, ov: &Value) -> ReactiveTriggerConfig {
+    let Some(obj) = ov.as_object() else {
+        return base.clone();
+    };
+    let mut cfg = base.clone();
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "en" | "enabled" => {
+                if let Some(b) = v.as_bool() {
+                    cfg.enabled = b;
+                }
+            }
+            "lt" | "ads_l2_threshold" => {
+                if let Some(n) = v.as_u64() {
+                    cfg.ads_l2_threshold = (n as u8).clamp(20, 250);
+                }
+            }
+            "pr" | "armed_r2_preset" => {
+                if let Some(s) = v.as_str()
+                    && let Some(eff) = trigger_preset(s.trim())
+                {
+                    cfg.r2_ads_strength = eff.strength.clamp(1, 8);
+                }
+            }
+            "dm" | "disarmed_r2_mode" => {
+                if v.as_str() == Some("off") {
+                    cfg.r2_hip_strength = 0;
+                }
+            }
+            "iv" | "min_bt_interval_s" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.min_bt_interval_s = f;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub(super) fn apply_td_v2_override(base: &TriggerDetentsConfig, ov: &Value) -> TriggerDetentsConfig {
+    let Some(obj) = ov.as_object() else {
+        return base.clone();
+    };
+    let mut cfg = base.clone();
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "en" | "enabled" => {
+                if let Some(b) = v.as_bool() {
+                    cfg.enabled = b;
+                }
+            }
+            "dp" | "detent_positions" => {
+                if let Some(arr) = v.as_array() {
+                    cfg.stops = arr
+                        .iter()
+                        .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect();
+                }
+            }
+            "st" | "strength" => {
+                if let Some(f) = v.as_f64() {
+                    cfg.intensity = f as f32;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Decodes a DSB1/DSB2 recipe code, mapping ALL 7 validated `OPTIONAL_MIXER_BOUNDS` keys AND
+/// extracting validated DSB2 `v2_overrides` (`hd`, `rt`, `td`, `lm`, `PROTO-010`).
+pub(super) fn decode_recipe_application(code: &str) -> Result<DecodedRecipeApplication, CoreError> {
     let recipe = decode_recipe(code)?;
     let mut out = OutputCommand::new();
     out.left_trigger = Some(recipe.left_trigger);
@@ -410,6 +861,15 @@ pub(super) fn decode_recipe_to_output(code: &str) -> Result<(String, OutputComma
     if let Some(&v) = recipe.extras.get("mic_volume") {
         out.mic_volume = u8::try_from(v).ok();
     }
+    if let Some(&v) = recipe.extras.get("audio_control") {
+        out.audio_control = u8::try_from(v).ok();
+    }
+    if let Some(&v) = recipe.extras.get("audio_control2") {
+        out.audio_control2 = u8::try_from(v).ok();
+    }
+    if let Some(&v) = recipe.extras.get("motor_power_reduction") {
+        out.motor_power_reduction = u8::try_from(v).ok();
+    }
     if let Some(&v) = recipe.extras.get("led_brightness") {
         out.led_brightness = match v {
             1 => LedBrightness::Medium,
@@ -426,20 +886,38 @@ pub(super) fn decode_recipe_to_output(code: &str) -> Result<(String, OutputComma
             .right_trigger
             .as_ref()
             .is_some_and(|t| t.mode.is_unofficial());
-    Ok((recipe.name, out))
+    out.validate()?;
+
+    let led_mode_override = recipe
+        .v2_overrides
+        .get("lm")
+        .and_then(Value::as_str)
+        .and_then(map_recipe_led_mode);
+
+    Ok(DecodedRecipeApplication {
+        name: recipe.name,
+        command: out,
+        lightbar_rgb: recipe.lightbar_rgb,
+        haptics_override: recipe.v2_overrides.get("hd").cloned(),
+        reactive_override: recipe.v2_overrides.get("rt").cloned(),
+        detents_override: recipe.v2_overrides.get("td").cloned(),
+        led_mode_override,
+    })
 }
 
 pub(super) struct InitSnapshotParts<'a> {
     pub(super) transport: &'a dyn ControllerTransport,
     pub(super) initial_resolved: &'a ResolvedArbitration,
     pub(super) selected_profile_id: &'a str,
-    pub(super) profiles: Vec<ProfileConfig>,
-    pub(super) auto_chains: Vec<AutoChainRule>,
+    pub(super) profile_ids: SharedList<String>,
+    pub(super) profiles: SharedList<ProfileConfig>,
+    pub(super) auto_chains: SharedList<AutoChainRule>,
     pub(super) led_base_rgb: [u8; 3],
     pub(super) yield_state: YieldState,
     pub(super) easy_mode: EasyModeState,
     pub(super) settings: AppSettings,
     pub(super) haptics_status: LiveHapticsStatus,
+    pub(super) mic_dsp_telemetry: MicDspTelemetry,
     pub(super) a2t_config: AudioTriggerConfig,
     pub(super) detents_config: TriggerDetentsConfig,
     pub(super) reactive_config: ReactiveTriggerConfig,
@@ -449,10 +927,8 @@ pub(super) struct InitSnapshotParts<'a> {
 
 pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot {
     let dev_info = p.transport.device_info();
-    let profile_ids = p.profiles.iter().map(|pr| pr.id.clone()).collect();
     let overlay_port = p.settings.overlay_port;
     let mic_dsp_config = p.settings.mic_dsp.clone();
-    let mic_dsp_telemetry = evaluate_mic_dsp_config(&mic_dsp_config).unwrap_or_default();
     EngineSnapshot {
         running: true,
         connected: p.transport.is_connected(),
@@ -483,7 +959,7 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
         r2_deferred: false,
         l2_deferred: false,
         selected_profile_id: p.selected_profile_id.to_string(),
-        profile_ids,
+        profile_ids: p.profile_ids,
         profiles: p.profiles,
         auto_chains: p.auto_chains,
         lightbar_rgb: p.led_base_rgb,
@@ -492,14 +968,14 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
         tx_count: 0,
         last_tx_hex: String::new(),
         detected_game: None,
-        running_exes: Vec::new(),
+        running_exes: SharedList::default(),
         yield_state: p.yield_state,
         power_action: PowerAction::Normal,
         easy_mode: p.easy_mode,
         settings: p.settings,
         haptics_status: p.haptics_status,
         mic_dsp_config,
-        mic_dsp_telemetry,
+        mic_dsp_telemetry: p.mic_dsp_telemetry,
         manual_audio_pid: None,
         vcm_history: Vec::new(),
         a2t_history: Vec::new(),
@@ -528,7 +1004,7 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
         dsx_packets_rejected: 0,
         dsx_blocked_opcodes: 0,
         dsx_rate_limited: 0,
-        wiretap: Vec::new(),
+        wiretap: SharedList::default(),
         telemetry_source: None,
         telemetry_frame: None,
         telemetry_speed_kmh: 0.0,

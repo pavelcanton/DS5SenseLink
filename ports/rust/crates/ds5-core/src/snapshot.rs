@@ -1,4 +1,5 @@
-//! Immutable EngineSnapshot and EngineCommand types exchanged with UI, overlay, and IPC.
+//! Immutable EngineSnapshot, O(1) Arc-backed SharedList, and EngineCommand types exchanged
+//! with UI, OBS overlay, tray, and Named Pipe IPC.
 
 use ds5_audio::{
     HapticsConfig, LiveHapticsStatus, LiveSinkMode, MicDspConfig, MicDspTelemetry,
@@ -22,6 +23,7 @@ use crate::config::{
 use crate::device_fx::{DynamicLightbarMode, PadSlotId, PadSlotStatus};
 use crate::easy_preset::{PlaygroundOutcome, PlaygroundSensation};
 use crate::error::CoreError;
+pub use crate::error::SharedList;
 use crate::hardware_deck::HardwareDeckState;
 use crate::health_bench::{ActuatorBenchStep, HealthPassport, HealthSummary};
 use crate::pnp_runtime::WiretapEntry;
@@ -52,16 +54,16 @@ pub struct EngineSnapshot {
     pub r2_deferred: bool,
     pub l2_deferred: bool,
     pub selected_profile_id: String,
-    pub profile_ids: Vec<String>,
-    pub profiles: Vec<ProfileConfig>,
-    pub auto_chains: Vec<AutoChainRule>,
+    pub profile_ids: SharedList<String>,
+    pub profiles: SharedList<ProfileConfig>,
+    pub auto_chains: SharedList<AutoChainRule>,
     pub lightbar_rgb: [u8; 3],
     pub led_mode: DynamicLightbarMode,
     pub led_base_rgb: [u8; 3],
     pub tx_count: u64,
     pub last_tx_hex: String,
     pub detected_game: Option<DetectedGame>,
-    pub running_exes: Vec<(u32, String)>,
+    pub running_exes: SharedList<(u32, String)>,
     pub yield_state: YieldState,
     pub power_action: PowerAction,
     pub easy_mode: EasyModeState,
@@ -97,7 +99,7 @@ pub struct EngineSnapshot {
     pub dsx_packets_rejected: u64,
     pub dsx_blocked_opcodes: u64,
     pub dsx_rate_limited: u64,
-    pub wiretap: Vec<WiretapEntry>,
+    pub wiretap: SharedList<WiretapEntry>,
     pub telemetry_source: Option<String>,
     pub telemetry_frame: Option<TelemetryFrame>,
     pub telemetry_speed_kmh: f32,
@@ -149,7 +151,7 @@ pub enum EngineCommand {
     ClearLayer {
         source: PrioritySource,
     },
-    /// Atomic Panic Reset (BUG-018): clears MOD_UDP/TELEMETRY/AUDIO_TRIGGER/MANUAL_LAB,
+    /// Atomic Panic Reset (BUG-018 / CONCURRENCY-010): clears MOD_UDP/TELEMETRY/AUDIO_TRIGGER/MANUAL_LAB,
     /// stops live haptics & replay, cancels pending Easy re-arms, forces L2/R2=Off & motors=(0,0).
     DisarmTriggers {
         reply: Option<oneshot::Sender<()>>,
@@ -323,4 +325,15 @@ pub enum EngineCommand {
         event: HotplugEvent,
     },
     Shutdown,
+}
+
+impl EngineCommand {
+    /// Returns `true` for safety-critical control commands routed over the high-priority
+    /// channel so UDP telemetry/DSX floods can never drop Panic Reset, OS power suspend, or Shutdown.
+    pub(crate) fn is_safety_priority(&self) -> bool {
+        matches!(
+            self,
+            Self::DisarmTriggers { .. } | Self::NotifyPowerEvent { .. } | Self::Shutdown
+        )
+    }
 }

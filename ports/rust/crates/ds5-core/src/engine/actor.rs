@@ -1,376 +1,185 @@
-//! Dedicated single-owner Engine coordinator actor thread uniting HID transport, 6-level arbiter,
-//! Plug-and-Play P1-P3 automation, Multi-Pad P1-P4, Wiretap, Recorder/Replayer, Edge/Touchpad
-//! deck overrides (QW-FEAT-02), software gyro tare (QW-FEAT-03), and crash-safe backup tx.
+//! Thin single-owner Engine coordinator actor thread (`ARCH-001`) orchestrating the 3 hermetically
+//! encapsulated domain sub-states (`DeviceLinkState`, `RuntimeServices`, `CoreAutomationState`),
+//! 3-lane priority/user/background bounded channels (`CONCURRENCY-010`), and version/dirty-gated
+//! `Arc<EngineSnapshot>` broadcasting (`PERF-003`).
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ds5_audio::live_worker::{MockCaptureSource, MockUsbSink};
-use ds5_audio::{
-    AudioEndpointController, BtHapticsSink, LiveHapticsWorker, LiveSinkMode, MicDspTelemetry,
-    MockAudioEndpointController, ProcessLoopbackMode,
-};
-use ds5_mods::DsxUdpServer;
-use ds5_protocol::calibration::{ImuCalibration, calibrate_input_state, parse_feature_calibration};
-use ds5_protocol::constants::AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS;
-use ds5_protocol::hardware::decode_edge_telemetry;
-use ds5_protocol::reports::{HidRumbleArbiter, InputState, OutputCommand};
+use ds5_audio::{AudioEndpointController, LiveSinkMode};
+use ds5_mods::DEFAULT_DSX_UDP_PORT;
 use ds5_protocol::triggers::TriggerEffect;
 use ds5_safety::pii::scrub_pii;
-use ds5_telemetry::{
-    DSU_DEFAULT_PORT, DsuServer, ImuFilterConfig, MahonyAhrs, TelemetryFrame, TelemetryManager,
-    TelemetrySource, telemetry_to_output_command,
-};
-use ds5_transport::{
-    ConnectionMode, ControllerTransport, HotplugEvent, HotplugWatcher, open_transport,
-};
+use ds5_telemetry::{DSU_DEFAULT_PORT, TelemetryFrame, TelemetrySource};
+use ds5_transport::ControllerTransport;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::arbiter::{CommandArbiter, PrioritySource, TRIGGER_GEAR_SAFE_THRESHOLD};
-use crate::automation::{
-    AutoChainStore, GameDetector, MockProcessWindowProbe, PowerAction, PowerGuardian,
-    ProcessWindowProbe, YieldPolicyController, YieldSignal,
-};
-use crate::config::{
-    AppSettings, BackupImportMode, ConfigBackup, EasyPresetId, atomic_write_json_file,
-};
-use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
-use crate::easy_preset::{
-    EasyPresetController, EasyPresetOutput, PlaygroundSensation, evaluate_playground_safety,
-    playground_command,
-};
+use crate::arbiter::{PrioritySource, TRIGGER_GEAR_SAFE_THRESHOLD};
+use crate::automation::{PowerAction, ProcessWindowProbe};
+use crate::device_fx::DynamicLightbarMode;
 use crate::engine::EngineConfig;
-use crate::engine::backup_tx::{
-    apply_backup_profiles, clear_backup_journal, parse_backup_profiles,
-    recover_backup_journal_on_startup, restore_profiles_verbatim, write_backup_journal,
+use crate::engine::core_state::{
+    ActiveServiceFlags, AutomationTickInput, CoreAutomationState, CoreInitParams,
 };
-use crate::engine::gyro_tare::{GyroTareCollector, TareStepOutcome, device_tare_key};
-use crate::engine::helpers::{
-    InitSnapshotParts, PowerLedContext, TransportBtSink, apply_power_and_led_overrides,
-    build_disarm_output_command, build_dsx_callbacks, build_initial_snapshot,
-    build_telemetry_callback, decode_recipe_to_output, evaluate_mic_dsp_config,
-    export_transport_health_passport, format_tx_hex, input_meaningfully_changed,
-    load_or_quarantine_settings, push_tx_wiretap, record_tare_outcome,
-    send_or_apply_dsx_test_packet, sweep_startup_tmp_files,
-};
+use crate::engine::device_link::{DeviceLinkState, FlushWireParams, HotplugOutcome};
+use crate::engine::gyro_tare::{TareStepOutcome, device_tare_key};
+use crate::engine::helpers::{InitSnapshotParts, build_initial_snapshot};
+use crate::engine::platform::EnginePlatform;
+use crate::engine::services::RuntimeServices;
 use crate::error::CoreError;
-use crate::hardware_deck::{DeckOverrideEvaluator, DeckOverrideOutcome, HardwareDeck};
-use crate::health_bench::{ActuatorBenchStep, HealthBench, actuator_bench_command};
-use crate::pnp_runtime::{
-    CouchAction, CouchControlTracker, PnpAutomationState, PnpEvalContext, SecondaryPadsManager,
-    WiretapBuffer, parse_board_revision_from_device,
-};
-use crate::profiles::ProfileStore;
+use crate::pnp_runtime::{PnpActions, PnpServiceKind, WiretapBuffer};
 use crate::snapshot::{EngineCommand, EngineSnapshot};
-use crate::trigger_fx::{
-    AudioTriggerConfig, AudioTriggerEngine, ReactiveTriggerConfig, ReactiveTriggerEngine,
-    RecordingReplayer, SessionRecorder, TriggerDetentsConfig, TriggerDetentsEngine,
-    TriggerRecording,
-};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(8);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(32);
-const GAME_POLL_INTERVAL_S: f64 = 2.0;
 const IDLE_SNAPSHOT_HEARTBEAT_S: f64 = 1.0;
-const HISTORY_CAP: usize = 60;
-const PAUSED_TELEMETRY_TTL_S: f64 = 1.5;
+const TARE_PROGRESS_HEARTBEAT_S: f64 = 0.04;
+const MAX_USER_CMDS_PER_TICK: usize = 64;
+const MAX_BG_CMDS_PER_TICK: usize = 16;
+
+#[derive(Debug, Clone, PartialEq)]
+struct SnapshotFingerprint {
+    active_source: PrioritySource,
+    active_label: String,
+    left_trigger: TriggerEffect,
+    right_trigger: TriggerEffect,
+    motors: (u8, u8),
+    deferred: (bool, bool),
+    power_action: PowerAction,
+    haptics_running: bool,
+    haptics_paused: bool,
+    haptics_frames: u64,
+    dsu_running: bool,
+    dsu_clients: usize,
+    dsx_running: bool,
+    dsx_counter_sum: u64,
+}
+
+impl Default for SnapshotFingerprint {
+    fn default() -> Self {
+        Self {
+            active_source: PrioritySource::Default,
+            active_label: String::new(),
+            left_trigger: TriggerEffect::off(),
+            right_trigger: TriggerEffect::off(),
+            motors: (0, 0),
+            deferred: (false, false),
+            power_action: PowerAction::Normal,
+            haptics_running: false,
+            haptics_paused: false,
+            haptics_frames: 0,
+            dsu_running: false,
+            dsu_clients: 0,
+            dsx_running: false,
+            dsx_counter_sum: 0,
+        }
+    }
+}
 
 pub(super) struct EngineActor {
-    transport: Arc<dyn ControllerTransport>,
-    user_explicit_mock: bool,
-    _hotplug_watcher: Option<HotplugWatcher>,
-    secondary_pads: SecondaryPadsManager,
-    imu_cal: Option<ImuCalibration>,
-    profiles: ProfileStore,
-    arbiter: CommandArbiter,
-    easy: EasyPresetController,
-    pending_easy_output: Option<EasyPresetOutput>,
-    pending_auto_adapt_disable: bool,
-    was_yielding: bool,
-    prev_idle_disarm: bool,
-    rumble_arbiter: HidRumbleArbiter,
-    last_imu_rx_s: Option<f64>,
-    auto_chains: AutoChainStore,
-    detector: GameDetector,
-    yield_ctrl: YieldPolicyController,
-    power: PowerGuardian,
-    pnp: PnpAutomationState,
-    couch: CouchControlTracker,
+    link: DeviceLinkState,
+    services: RuntimeServices,
+    core: CoreAutomationState,
     wiretap: WiretapBuffer,
-    haptics: LiveHapticsWorker,
-    mic_dsp_telemetry: MicDspTelemetry,
-    manual_audio_pid: Option<u32>,
-    manual_audio_mode: ProcessLoopbackMode,
-    vcm_history: VecDeque<f32>,
-    a2t_history: VecDeque<f32>,
-    dsu_server: DsuServer,
-    gyro_tare: GyroTareCollector,
-    dsx_server: DsxUdpServer,
-    telemetry_mgr: TelemetryManager,
-    last_injected_frame: Option<TelemetryFrame>,
-    ahrs: MahonyAhrs,
-    self_cmd_tx: mpsc::Sender<EngineCommand>,
     shutdown_token: CancellationToken,
-    a2t: AudioTriggerEngine,
-    detents: TriggerDetentsEngine,
-    led_fx: LedEffectsEngine,
-    reactive: ReactiveTriggerEngine,
-    deck_override_eval: DeckOverrideEvaluator,
-    recorder: SessionRecorder,
-    replayer: RecordingReplayer,
-    last_recording: Option<TriggerRecording>,
-    multi_pad: MultiPadManager,
-    hardware_deck: HardwareDeck,
-    health: HealthBench,
-    settings: AppSettings,
-    data_dir: Option<PathBuf>,
-    settings_path: Option<PathBuf>,
-    selected_profile_id: String,
-    release_safe_gate: bool,
     stopping: bool,
-    latest_input: InputState,
-    cached_running_exes: Vec<(u32, String)>,
-    last_sent_cmd: Option<OutputCommand>,
-    last_tx_hex: String,
-    tx_count: u64,
     overlay_running: bool,
     overlay_port: u16,
-    dsu_running: bool,
-    dsx_running: bool,
-    telemetry_source: Option<String>,
+    last_injected_frame: Option<TelemetryFrame>,
     last_error: Option<String>,
     started: Instant,
-    last_game_poll_s: f64,
     last_snapshot_s: f64,
+    last_fp: SnapshotFingerprint,
     snap_tx: watch::Sender<Arc<EngineSnapshot>>,
 }
 
 impl EngineActor {
     pub(super) fn build(
+        platform: Arc<dyn EnginePlatform>,
         transport: Arc<dyn ControllerTransport>,
         cfg: EngineConfig,
         probe: Option<Box<dyn ProcessWindowProbe>>,
         endpoint_ctrl: Option<Arc<dyn AudioEndpointController>>,
-        cmd_tx: mpsc::Sender<EngineCommand>,
+        bg_tx: mpsc::Sender<EngineCommand>,
         shutdown_token: CancellationToken,
     ) -> Result<(Self, watch::Receiver<Arc<EngineSnapshot>>), CoreError> {
-        let data_dir = cfg.data_dir.clone();
-        let profiles_dir = data_dir
-            .as_ref()
-            .map(|d| d.join("profiles"))
-            .unwrap_or_else(|| PathBuf::from("profiles"));
-        let settings_path = data_dir.as_ref().map(|d| d.join("settings.json"));
-        let easy_path = data_dir
-            .as_ref()
-            .map(|d| d.join("catalogs").join("easy_prefs.json"));
-        let legacy_easy_path = data_dir.as_ref().map(|d| d.join("easy_prefs.json"));
-        let chains_path = data_dir.as_ref().map(|d| d.join("auto_chains.json"));
+        let started = Instant::now();
+        let (core, seed) = CoreAutomationState::new(
+            CoreInitParams {
+                data_dir: cfg.data_dir,
+                override_no_pause: cfg.override_no_pause,
+                release_safe_gate: cfg.release_safe_gate,
+                game_catalog: cfg.game_catalog,
+            },
+            probe,
+            endpoint_ctrl,
+        )?;
 
-        let mut profiles = if data_dir.is_some() {
-            ProfileStore::open(&profiles_dir)?
-        } else {
-            ProfileStore::in_memory_builtins()
-        };
+        let init_dev_key = device_tare_key(&transport.device_info());
+        let init_tare_bias = seed
+            .settings
+            .gyro_tare_by_device
+            .get(&init_dev_key)
+            .copied();
 
-        // Sweep orphan .tmp.<pid> files from prior hard crashes before loading stores (W5-2-F03).
-        sweep_startup_tmp_files(data_dir.as_deref());
-
-        // BUG-007/030: recover any incomplete crash-interrupted replace backup journal BEFORE loading stores.
-        if let (Some(dir), Some(sp), Some(ep), Some(cp)) =
-            (&data_dir, &settings_path, &easy_path, &chains_path)
-        {
-            let _ = recover_backup_journal_on_startup(dir, sp, ep, cp, &mut profiles);
-        }
-
-        // BUG-009/027 & W5-2-F02: tolerant settings hydration preserving forward-compat schema_version &
-        // unknown sections; quarantine corrupt/truncated/incompatible settings.json before defaulting!
-        let settings = load_or_quarantine_settings(settings_path.as_deref());
-
-        // BUG-014/029: load Easy prefs gracefully with legacy root migration (never abort startup on locked file).
-        let easy = EasyPresetController::load_with_legacy_migration(
-            easy_path,
-            legacy_easy_path.as_deref(),
+        let link = DeviceLinkState::new(
+            platform,
+            Arc::clone(&transport),
+            seed.dsu_filter_config,
+            init_tare_bias,
+            bg_tx.clone(),
         );
-        let auto_chains = AutoChainStore::load_or_empty(chains_path);
+        let services = RuntimeServices::new(
+            &seed.settings,
+            seed.live_haptics_config,
+            bg_tx,
+            started,
+        )?;
+        let wiretap = WiretapBuffer::default();
 
-        let selected_profile_id = if profiles.get(&settings.selected_profile_id).is_ok() {
-            settings.selected_profile_id.clone()
-        } else {
-            "default".to_string()
-        };
-        let default_cmd = profiles.get(&selected_profile_id)?.to_output_command()?;
-        let mut arbiter = CommandArbiter::new(default_cmd, &selected_profile_id)?;
-
-        // BUG-010: Cold-start hydration ordering — hydrate Pro settings first (with ZERO premature HID writes),
-        // then apply persisted Easy Mode preset overlay so Pro defaults never clobber saved Easy Mode state.
-        let mut haptics_cfg = settings.haptics.clone();
-        let mut led_base_rgb = profiles
-            .get(&selected_profile_id)
-            .map(|p| p.lightbar_rgb)
-            .unwrap_or([0, 112, 243]);
-        if easy.snapshot().preset != EasyPresetId::Auto
-            && let Ok(easy_out) = easy.compute_output()
-        {
-            haptics_cfg = easy_out.haptics_config.clone();
-            if let Some(rgb) = easy_out.command.lightbar_rgb {
-                led_base_rgb = rgb;
-            }
-            let _ = arbiter.set_layer(
-                PrioritySource::GameProfile,
-                easy_out.command,
-                &easy_out.label,
-                None,
-                false,
-                0.0,
-            );
-        }
-
-        let detector = GameDetector::new(
-            cfg.game_catalog,
-            probe.unwrap_or_else(|| Box::new(MockProcessWindowProbe::default())),
-        );
-        let mut yield_ctrl = YieldPolicyController::new(true, cfg.override_no_pause);
-        yield_ctrl.set_direct_hid_yield_games(settings.direct_hid_yield_games.clone());
-        let haptics = LiveHapticsWorker::new(haptics_cfg)?;
-        let ep = endpoint_ctrl.unwrap_or_else(|| Arc::new(MockAudioEndpointController::default()));
-        let hardware_deck = HardwareDeck::new(ep);
-        let a2t = AudioTriggerEngine::new(AudioTriggerConfig::default())?;
-        let detents = TriggerDetentsEngine::new(TriggerDetentsConfig::default());
-        let led_fx = LedEffectsEngine::new(DynamicLightbarMode::Static, led_base_rgb);
-        let reactive = ReactiveTriggerEngine::new(ReactiveTriggerConfig::default());
-        let power = PowerGuardian::new(
-            settings.power_guardian_enabled,
-            settings.power_idle_dim_s,
-            settings.power_idle_disarm_s,
-            0.0,
-        );
-
-        let dev_info = transport.device_info();
-        let user_explicit_mock = dev_info.connection_mode == ConnectionMode::Mock;
-        let dsu_server = DsuServer::new();
-        dsu_server.set_filter_config(ImuFilterConfig {
-            drift_calibration: settings.dsu_drift_calibration,
-            one_euro_filter: settings.dsu_one_euro_filter,
-            activation_gate: settings.dsu_gyro_activation_gate,
-            gyro_deadzone_dps: settings.dsu_gyro_deadzone_dps,
-            gyro_tare_bias_dps: [0.0; 3],
-        });
-        let mut gyro_tare = GyroTareCollector::default();
-        let dev_key = device_tare_key(&dev_info);
-        if let Some(&saved_bias) = settings.gyro_tare_by_device.get(&dev_key) {
-            gyro_tare.set_active_bias(saved_bias);
-            dsu_server.set_slot_gyro_tare(0, saved_bias);
-        }
-
-        let dsx_server = DsxUdpServer::new(settings.dsx_ttl_seconds);
-        let telemetry_mgr = TelemetryManager::new();
-        let imu_cal = transport.raw_imu_calibration().and_then(|raw| {
-            let is_bt = transport.wire_mode() == ConnectionMode::Bluetooth;
-            parse_feature_calibration(&raw, is_bt).ok()
-        });
-
-        let hp_tx = cmd_tx.clone();
-        let hotplug_watcher = HotplugWatcher::start(Arc::new(move |ev| {
-            let _ = hp_tx.try_send(EngineCommand::HotplugTriggered { event: ev });
-        }))
-        .ok();
-
-        let initial_resolved = arbiter.resolve(0.0);
+        let overlay_port = seed.settings.overlay_port;
         let init_snap = build_initial_snapshot(InitSnapshotParts {
             transport: transport.as_ref(),
-            initial_resolved: &initial_resolved,
-            selected_profile_id: &selected_profile_id,
-            profiles: profiles.list().into_iter().cloned().collect(),
-            auto_chains: auto_chains.export_rules(),
-            led_base_rgb,
-            yield_state: yield_ctrl.snapshot(),
-            easy_mode: easy.snapshot(),
-            settings: settings.clone(),
-            haptics_status: haptics.status(),
-            a2t_config: a2t.config().clone(),
-            detents_config: detents.config(),
-            reactive_config: reactive.config(),
-            hardware_deck: hardware_deck.state().clone(),
-            gyro_tare_bias_dps: gyro_tare.active_bias(),
+            initial_resolved: &seed.initial_resolved,
+            selected_profile_id: &seed.selected_profile_id,
+            profile_ids: seed.profile_ids,
+            profiles: seed.profiles,
+            auto_chains: seed.auto_chains,
+            led_base_rgb: seed.led_base_rgb,
+            yield_state: seed.yield_state,
+            easy_mode: seed.easy_mode,
+            settings: seed.settings,
+            haptics_status: services.haptics_status(),
+            mic_dsp_telemetry: services.mic_dsp_telemetry(),
+            a2t_config: seed.a2t_config,
+            detents_config: seed.detents_config,
+            reactive_config: seed.reactive_config,
+            hardware_deck: seed.hardware_deck,
+            gyro_tare_bias_dps: link.initial_gyro_tare_bias(),
         });
-        let mic_dsp_telemetry = evaluate_mic_dsp_config(&settings.mic_dsp).unwrap_or_default();
         let (snap_tx, snap_rx) = watch::channel(Arc::new(init_snap));
-        let overlay_port = settings.overlay_port;
+
+        // PROTO-017: wire bounded DSX Type 10 WAV audio sink via ds5_audio::wav_guard.
+        services.attach_dsx_audio_sink(snap_rx.clone(), wiretap.clone());
 
         let actor = Self {
-            transport,
-            user_explicit_mock,
-            _hotplug_watcher: hotplug_watcher,
-            secondary_pads: SecondaryPadsManager::default(),
-            imu_cal,
-            profiles,
-            arbiter,
-            easy,
-            pending_easy_output: None,
-            pending_auto_adapt_disable: false,
-            was_yielding: false,
-            prev_idle_disarm: false,
-            rumble_arbiter: HidRumbleArbiter::default(),
-            last_imu_rx_s: None,
-            auto_chains,
-            detector,
-            yield_ctrl,
-            power,
-            pnp: PnpAutomationState::default(),
-            couch: CouchControlTracker::default(),
-            wiretap: WiretapBuffer::default(),
-            haptics,
-            mic_dsp_telemetry,
-            manual_audio_pid: None,
-            manual_audio_mode: ProcessLoopbackMode::IncludeTree,
-            vcm_history: VecDeque::with_capacity(HISTORY_CAP),
-            a2t_history: VecDeque::with_capacity(HISTORY_CAP),
-            dsu_server,
-            gyro_tare,
-            dsx_server,
-            telemetry_mgr,
-            last_injected_frame: None,
-            ahrs: MahonyAhrs::default(),
-            self_cmd_tx: cmd_tx,
+            link,
+            services,
+            core,
+            wiretap,
             shutdown_token,
-            a2t,
-            detents,
-            led_fx,
-            reactive,
-            deck_override_eval: DeckOverrideEvaluator::default(),
-            recorder: SessionRecorder::default(),
-            replayer: RecordingReplayer::default(),
-            last_recording: None,
-            multi_pad: MultiPadManager::default(),
-            hardware_deck,
-            health: HealthBench::default(),
-            settings,
-            data_dir,
-            settings_path,
-            selected_profile_id,
-            release_safe_gate: cfg.release_safe_gate,
             stopping: false,
-            latest_input: InputState::default(),
-            cached_running_exes: Vec::new(),
-            last_sent_cmd: None,
-            last_tx_hex: String::new(),
-            tx_count: 0,
             overlay_running: false,
             overlay_port,
-            dsu_running: false,
-            dsx_running: false,
-            telemetry_source: None,
+            last_injected_frame: None,
             last_error: None,
-            started: Instant::now(),
-            last_game_poll_s: -10.0,
+            started,
             last_snapshot_s: -10.0,
+            last_fp: SnapshotFingerprint::default(),
             snap_tx,
         };
-
         Ok((actor, snap_rx))
     }
 
@@ -382,383 +191,201 @@ impl EngineActor {
         self.started.elapsed().as_millis() as u64
     }
 
-    pub(super) fn run(mut self, mut cmd_rx: mpsc::Receiver<EngineCommand>) {
-        if !self.user_explicit_mock {
-            let p1_path = self.transport.device_info().path;
-            let _ = self
-                .secondary_pads
-                .refresh(&p1_path, &mut self.multi_pad, self.stopping);
+    /// Main actor loop with 3-lane priority scheduling (`CONCURRENCY-010`):
+    /// 1. Safety-priority lane (`DisarmTriggers`, `NotifyPowerEvent`, `Shutdown`) is ALWAYS drained first.
+    /// 2. User command lane (`cmd_rx`) is bounded to `MAX_USER_CMDS_PER_TICK` so `tick()` is never starved.
+    /// 3. Background callback lane (`bg_rx` for Telemetry/DSX/Hotplug) is bounded to `MAX_BG_CMDS_PER_TICK`
+    ///    and isolated from `cmd_rx` so UDP floods can NEVER block user commands or Panic Reset.
+    pub(super) fn run(
+        mut self,
+        mut priority_rx: mpsc::Receiver<EngineCommand>,
+        mut cmd_rx: mpsc::Receiver<EngineCommand>,
+        mut bg_rx: mpsc::Receiver<EngineCommand>,
+    ) {
+        if !self.link.is_user_explicit_mock() {
+            let _ = self.link.refresh_secondary_pads(self.stopping);
         }
         self.tick(true);
 
         loop {
-            if self.shutdown_token.is_cancelled() {
+            let mut dirty = false;
+            let mut shutdown_requested = self.shutdown_token.is_cancelled();
+
+            while let Ok(p_cmd) = priority_rx.try_recv() {
+                if matches!(p_cmd, EngineCommand::Shutdown) {
+                    shutdown_requested = true;
+                    break;
+                }
+                self.handle_command(p_cmd);
+                dirty = true;
+            }
+
+            if shutdown_requested {
+                self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
                 self.teardown();
                 return;
             }
-            let mut dirty = false;
-            while let Ok(cmd) = cmd_rx.try_recv() {
+
+            let mut user_processed = 0usize;
+            while user_processed < MAX_USER_CMDS_PER_TICK {
+                // Interleave priority check so Panic Reset preempts even a full user queue!
+                if let Ok(p_cmd) = priority_rx.try_recv() {
+                    if matches!(p_cmd, EngineCommand::Shutdown) {
+                        self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
+                        self.teardown();
+                        return;
+                    }
+                    self.handle_command(p_cmd);
+                    dirty = true;
+                    continue;
+                }
+                let Ok(cmd) = cmd_rx.try_recv() else {
+                    break;
+                };
                 if matches!(cmd, EngineCommand::Shutdown) {
+                    self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
                     self.teardown();
                     return;
                 }
                 self.handle_command(cmd);
                 dirty = true;
+                user_processed += 1;
             }
-            let active = self.tick(dirty);
-            thread::park_timeout(if dirty || active {
-                TICK_INTERVAL
-            } else {
-                IDLE_TICK_INTERVAL
-            });
+
+            let mut bg_processed = 0usize;
+            while bg_processed < MAX_BG_CMDS_PER_TICK {
+                if let Ok(p_cmd) = priority_rx.try_recv() {
+                    if matches!(p_cmd, EngineCommand::Shutdown) {
+                        self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
+                        self.teardown();
+                        return;
+                    }
+                    self.handle_command(p_cmd);
+                    dirty = true;
+                    continue;
+                }
+                let Ok(bg_cmd) = bg_rx.try_recv() else {
+                    break;
+                };
+                if matches!(bg_cmd, EngineCommand::Shutdown) {
+                    self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
+                    self.teardown();
+                    return;
+                }
+                self.handle_command(bg_cmd);
+                dirty = true;
+                bg_processed += 1;
+            }
+
+            if self.shutdown_token.is_cancelled() {
+                self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
+                self.teardown();
+                return;
+            }
+
+            let keep_fast = self.tick(dirty);
+            let more_queued = user_processed == MAX_USER_CMDS_PER_TICK
+                || bg_processed == MAX_BG_CMDS_PER_TICK;
+            if !more_queued {
+                thread::park_timeout(if dirty || keep_fast {
+                    TICK_INTERVAL
+                } else {
+                    IDLE_TICK_INTERVAL
+                });
+            }
+        }
+    }
+
+    /// Flushes already-accepted safety & user commands queued prior to `shutdown()` (`CONCURRENCY-010`)
+    /// so in-flight profile/settings/chain writes and oneshot replies are never silently dropped.
+    fn drain_pending_before_teardown(
+        &mut self,
+        priority_rx: &mut mpsc::Receiver<EngineCommand>,
+        cmd_rx: &mut mpsc::Receiver<EngineCommand>,
+    ) {
+        let mut drained = 0usize;
+        while drained < 64 {
+            let Ok(p_cmd) = priority_rx.try_recv() else {
+                break;
+            };
+            if !matches!(p_cmd, EngineCommand::Shutdown) {
+                self.handle_command(p_cmd);
+            }
+            drained += 1;
+        }
+        let mut user_drained = 0usize;
+        while user_drained < 256 {
+            let Ok(cmd) = cmd_rx.try_recv() else {
+                break;
+            };
+            if !matches!(cmd, EngineCommand::Shutdown) {
+                self.handle_command(cmd);
+            }
+            user_drained += 1;
         }
     }
 
     fn teardown(&mut self) {
         self.stopping = true;
         self.shutdown_token.cancel();
-        self.secondary_pads.close_all(Some(&self.dsu_server));
-        self.dsu_server.stop();
-        self.dsx_server.stop();
-        self.telemetry_mgr.stop();
-        self.haptics.stop();
-        let _ = self.send_disarm_now();
-        let _ = self.transport.close();
-        self.publish_snapshot(false);
+        self.services.stop_all();
+        self.link.shutdown_hardware();
+        self.publish_stopped_snapshot();
     }
 
-    fn start_haptics_internal(&mut self, mode: LiveSinkMode) -> Result<(), CoreError> {
-        if !self.yield_ctrl.snapshot().paused
-            && self.transport.is_connected()
-            && let Some(stop_cmd) = self.rumble_arbiter.take_pre_vcm_stop_command()
-        {
-            let _ = self.transport.send_output(&stop_cmd);
-        }
-        if mode == LiveSinkMode::Mock || self.transport.wire_mode() == ConnectionMode::Mock {
-            self.haptics
-                .start_with_backends(
-                    LiveSinkMode::Mock,
-                    Box::new(MockCaptureSource::new(48_000, 70.0)),
-                    Some(Box::new(MockUsbSink::default())),
-                )
-                .map_err(CoreError::from)
-        } else {
-            let wire = self.transport.wire_mode();
-            let bt_sink: Option<Box<dyn BtHapticsSink>> = if mode == LiveSinkMode::Bt0x32
-                || (mode == LiveSinkMode::Auto && wire == ConnectionMode::Bluetooth)
-            {
-                Some(Box::new(TransportBtSink {
-                    transport: Arc::clone(&self.transport),
-                }))
-            } else {
-                None
-            };
-            self.haptics
-                .start_live(mode, None, bt_sink)
-                .map_err(CoreError::from)
+    fn start_haptics_coordinated(&mut self, mode: LiveSinkMode) -> Result<(), CoreError> {
+        let prep = self
+            .link
+            .prepare_haptics_launch(mode, self.core.is_yielding());
+        self.services.start_haptics(mode, prep)
+    }
+
+    fn rebind_haptics_after_primary_change(&mut self) {
+        let key = self.link.device_tare_storage_key();
+        let bias = self.core.gyro_tare_bias_for_key(&key);
+        self.link.set_gyro_tare_bias(bias);
+        self.core.on_primary_link_reset();
+        if self.services.haptics_status().running {
+            let mode = self.services.last_requested_sink_mode();
+            let _ = self.start_haptics_coordinated(mode);
         }
     }
 
-    fn start_dsx_internal(&mut self, port: u16) -> Result<u16, CoreError> {
-        let cbs = build_dsx_callbacks(
-            &self.self_cmd_tx,
-            self.snap_tx.subscribe(),
-            self.wiretap.clone(),
-            self.started,
-        );
-        let res = self
-            .dsx_server
-            .start("127.0.0.1", port, cbs)
-            .map_err(CoreError::from);
-        self.dsx_running = res.is_ok();
-        res
-    }
-
-    fn start_telemetry_internal(
-        &mut self,
-        source: TelemetrySource,
-        port_override: Option<u16>,
-    ) -> Result<(), CoreError> {
-        let cb = build_telemetry_callback(self.self_cmd_tx.clone(), PAUSED_TELEMETRY_TTL_S);
-        let res = self
-            .telemetry_mgr
-            .start(source, port_override, cb)
-            .map_err(CoreError::from);
-        if res.is_ok() {
-            self.telemetry_source = Some(source.as_str().to_string());
-        }
-        res
-    }
-
-    fn reconnect_transport(
-        &mut self,
-        prefer_mock: bool,
-        wire_mode: ConnectionMode,
-    ) -> Result<String, CoreError> {
-        let _ = self.send_disarm_now();
-        let _ = self.transport.close();
-        self.secondary_pads.close_all(Some(&self.dsu_server));
-
-        let next_tr: Arc<dyn ControllerTransport> =
-            Arc::from(open_transport(prefer_mock, wire_mode));
-        next_tr.open()?;
-        let info = next_tr.device_info();
-        self.user_explicit_mock = prefer_mock;
-        self.imu_cal = next_tr.raw_imu_calibration().and_then(|raw| {
-            let is_bt = next_tr.wire_mode() == ConnectionMode::Bluetooth;
-            parse_feature_calibration(&raw, is_bt).ok()
-        });
-        self.transport = next_tr;
-        self.last_sent_cmd = None;
-        self.rumble_arbiter.reset();
-        self.last_imu_rx_s = None;
-        self.gyro_tare.cancel();
-        let key = device_tare_key(&info);
-        let bias = self
-            .settings
-            .gyro_tare_by_device
-            .get(&key)
-            .copied()
-            .unwrap_or([0.0; 3]);
-        self.gyro_tare.set_active_bias(bias);
-        self.dsu_server.set_slot_gyro_tare(0, bias);
-
-        if !prefer_mock && info.connection_mode != ConnectionMode::Mock {
-            let _ = self
-                .secondary_pads
-                .refresh(&info.path, &mut self.multi_pad, self.stopping);
-        }
-        self.wiretap.push(
-            self.now_ms(),
-            "hotplug",
-            "Transport switched",
-            &format!("{} ({})", info.product_name, info.connection_mode.as_str()),
-        );
-        Ok(format!(
-            "{} ({})",
-            info.product_name,
-            info.connection_mode.as_str()
-        ))
-    }
-
-    /// Atomic Panic Reset (BUG-018): disarms ALL layers, suppresses P1 auto-haptics for current game,
-    /// stops live haptics & replay, and installs a persistent disarmed ManualLab layer (`ttl: None`).
-    fn execute_panic_reset(&mut self, now: f64) {
-        self.replayer.stop();
-        let cur_id = self.detector.current_game_id();
-        self.pnp.mark_user_stopped_haptics(cur_id.as_deref());
-        self.haptics.stop();
-        self.pending_easy_output = None;
-        self.pending_auto_adapt_disable = false;
-        self.deck_override_eval.reset();
-        for src in [
-            PrioritySource::ModUdp,
-            PrioritySource::Telemetry,
-            PrioritySource::AudioTrigger,
-            PrioritySource::ManualLab,
-            PrioritySource::GameProfile,
-        ] {
-            self.arbiter.clear_layer(src);
-        }
-        let mut off = OutputCommand::new();
-        off.left_trigger = Some(TriggerEffect::off());
-        off.right_trigger = Some(TriggerEffect::off());
-        off.motor_left = 0;
-        off.motor_right = 0;
-        off.enable_rumble = false;
-        let _ = self.arbiter.set_layer(
-            PrioritySource::ManualLab,
-            off,
-            "panic_reset",
-            None,
-            false,
-            now,
-        );
-        self.arbiter.force_commit_disarmed();
-        if self.transport.is_connected() {
-            let _ = self.send_disarm_now();
-        }
-        self.rumble_arbiter.reset();
-        self.wiretap.push(
-            self.now_ms(),
-            "arbiter",
-            "Atomic Panic Reset",
-            "All layers cleared, live haptics stopped, L2/R2=0x05 Off, motors=(0,0)",
-        );
-    }
-
-    fn apply_easy_output(&mut self, out: EasyPresetOutput, now_s: f64) -> Result<(), CoreError> {
-        // BUG-008: While yield_active is true, defer arbiter/wire mutation cleanly and reconcile on yield exit.
-        if self.yield_ctrl.snapshot().paused {
-            self.pending_easy_output = Some(out);
-            return Ok(());
-        }
-        self.pending_easy_output = None;
-        self.arbiter
-            .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
-        self.haptics.update_config(out.haptics_config.clone())?;
-        self.settings.haptics = out.haptics_config;
-        if let Some(rgb) = out.command.lightbar_rgb {
-            self.led_fx.set_base_rgb(rgb);
-        }
-        if out.preset == EasyPresetId::Auto {
-            self.arbiter
-                .clear_layer_if_prefix(PrioritySource::GameProfile, "easy_");
-            Ok(())
-        } else {
-            self.arbiter.set_layer(
-                PrioritySource::GameProfile,
-                out.command,
-                &out.label,
-                None,
-                false,
-                now_s,
-            )
-        }
-    }
-
-    /// Synchronize all runtime subsystem side effects from `self.settings` (single source of truth
-    /// shared by `UpdateSettings`, `apply_config_backup_tx`, and rollback — prevents config drift).
-    fn apply_settings_side_effects(&mut self) {
-        self.power.set_config(
-            self.settings.power_guardian_enabled,
-            self.settings.power_idle_dim_s,
-            self.settings.power_idle_disarm_s,
-        );
-        self.yield_ctrl
-            .set_direct_hid_yield_games(self.settings.direct_hid_yield_games.clone());
-        let _ = self.haptics.update_config(self.settings.haptics.clone());
-        let _ = self
-            .dsx_server
-            .set_ttl_seconds(self.settings.dsx_ttl_seconds);
-        self.dsu_server.set_filter_config(ImuFilterConfig {
-            drift_calibration: self.settings.dsu_drift_calibration,
-            one_euro_filter: self.settings.dsu_one_euro_filter,
-            activation_gate: self.settings.dsu_gyro_activation_gate,
-            gyro_deadzone_dps: self.settings.dsu_gyro_deadzone_dps,
-            // Per-slot tare bias is already stored inside DsuServer slot 0 (never double-subtract!).
-            gyro_tare_bias_dps: [0.0; 3],
-        });
-        self.overlay_port = self.settings.overlay_port;
-        self.mic_dsp_telemetry =
-            evaluate_mic_dsp_config(&self.settings.mic_dsp).unwrap_or_default();
-    }
-
-    fn apply_config_backup_tx(
-        &mut self,
-        json: &str,
-        mode: BackupImportMode,
-        now: f64,
-    ) -> Result<(), CoreError> {
-        let backup = ConfigBackup::from_json_str(json)?;
-        let parsed_profiles = parse_backup_profiles(&backup)?;
-
-        // Snapshot prior live & verbatim raw disk state for atomic rollback (BUG-007/030).
-        let prev_settings = self.settings.clone();
-        let prev_easy = self.easy.snapshot();
-        let prev_chains = self.auto_chains.export_rules();
-        let prev_raw_profiles = self.profiles.snapshot_raw_disk_profiles();
-
-        // Always persist pre-overwrite backup journal on both Merge and Replace imports (W5-2-F02).
-        if let Some(ref dir) = self.data_dir {
-            write_backup_journal(
-                dir,
-                &prev_settings,
-                &prev_easy,
-                prev_chains.clone(),
-                &self.profiles,
-            )?;
-        }
-
-        let apply_res = (|| -> Result<(), CoreError> {
-            self.haptics
-                .update_config(backup.settings.haptics.clone())?;
-            self.dsx_server
-                .set_ttl_seconds(backup.settings.dsx_ttl_seconds)?;
-            self.settings = backup.settings;
-            self.apply_settings_side_effects();
-            self.persist_settings_strict()?;
-
-            let easy_out = self.easy.set_state(backup.easy_mode)?;
-            if easy_out.preset == EasyPresetId::Auto {
-                self.arbiter
-                    .clear_layer_if_prefix(PrioritySource::GameProfile, "easy_");
-            } else {
-                self.apply_easy_output(easy_out, now)?;
-            }
-            self.auto_chains.replace_all(backup.auto_chains)?;
-            apply_backup_profiles(&mut self.profiles, parsed_profiles, mode)?;
-
-            // Resync live selected_profile_id, default arbiter profile, and base lightbar RGB (W5-1-F01).
-            let target_profile_id = if self.profiles.get(&self.settings.selected_profile_id).is_ok()
-            {
-                self.settings.selected_profile_id.clone()
-            } else {
-                "default".to_string()
-            };
-            if let Ok(prof) = self.profiles.get(&target_profile_id).cloned()
-                && let Ok(out_cmd) = prof.to_output_command()
-            {
-                let _ = self.arbiter.select_default_profile(out_cmd, &prof.id);
-                self.selected_profile_id = prof.id.clone();
-                self.settings.selected_profile_id = prof.id;
-                self.led_fx.set_base_rgb(prof.lightbar_rgb);
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = apply_res {
-            self.settings = prev_settings;
-            self.apply_settings_side_effects();
-            let settings_ok = self.persist_settings_strict().is_ok();
-            let easy_ok = match self.easy.set_state(prev_easy) {
-                Ok(prev_out) if prev_out.preset == EasyPresetId::Auto => {
-                    self.arbiter
-                        .clear_layer_if_prefix(PrioritySource::GameProfile, "easy_");
-                    true
+    fn apply_tare_outcome(&mut self, outcome: TareStepOutcome) {
+        match outcome {
+            TareStepOutcome::Idle | TareStepOutcome::Collecting { .. } => {}
+            TareStepOutcome::Completed {
+                bias_dps,
+                stddev_dps,
+            } => {
+                let dev_key = self.link.apply_completed_gyro_tare(bias_dps);
+                let now_ms = self.now_ms();
+                if let Some(warn) = self.core.save_completed_gyro_tare(
+                    dev_key,
+                    bias_dps,
+                    stddev_dps,
+                    &self.wiretap,
+                    now_ms,
+                ) {
+                    self.last_error = Some(warn);
+                } else {
+                    self.last_error = None;
                 }
-                Ok(prev_out) => self.apply_easy_output(prev_out, now).is_ok(),
-                Err(_) => false,
-            };
-            let chains_ok = self.auto_chains.replace_all(prev_chains).is_ok();
-            let profiles_ok = restore_profiles_verbatim(&mut self.profiles, &prev_raw_profiles);
-            if settings_ok
-                && easy_ok
-                && chains_ok
-                && profiles_ok
-                && let Some(ref dir) = self.data_dir
-            {
-                clear_backup_journal(dir);
             }
-            return Err(err);
+            TareStepOutcome::Failed(reason) => {
+                let clean = scrub_pii(&reason);
+                self.wiretap
+                    .push(self.now_ms(), "imu", "Software gyro tare rejected", &clean);
+                self.last_error = Some(clean);
+            }
         }
-
-        if let Some(ref dir) = self.data_dir {
-            clear_backup_journal(dir);
-        }
-        Ok(())
     }
 
     fn handle_command(&mut self, cmd: EngineCommand) {
         let now = self.now_s();
         match cmd {
             EngineCommand::SelectProfile { profile_id, reply } => {
-                let res = (|| -> Result<(), CoreError> {
-                    let profile = self.profiles.get(&profile_id)?.clone();
-                    let out_cmd = profile.to_output_command()?;
-                    let prev_id = self.settings.selected_profile_id.clone();
-                    self.settings.selected_profile_id = profile.id.clone();
-                    if let Err(err) = self.persist_settings_strict() {
-                        self.settings.selected_profile_id = prev_id;
-                        return Err(err);
-                    }
-                    self.arbiter
-                        .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
-                    self.arbiter.select_default_profile(out_cmd, &profile.id)?;
-                    self.selected_profile_id = profile.id;
-                    self.led_fx.set_base_rgb(profile.lightbar_rgb);
-                    Ok(())
-                })();
+                let res = self.core.select_profile(&profile_id);
                 if res.is_ok() {
                     self.tick(true);
                 }
@@ -767,26 +394,42 @@ impl EngineActor {
                 }
             }
             EngineCommand::SaveProfile { profile, reply } => {
-                let res = self.profiles.save(*profile);
+                let res = self.core.save_profile(*profile);
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::DeleteProfile { profile_id, reply } => {
-                let res = self.profiles.delete(&profile_id);
+                let now_ms = self.now_ms();
+                let res = self
+                    .core
+                    .delete_profile(&profile_id, &self.wiretap, now_ms)
+                    .map(|warn| {
+                        if let Some(w) = warn {
+                            self.last_error = Some(w);
+                        }
+                    });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::SaveAutoChains { rules, reply } => {
-                let res = self.auto_chains.replace_all(rules);
+                let res = self.core.save_auto_chains(rules);
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::ReloadGameCatalog { entries } => {
-                self.detector.set_catalog(entries);
-                self.last_game_poll_s = -10.0;
+                self.core.reload_game_catalog(entries);
             }
             EngineCommand::ApplyManualTrigger {
                 side,
@@ -796,8 +439,11 @@ impl EngineActor {
                 reply,
             } => {
                 let res = self
-                    .arbiter
-                    .set_manual_trigger_side(side, effect, &label, ttl_s, now);
+                    .core
+                    .apply_manual_trigger(side, effect, &label, ttl_s, now);
+                if res.is_ok() && reply.is_some() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -810,15 +456,14 @@ impl EngineActor {
                 restore_previous,
                 reply,
             } => {
-                if source == PrioritySource::Telemetry {
-                    self.arbiter
-                        .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
-                    self.arbiter
-                        .clear_layer_if_label(PrioritySource::ManualLab, "actuator_bench");
-                }
-                let res =
-                    self.arbiter
-                        .set_layer(source, *command, &label, ttl_s, restore_previous, now);
+                let res = self.core.apply_manual_command(
+                    source,
+                    *command,
+                    &label,
+                    ttl_s,
+                    restore_previous,
+                    now,
+                );
                 if res.is_ok() && reply.is_some() {
                     self.tick(true);
                 }
@@ -827,129 +472,118 @@ impl EngineActor {
                 }
             }
             EngineCommand::ClearLayer { source } => {
-                self.arbiter.clear_layer(source);
+                self.core.clear_layer(source);
             }
             EngineCommand::DisarmTriggers { reply } => {
-                self.execute_panic_reset(now);
+                let now_ms = self.now_ms();
+                self.services.stop_haptics();
+                self.core.execute_panic_reset(&self.wiretap, now, now_ms);
+                self.link.send_panic_disarm();
                 self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(());
                 }
             }
             EngineCommand::ApplyRecipeCode { code, reply } => {
-                let res = decode_recipe_to_output(&code).and_then(|(name, out)| {
-                    self.arbiter
-                        .set_layer(PrioritySource::ManualLab, out, &name, None, false, now)
+                let res = self.core.apply_recipe_code(&code, now).and_then(|hd_opt| {
+                    if let Some(hd_cfg) = hd_opt {
+                        self.services.update_haptics_config(hd_cfg)?;
+                    }
+                    Ok(())
                 });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::SetEasyPreset { preset, reply } => {
-                let res = self
-                    .easy
-                    .set_preset(preset)
-                    .and_then(|out| self.apply_easy_output(out, now));
+                let res = self.core.set_easy_preset(preset, now).and_then(|hd_opt| {
+                    if let Some(hd_cfg) = hd_opt {
+                        self.services.update_haptics_config(hd_cfg)?;
+                    }
+                    Ok(())
+                });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::SetEasyState { state, reply } => {
-                let disabling_auto_adapt = self.easy.snapshot().auto_adapt && !state.auto_adapt;
-                let res = self.easy.set_state(state).and_then(|out| {
-                    if disabling_auto_adapt {
-                        // HW-001: defer clearing game profile when either L2 or R2 is pulled >= 16.
-                        if self.latest_input.l2 >= TRIGGER_GEAR_SAFE_THRESHOLD
-                            || self.latest_input.r2 >= TRIGGER_GEAR_SAFE_THRESHOLD
-                        {
-                            self.pending_auto_adapt_disable = true;
-                        } else {
-                            self.pending_auto_adapt_disable = false;
-                            self.arbiter
-                                .clear_layer_if_prefix(PrioritySource::GameProfile, "game:");
+                let inp = self.link.latest_input();
+                let res = self
+                    .core
+                    .set_easy_state(state, &inp, now)
+                    .and_then(|hd_opt| {
+                        if let Some(hd_cfg) = hd_opt {
+                            self.services.update_haptics_config(hd_cfg)?;
                         }
-                    } else {
-                        self.pending_auto_adapt_disable = false;
-                    }
-                    self.apply_easy_output(out, now)
-                });
+                        Ok(())
+                    });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::CycleEasyPreset { reply } => {
-                let res = self.easy.cycle_preset().and_then(|out| {
-                    let preset = out.preset;
-                    self.apply_easy_output(out, now)?;
+                let res = self.core.cycle_easy_preset(now).and_then(|(preset, hd_opt)| {
+                    if let Some(hd_cfg) = hd_opt {
+                        self.services.update_haptics_config(hd_cfg)?;
+                    }
                     Ok(preset)
                 });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::TriggerPlayground { sensation, reply } => {
-                let outcome = evaluate_playground_safety(
-                    sensation,
-                    &self.latest_input,
-                    self.yield_ctrl.snapshot().paused,
-                    self.transport.is_connected(),
-                );
+                let inp = self.link.latest_input();
+                let outcome =
+                    self.core
+                        .trigger_playground(sensation, &inp, self.link.is_connected(), now);
                 if outcome.applied {
-                    if sensation == PlaygroundSensation::Stop {
-                        self.arbiter
-                            .clear_layer_if_label(PrioritySource::ManualLab, "playground");
-                    } else {
-                        let cmd = playground_command(sensation);
-                        let _ = self.arbiter.set_layer(
-                            PrioritySource::ManualLab,
-                            cmd,
-                            "playground",
-                            Some(6.0),
-                            true,
-                            now,
-                        );
-                    }
+                    self.tick(true);
                 }
                 if let Some(tx) = reply {
                     let _ = tx.send(outcome);
                 }
             }
             EngineCommand::SetManualPause { paused } => {
-                self.yield_ctrl
-                    .apply_signal(YieldSignal::ManualPause(paused));
+                self.core.set_manual_pause(paused);
             }
             EngineCommand::SetAutoYield { enabled } => {
-                self.yield_ctrl
-                    .apply_signal(YieldSignal::AutoYield(enabled));
+                self.core.set_auto_yield(enabled);
             }
             EngineCommand::ReconnectHardware {
                 prefer_mock,
                 wire_mode,
                 reply,
             } => {
-                let res = if prefer_mock
-                    && self.transport.device_info().connection_mode == ConnectionMode::Mock
-                {
-                    let _ = self.transport.set_mock_wire_mode(wire_mode);
-                    self.user_explicit_mock = true;
-                    let info = self.transport.device_info();
-                    Ok(format!(
-                        "{} ({})",
-                        info.product_name,
-                        self.transport.wire_mode().as_str()
-                    ))
-                } else {
-                    self.reconnect_transport(prefer_mock, wire_mode)
-                };
+                let now_ms = self.now_ms();
+                let res = self
+                    .link
+                    .reconnect(prefer_mock, wire_mode, self.stopping, &self.wiretap, now_ms)
+                    .map(|(summary, _is_bt)| {
+                        self.rebind_haptics_after_primary_change();
+                        summary
+                    });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::RefreshMultiPad => {
-                let p1_path = self.transport.device_info().path;
-                let count =
-                    self.secondary_pads
-                        .refresh(&p1_path, &mut self.multi_pad, self.stopping);
+                let count = self.link.refresh_secondary_pads(self.stopping);
                 self.wiretap.push(
                     self.now_ms(),
                     "hotplug",
@@ -958,19 +592,17 @@ impl EngineActor {
                 );
             }
             EngineCommand::SimulateMockInput { patch } => {
-                let _ = self.transport.apply_simulated_input(patch);
+                self.link.apply_simulated_input(patch);
             }
             EngineCommand::UpdateHapticsConfig { config, reply } => {
-                let prev = self.settings.haptics.clone();
+                let prev = self.core.settings_clone().haptics;
+                let cfg = *config;
                 let res = self
-                    .haptics
-                    .update_config(*config.clone())
-                    .map_err(CoreError::from)
+                    .services
+                    .update_haptics_config(cfg.clone())
                     .and_then(|()| {
-                        self.settings.haptics = *config;
-                        self.persist_settings_strict().inspect_err(|_| {
-                            self.settings.haptics = prev.clone();
-                            let _ = self.haptics.update_config(prev);
+                        self.core.commit_haptics_settings(cfg).inspect_err(|_| {
+                            let _ = self.services.update_haptics_config(prev);
                         })
                     });
                 if res.is_ok() {
@@ -981,13 +613,11 @@ impl EngineActor {
                 }
             }
             EngineCommand::UpdateMicDspConfig { config, reply } => {
-                let prev = self.settings.mic_dsp.clone();
-                let res = evaluate_mic_dsp_config(&config).and_then(|telem| {
-                    self.settings.mic_dsp = config;
-                    self.persist_settings_strict().inspect_err(|_| {
-                        self.settings.mic_dsp = prev;
+                let prev = self.core.settings_clone().mic_dsp;
+                let res = self.services.update_mic_dsp(&config).and_then(|telem| {
+                    self.core.commit_mic_dsp_settings(config).inspect_err(|_| {
+                        let _ = self.services.update_mic_dsp(&prev);
                     })?;
-                    self.mic_dsp_telemetry = telem;
                     Ok(telem)
                 });
                 if res.is_ok() {
@@ -998,8 +628,8 @@ impl EngineActor {
                 }
             }
             EngineCommand::StartHaptics { mode, reply } => {
-                self.pnp.mark_user_started_haptics();
-                let res = self.start_haptics_internal(mode);
+                self.core.mark_user_started_haptics();
+                let res = self.start_haptics_coordinated(mode);
                 if res.is_ok() {
                     self.tick(true);
                 }
@@ -1008,20 +638,17 @@ impl EngineActor {
                 }
             }
             EngineCommand::StopHaptics => {
-                let cur_id = self.detector.current_game_id();
-                self.pnp.mark_user_stopped_haptics(cur_id.as_deref());
-                self.haptics.stop();
+                self.core.mark_user_stopped_haptics();
+                self.services.stop_haptics();
             }
             EngineCommand::SetManualAudioPid { pid, mode } => {
-                self.manual_audio_pid = pid;
-                self.manual_audio_mode = mode;
-                self.haptics.set_process_loopback_target(pid, mode);
+                self.services.set_manual_audio_pid(pid, mode);
             }
             EngineCommand::ClearDeniedAudioPids => {
-                self.haptics.clear_denied_pids(None);
+                self.services.clear_denied_audio_pids();
             }
             EngineCommand::UpdateAudioTriggerConfig { config, reply } => {
-                let res = self.a2t.set_config(config);
+                let res = self.core.update_a2t_config(config);
                 if res.is_ok() {
                     self.tick(true);
                 }
@@ -1030,105 +657,96 @@ impl EngineActor {
                 }
             }
             EngineCommand::UpdateDetentsConfig { config } => {
-                self.detents.reconfigure(config);
+                self.core.update_detents_config(config);
                 self.tick(true);
             }
             EngineCommand::UpdateReactiveConfig { config } => {
-                self.reactive.reconfigure(config);
+                self.core.update_reactive_config(config);
                 self.tick(true);
             }
             EngineCommand::SetLedMode { mode, rgb } => {
-                self.led_fx.set_mode(mode, rgb);
+                self.core.set_led_mode(mode, rgb);
             }
             EngineCommand::StartRecording { name } => {
-                self.replayer.stop();
-                self.recorder.start(name, now);
+                self.core.start_recording(name, now);
             }
             EngineCommand::StopRecording { reply } => {
-                let rec = self.recorder.stop();
-                if !rec.events.is_empty() {
-                    self.last_recording = Some(rec.clone());
-                }
+                let rec = self.core.stop_recording();
+                self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(rec);
                 }
             }
             EngineCommand::StartReplay { recording } => {
-                if let Some(rec) = recording.or_else(|| self.last_recording.clone()) {
-                    self.replayer.start(rec, now);
+                let now_ms = self.now_ms();
+                if let Some(err) = self
+                    .core
+                    .start_replay(recording, &self.wiretap, now, now_ms)
+                {
+                    self.last_error = Some(err);
                 }
             }
             EngineCommand::StopReplay => {
-                self.replayer.stop();
-                self.arbiter
-                    .clear_layer_if_label(PrioritySource::ManualLab, "replay");
+                self.core.stop_replay();
             }
             EngineCommand::ClearWiretap => {
                 self.wiretap.clear();
             }
             EngineCommand::RunActuatorBench { step } => {
-                let cmd = actuator_bench_command(step);
-                let ttl = if step == ActuatorBenchStep::Off {
-                    Some(0.02)
-                } else {
-                    Some(2.0)
-                };
-                let _ = self.arbiter.set_layer(
-                    PrioritySource::ManualLab,
-                    cmd,
-                    "actuator_bench",
-                    ttl,
-                    false,
-                    now,
-                );
+                self.core.run_actuator_bench(step, now);
                 self.tick(true);
             }
             EngineCommand::ResetHealthBench => {
-                self.health.reset();
+                self.core.reset_health_bench();
             }
             EngineCommand::ExportHealthPassport { reply } => {
-                let passport = export_transport_health_passport(
-                    &self.health,
-                    self.transport.as_ref(),
-                    self.latest_input.battery_percent,
-                );
+                let hw = self.link.passport_hardware_snapshot();
+                let passport = self.core.export_health_passport(&hw);
                 let _ = reply.send(passport);
             }
             EngineCommand::ExportConfigBackup { reply } => {
-                let backup = ConfigBackup::new(
-                    self.settings.clone(),
-                    self.easy.snapshot(),
-                    self.auto_chains.export_rules(),
-                    self.profiles.export_disk_profiles_json(),
-                );
-                let _ = reply.send(backup.to_scrubbed_json());
+                let _ = reply.send(self.core.export_config_backup());
             }
             EngineCommand::PreviewConfigBackup { json, mode, reply } => {
-                let res = ConfigBackup::from_json_str(&json).map(|backup| {
-                    backup.compute_diff(
-                        &self.settings,
-                        &self.easy.snapshot(),
-                        &self.profiles.disk_profile_ids(),
-                        mode,
-                    )
-                });
-                let _ = reply.send(res);
+                let _ = reply.send(self.core.preview_config_backup(&json, mode));
             }
             EngineCommand::ImportConfigBackup { json, mode, reply } => {
-                let res = self.apply_config_backup_tx(&json, mode, now);
-                if res.is_ok() {
-                    self.tick(true);
+                let res = self.core.import_config_backup(&json, mode, now).map(|live_hd| {
+                    let current_settings = self.core.settings_clone();
+                    self.overlay_port = current_settings.overlay_port;
+                    self.services.sync_settings(&current_settings);
+                    let _ = self.services.update_haptics_config(live_hd);
+                    self.link.set_dsu_filter_config(self.core.dsu_filter_config());
+                    let key = self.link.device_tare_storage_key();
+                    self.link
+                        .set_gyro_tare_bias(self.core.gyro_tare_bias_for_key(&key));
+                });
+                if res.is_err() {
+                    let rollback_settings = self.core.settings_clone();
+                    self.overlay_port = rollback_settings.overlay_port;
+                    self.services.sync_settings(&rollback_settings);
+                    self.link.set_dsu_filter_config(self.core.dsu_filter_config());
+                    let key = self.link.device_tare_storage_key();
+                    self.link
+                        .set_gyro_tare_bias(self.core.gyro_tare_bias_for_key(&key));
                 }
+                self.tick(true);
                 let _ = reply.send(res);
             }
             EngineCommand::SelectPadSlot { slot } => {
-                self.multi_pad.select_slot(slot);
+                self.link.select_pad_slot(slot);
             }
             EngineCommand::SetSystemVolume { level } => {
-                let _ = self.hardware_deck.set_system_volume(level);
+                let now_ms = self.now_ms();
+                if let Some(err) = self.core.set_system_volume(level, &self.wiretap, now_ms) {
+                    self.last_error = Some(err);
+                }
             }
             EngineCommand::SetSystemMute { muted } => {
-                let _ = self.hardware_deck.set_system_mute(muted);
+                let now_ms = self.now_ms();
+                if let Some(err) = self.core.set_system_mute(muted, &self.wiretap, now_ms) {
+                    self.last_error = Some(err);
+                }
             }
             EngineCommand::SetControllerAudio {
                 speaker,
@@ -1137,20 +755,12 @@ impl EngineActor {
                 mic_muted,
                 led_brightness,
             } => {
-                let cmd = self.hardware_deck.set_controller_audio(
+                self.core.set_controller_audio(
                     speaker,
                     headphone,
                     mic,
                     mic_muted,
                     led_brightness,
-                );
-                let _ = self.arbiter.set_layer(
-                    PrioritySource::ManualLab,
-                    cmd,
-                    "hardware_deck",
-                    Some(1.0),
-                    true,
-                    now,
                 );
             }
             EngineCommand::SetOverlayRuntimeState { running, port } => {
@@ -1162,61 +772,53 @@ impl EngineActor {
                 dsx_running,
                 telemetry_source,
             } => {
-                if let Some(v) = dsu_running {
-                    self.dsu_running = v;
-                }
-                if let Some(v) = dsx_running {
-                    self.dsx_running = v;
-                }
-                if let Some(v) = telemetry_source {
-                    self.telemetry_source = v;
-                }
+                self.services
+                    .set_external_flags(dsu_running, dsx_running, telemetry_source);
             }
             EngineCommand::StartDsu { port, reply } => {
-                let res = self
-                    .dsu_server
-                    .start("127.0.0.1", port)
-                    .map_err(CoreError::from);
-                self.dsu_running = res.is_ok();
+                self.core.mark_user_started_dsu();
+                let res = self.link.start_dsu(port);
+                if res.is_ok() {
+                    self.services.clear_external_dsu_flag();
+                }
+                self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::StopDsu => {
-                self.pnp.mark_user_stopped_dsu();
-                self.dsu_server.stop();
-                self.dsu_running = false;
+                self.core.mark_user_stopped_dsu();
+                self.link.stop_dsu();
+                self.services.clear_external_dsu_flag();
             }
             EngineCommand::SetDsuFilters {
                 drift_calibration,
                 one_euro_filter,
             } => {
-                self.dsu_server.set_filter_config(ImuFilterConfig {
+                let now_ms = self.now_ms();
+                let (cfg, warn) = self.core.set_dsu_filters(
                     drift_calibration,
                     one_euro_filter,
-                    activation_gate: self.settings.dsu_gyro_activation_gate,
-                    gyro_deadzone_dps: self.settings.dsu_gyro_deadzone_dps,
-                    gyro_tare_bias_dps: [0.0; 3],
-                });
-                self.settings.dsu_drift_calibration = drift_calibration;
-                self.settings.dsu_one_euro_filter = one_euro_filter;
-                self.persist_settings();
-            }
-            EngineCommand::SetDsuFilterConfig { mut config } => {
-                if !config.gyro_deadzone_dps.is_finite() {
-                    config.gyro_deadzone_dps = 0.0;
+                    &self.wiretap,
+                    now_ms,
+                );
+                self.link.set_dsu_filter_config(cfg);
+                if let Some(w) = warn {
+                    self.last_error = Some(w);
                 }
-                config.gyro_deadzone_dps = config.gyro_deadzone_dps.clamp(0.0, 25.0);
-                config.gyro_tare_bias_dps = [0.0; 3];
-                self.dsu_server.set_filter_config(config);
-                self.settings.dsu_drift_calibration = config.drift_calibration;
-                self.settings.dsu_one_euro_filter = config.one_euro_filter;
-                self.settings.dsu_gyro_activation_gate = config.activation_gate;
-                self.settings.dsu_gyro_deadzone_dps = config.gyro_deadzone_dps;
-                self.persist_settings();
+            }
+            EngineCommand::SetDsuFilterConfig { config } => {
+                let now_ms = self.now_ms();
+                let (cfg, warn) =
+                    self.core
+                        .set_dsu_filter_config(config, &self.wiretap, now_ms);
+                self.link.set_dsu_filter_config(cfg);
+                if let Some(w) = warn {
+                    self.last_error = Some(w);
+                }
             }
             EngineCommand::StartGyroTare => {
-                self.gyro_tare.start(now);
+                self.link.start_gyro_tare(now);
                 self.wiretap.push(
                     self.now_ms(),
                     "imu",
@@ -1225,52 +827,66 @@ impl EngineActor {
                 );
             }
             EngineCommand::ClearGyroTare => {
-                self.gyro_tare.clear_bias();
-                self.dsu_server.set_slot_gyro_tare(0, [0.0; 3]);
-                let key = device_tare_key(&self.transport.device_info());
-                self.settings.gyro_tare_by_device.remove(&key);
-                self.persist_settings();
-                self.wiretap.push(
-                    self.now_ms(),
-                    "imu",
-                    "Software gyro tare cleared",
-                    "Factory calibration restored",
-                );
+                let dev_key = self.link.clear_gyro_tare();
+                let now_ms = self.now_ms();
+                if let Some(warn) =
+                    self.core
+                        .clear_saved_gyro_tare(&dev_key, &self.wiretap, now_ms)
+                {
+                    self.last_error = Some(warn);
+                }
             }
             EngineCommand::StartDsx { port, reply } => {
-                let res = self.start_dsx_internal(port);
+                self.core.mark_user_started_dsx();
+                let res = self.services.start_dsx(
+                    port,
+                    self.snap_tx.subscribe(),
+                    self.wiretap.clone(),
+                );
+                self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::StopDsx => {
-                self.pnp.mark_user_stopped_dsx();
-                self.dsx_server.stop();
-                self.dsx_running = false;
-                self.arbiter.clear_layer(PrioritySource::ModUdp);
+                self.core.mark_user_stopped_dsx();
+                self.services.stop_dsx();
             }
             EngineCommand::SetDsxTtl { ttl_seconds } => {
-                // BUG-026: finite 0.0 or [0.001, 86400.0] propagated to dsx_server + settings.
                 if ttl_seconds.is_finite()
                     && (ttl_seconds == 0.0 || (0.001..=86_400.0).contains(&ttl_seconds))
-                    && self.dsx_server.set_ttl_seconds(ttl_seconds).is_ok()
+                    && self.services.set_dsx_ttl(ttl_seconds).is_ok()
                 {
-                    self.settings.dsx_ttl_seconds = ttl_seconds;
-                    self.persist_settings();
+                    let now_ms = self.now_ms();
+                    if let Some(warn) =
+                        self.core
+                            .commit_dsx_ttl(ttl_seconds, &self.wiretap, now_ms)
+                    {
+                        self.last_error = Some(warn);
+                    }
                     self.tick(true);
                 }
             }
             EngineCommand::SendDsxTestPacket { packet_json, reply } => {
-                let ts_ms = self.now_ms();
-                let res = send_or_apply_dsx_test_packet(
-                    &self.dsx_server,
-                    &mut self.arbiter,
-                    &self.wiretap,
-                    self.settings.dsx_ttl_seconds,
-                    &packet_json,
-                    now,
-                    ts_ms,
-                );
+                let now_ms = self.now_ms();
+                let res = self
+                    .services
+                    .try_send_dsx_test_loopback(&packet_json)
+                    .and_then(|sent_udp| {
+                        if sent_udp {
+                            Ok(())
+                        } else {
+                            self.core.apply_dsx_test_offline(
+                                &packet_json,
+                                &self.wiretap,
+                                now,
+                                now_ms,
+                            )
+                        }
+                    });
+                if res.is_ok() {
+                    self.tick(true);
+                }
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -1280,58 +896,34 @@ impl EngineActor {
                 port_override,
                 reply,
             } => {
-                self.arbiter
-                    .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
-                let res = self.start_telemetry_internal(source, port_override);
+                self.core.mark_user_started_telemetry();
+                let res = self.services.start_telemetry(source, port_override);
+                self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
             }
             EngineCommand::StopTelemetry => {
-                self.pnp.mark_user_stopped_telemetry();
-                self.telemetry_mgr.stop();
-                self.telemetry_source = None;
+                self.core.mark_user_stopped_telemetry();
+                self.services.stop_telemetry();
                 self.last_injected_frame = None;
-                self.arbiter.clear_layer(PrioritySource::Telemetry);
             }
             EngineCommand::InjectTelemetryFrame { frame } => {
-                self.arbiter
-                    .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
-                self.arbiter
-                    .clear_layer_if_label(PrioritySource::ManualLab, "actuator_bench");
-                let cmd = telemetry_to_output_command(&frame);
-                let label = if frame.is_race_on {
-                    format!("telemetry_sim:{}", frame.source.as_str())
-                } else {
-                    format!("telemetry_sim:{}:paused", frame.source.as_str())
-                };
-                let detail = format!(
-                    "{:.0} km/h | {:.0} rpm | G{} | ABS={} TC={}",
-                    frame.speed_kmh, frame.rpm, frame.gear, frame.abs_active, frame.tc_active
-                );
-                let _ = self.arbiter.set_layer(
-                    PrioritySource::Telemetry,
-                    cmd,
-                    &label,
-                    Some(2.5),
-                    false,
-                    now,
-                );
-                self.wiretap
-                    .push(self.now_ms(), "telemetry", &label, &detail);
+                let now_ms = self.now_ms();
+                self.core
+                    .inject_telemetry_frame(&frame, &self.wiretap, now, now_ms);
                 self.last_injected_frame = Some(frame);
                 self.tick(true);
             }
             EngineCommand::UpdateSettings { settings, reply } => {
-                let prev = self.settings.clone();
-                let res = settings.validate().and_then(|()| {
-                    self.settings = *settings;
-                    if let Err(err) = self.persist_settings_strict() {
-                        self.settings = prev;
-                        return Err(err);
-                    }
-                    self.apply_settings_side_effects();
-                    Ok(())
+                let res = self.core.update_settings(*settings).map(|()| {
+                    let cur = self.core.settings_clone();
+                    self.overlay_port = cur.overlay_port;
+                    self.services.sync_settings(&cur);
+                    self.link.set_dsu_filter_config(self.core.dsu_filter_config());
+                    let key = self.link.device_tare_storage_key();
+                    self.link
+                        .set_gyro_tare_bias(self.core.gyro_tare_bias_for_key(&key));
                 });
                 if res.is_ok() {
                     self.tick(true);
@@ -1341,38 +933,24 @@ impl EngineActor {
                 }
             }
             EngineCommand::NotifyPowerEvent { event, reply } => {
-                self.power.on_power_event(event, now);
-                self.yield_ctrl
-                    .apply_signal(YieldSignal::PowerSuspended(self.power.is_paused_by_os()));
-                // Flush immediately so deterministic callers observe updated snapshot on ack.
+                self.core.notify_power_event(event, now);
                 self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(());
                 }
             }
             EngineCommand::HotplugTriggered { event } => {
-                self.wiretap.push(
-                    self.now_ms(),
-                    "hotplug",
-                    &format!("OS device event: {event:?}"),
-                    if self.user_explicit_mock {
-                        "ignored (explicit mock)"
-                    } else {
-                        "checking DualSense HID"
-                    },
-                );
-                if !self.user_explicit_mock && matches!(event, HotplugEvent::HidArrival) {
-                    if !self.transport.is_connected()
-                        || self.transport.device_info().connection_mode == ConnectionMode::Mock
-                    {
-                        let _ = self.reconnect_transport(false, ConnectionMode::Usb);
-                    } else {
-                        let p1_path = self.transport.device_info().path;
-                        let _ = self.secondary_pads.refresh(
-                            &p1_path,
-                            &mut self.multi_pad,
-                            self.stopping,
-                        );
+                let now_ms = self.now_ms();
+                match self
+                    .link
+                    .handle_hotplug(event, self.stopping, &self.wiretap, now_ms)
+                {
+                    HotplugOutcome::Ignored | HotplugOutcome::SecondaryRefreshed => {}
+                    HotplugOutcome::PrimaryDisconnected => {
+                        self.core.on_primary_link_reset();
+                    }
+                    HotplugOutcome::PrimaryReconnected => {
+                        self.rebind_haptics_after_primary_change();
                     }
                 }
             }
@@ -1380,614 +958,410 @@ impl EngineActor {
         }
     }
 
+    fn execute_pnp_actions(&mut self, act: &PnpActions, game_label: Option<(&str, &str)>, now_s: f64) -> bool {
+        let mut mutated = false;
+        let (title, exe) = game_label.unwrap_or(("", ""));
+
+        if let Some(pid_opt) = act.audio_follow_pid {
+            self.services.apply_pnp_audio_follow(pid_opt);
+            mutated = true;
+        }
+        if act.start_haptics {
+            mutated = true;
+            if let Err(err) = self.start_haptics_coordinated(LiveSinkMode::Auto) {
+                self.core.record_pnp_start_failure(PnpServiceKind::Haptics, now_s);
+                self.last_error = Some(scrub_pii(&err.to_string()));
+            } else {
+                self.wiretap
+                    .push(self.now_ms(), "pnp", "P1 Auto Live Haptics started", title);
+            }
+        } else if act.stop_haptics {
+            self.services.stop_haptics();
+            mutated = true;
+        }
+
+        if act.start_dsu {
+            mutated = true;
+            match self.link.start_dsu(DSU_DEFAULT_PORT) {
+                Ok(_) => {
+                    self.services.clear_external_dsu_flag();
+                    self.wiretap
+                        .push(self.now_ms(), "pnp", "P3 Auto DSU :26760 started", exe);
+                }
+                Err(err) => {
+                    self.core.record_pnp_start_failure(PnpServiceKind::Dsu, now_s);
+                    self.last_error = Some(scrub_pii(&err.to_string()));
+                }
+            }
+        } else if act.stop_dsu {
+            self.link.stop_dsu();
+            self.services.clear_external_dsu_flag();
+            mutated = true;
+        }
+
+        if act.start_dsx {
+            mutated = true;
+            match self.services.start_dsx(
+                DEFAULT_DSX_UDP_PORT,
+                self.snap_tx.subscribe(),
+                self.wiretap.clone(),
+            ) {
+                Ok(_) => {
+                    self.wiretap
+                        .push(self.now_ms(), "pnp", "P3 Auto DSX UDP :6969 started", title);
+                }
+                Err(err) => {
+                    self.core.record_pnp_start_failure(PnpServiceKind::Dsx, now_s);
+                    self.last_error = Some(scrub_pii(&err.to_string()));
+                }
+            }
+        } else if act.stop_dsx {
+            self.services.stop_dsx();
+            mutated = true;
+        }
+
+        if let Some(src) = act.start_telemetry {
+            mutated = true;
+            self.start_pnp_telemetry(src, now_s);
+        } else if act.stop_telemetry {
+            self.services.stop_telemetry();
+            mutated = true;
+        }
+
+        mutated
+    }
+
+    fn start_pnp_telemetry(&mut self, src: TelemetrySource, now_s: f64) {
+        match self.services.start_telemetry(src, None) {
+            Ok(()) => {
+                self.wiretap
+                    .push(self.now_ms(), "pnp", "P3 Auto Telemetry started", src.as_str());
+            }
+            Err(err) => {
+                self.core
+                    .record_pnp_start_failure(PnpServiceKind::Telemetry, now_s);
+                self.last_error = Some(scrub_pii(&err.to_string()));
+            }
+        }
+    }
+
     fn tick(&mut self, force_flush: bool) -> bool {
-        let mut input_changed = false;
-        let mut detent_motors = (0u8, 0u8);
-        // Read latest HID input BEFORE sampling monotonic clock (CONCURRENCY-001: never negative idle_s).
-        if let Ok(Some(inp)) = self.transport.read_input(0) {
-            input_changed = input_meaningfully_changed(&self.latest_input, &inp);
-            let rx_now = self.now_s();
-            if input_changed || force_flush {
-                self.haptics
-                    .set_headphones_connected(inp.headphones_connected);
-                self.power.observe_input(&inp, rx_now);
-            }
-            self.health.record(&inp, rx_now);
-            if let Some(action) = self
-                .couch
-                .step(self.settings.couch_control_enabled, &inp, rx_now)
-            {
-                match action {
-                    CouchAction::CycleEasyPreset => {
-                        if let Ok(out) = self.easy.cycle_preset() {
-                            let _ = self.apply_easy_output(out, rx_now);
-                        }
-                    }
-                    CouchAction::TogglePause => {
-                        let paused = self.yield_ctrl.snapshot().paused;
-                        self.yield_ctrl
-                            .apply_signal(YieldSignal::ManualPause(!paused));
-                    }
-                }
-            }
-            let (det_l, det_r) = self.detents.step(&inp);
-            if det_l > 0.0 || det_r > 0.0 {
-                detent_motors = (
-                    (det_l.clamp(0.0, 1.0) * 180.0).round() as u8,
-                    (det_r.clamp(0.0, 1.0) * 180.0).round() as u8,
-                );
-            }
-            if input_changed || force_flush || self.gyro_tare.is_active() || self.dsu_running {
-                let cal = calibrate_input_state(&inp, self.imu_cal.as_ref());
-                if self.gyro_tare.is_active() {
-                    let out = self.gyro_tare.feed_sample(cal.gyro_dps, rx_now);
-                    self.apply_tare_outcome(out);
-                }
-                let bias = self.gyro_tare.active_bias();
-                let tared_gyro = [
-                    cal.gyro_dps[0] - bias[0],
-                    cal.gyro_dps[1] - bias[1],
-                    cal.gyro_dps[2] - bias[2],
-                ];
-                let ahrs_dt_s = self
-                    .last_imu_rx_s
-                    .map(|prev| (rx_now - prev).clamp(0.000_5, 0.250))
-                    .unwrap_or(TICK_INTERVAL.as_secs_f64());
-                self.last_imu_rx_s = Some(rx_now);
-                self.ahrs.update(cal.accel_g, tared_gyro, ahrs_dt_s);
-                if self.dsu_running && !self.yield_ctrl.snapshot().paused {
-                    self.dsu_server.push_slot_input(
-                        0,
-                        &inp,
-                        self.transport.is_connected(),
-                        self.transport.wire_mode(),
-                        self.imu_cal.as_ref(),
-                    );
-                }
-            }
-            self.latest_input = inp;
+        let now_s = self.now_s();
+        let selected_id = self.core.selected_profile_id();
+        let poll = self.link.poll_tick(
+            force_flush,
+            self.core.is_yielding(),
+            &selected_id,
+            now_s,
+        );
+
+        let latest_input = self.link.latest_input();
+        if poll.received_packet && (poll.input_changed || force_flush) {
+            self.services
+                .set_headphones_connected(latest_input.headphones_connected);
         }
-        let now = self.now_s();
-        if !self.transport.is_connected() {
-            if self.gyro_tare.is_active() {
-                self.gyro_tare.cancel();
-                self.apply_tare_outcome(TareStepOutcome::Failed(
-                    "gyro tare cancelled: controller disconnected".to_string(),
-                ));
-            }
-            self.last_imu_rx_s = None;
-        } else if let Some(out) = self.gyro_tare.poll_timeout(now) {
-            self.apply_tare_outcome(out);
+        if poll.just_disconnected {
+            self.core.on_primary_link_reset();
+        }
+        if let Some(err) = poll.transport_error.clone() {
+            self.last_error = Some(err);
+        }
+        let has_tare_outcome = poll.tare_outcome.is_some();
+        if let Some(tare_out) = poll.tare_outcome {
+            self.apply_tare_outcome(tare_out);
         }
 
-        // HW-001: flush deferred auto_adapt=False only once BOTH L2 and R2 are released (< 16).
-        if self.pending_auto_adapt_disable
-            && self.latest_input.l2 < TRIGGER_GEAR_SAFE_THRESHOLD
-            && self.latest_input.r2 < TRIGGER_GEAR_SAFE_THRESHOLD
-        {
-            self.pending_auto_adapt_disable = false;
-            self.arbiter
-                .clear_layer_if_prefix(PrioritySource::GameProfile, "game:");
-        }
-
-        if let Some(replay_cmd) = self.replayer.poll(now) {
-            let _ = self.arbiter.set_layer(
-                PrioritySource::ManualLab,
-                replay_cmd,
-                "replay",
-                Some(0.5),
-                false,
-                now,
-            );
-        }
-
-        // Poll active games at 0.5 Hz using a single Toolhelp32 snapshot (zero OpenProcess).
-        let mut game_polled = false;
-        if now - self.last_game_poll_s >= GAME_POLL_INTERVAL_S {
-            self.last_game_poll_s = now;
-            game_polled = true;
-            self.cached_running_exes = self.detector.list_running_exes();
-            if let Some(game) = self.detector.poll_with_running(&self.cached_running_exes) {
-                if let Some(rule) = self.auto_chains.match_exe(&game.exe_name).cloned() {
-                    if let Ok(prof) = self.profiles.get(&rule.profile_id)
-                        && let Ok(cmd) = prof.to_output_command()
-                    {
-                        let _ = self.arbiter.set_layer(
-                            PrioritySource::GameProfile,
-                            cmd,
-                            &format!("chain:{}", rule.id),
-                            None,
-                            false,
-                            now,
-                        );
-                    }
-                    if rule.start_haptics == Some(true) && !self.haptics.status().running {
-                        let _ = self.start_haptics_internal(LiveSinkMode::Auto);
-                    }
-                    if rule.start_dsu == Some(true) && !self.dsu_server.status().running {
-                        let _ = self.dsu_server.start("127.0.0.1", DSU_DEFAULT_PORT);
-                        self.dsu_running = self.dsu_server.status().running;
-                    }
-                    if rule.start_dsx == Some(true) && !self.dsx_server.status().running {
-                        let _ = self.start_dsx_internal(ds5_mods::DEFAULT_DSX_UDP_PORT);
-                    }
-                } else if self.easy.snapshot().auto_adapt
-                    && let Ok(prof) = self.profiles.get(&game.profile_id)
-                    && let Ok(cmd) = prof.to_output_command()
-                {
-                    let _ = self.arbiter.set_layer(
-                        PrioritySource::GameProfile,
-                        cmd,
-                        &format!("game:{}", game.id),
-                        None,
-                        false,
-                        now,
-                    );
-                }
-            } else {
-                self.arbiter
-                    .clear_layer_if_prefix(PrioritySource::GameProfile, "game:");
-                self.arbiter
-                    .clear_layer_if_prefix(PrioritySource::GameProfile, "chain:");
-            }
-        }
-
-        let detected = self.detector.current_snapshot();
-        let mode = self.transport.wire_mode();
-        let (yield_state, entered_yield) = self.yield_ctrl.evaluate(detected.as_ref(), mode);
-        let exited_yield = self.was_yielding && !yield_state.paused;
-        self.was_yielding = yield_state.paused;
-        let power_action = self.power.evaluate(now);
-
-        // PROTO-001: on yield entry, cleanly mark DSU slots 0..3 disconnected and close secondary pads.
-        if entered_yield {
-            self.dsu_server
-                .push_slot_input(0, &InputState::default(), false, mode, None);
-            self.secondary_pads.close_all(Some(&self.dsu_server));
-        } else if !yield_state.paused {
-            self.secondary_pads
-                .poll_all(&mut self.multi_pad, &self.dsu_server);
-        }
-
-        // BUG-008: on yield exit, immediately reconcile any Easy Mode changes made while yielding.
-        if exited_yield && let Some(pending) = self.pending_easy_output.take() {
-            let _ = self.apply_easy_output(pending, now);
-        }
-
-        // Plug-and-Play P1-P3 automation evaluation.
-        let pnp_ctx = PnpEvalContext {
-            detected: detected.as_ref(),
-            yield_state: &yield_state,
-            settings: &self.settings,
-            easy_auto_adapt: self.easy.snapshot().auto_adapt,
-            manual_audio_pid: self.manual_audio_pid,
-            haptics_running: self.haptics.status().running,
-            dsu_running: self.dsu_server.status().running,
-            dsx_running: self.dsx_server.status().running,
-            telemetry_active: self.telemetry_mgr.status().running,
+        let dsu_st_pre = self.link.dsu_status();
+        let svc_flags = ActiveServiceFlags {
+            manual_audio_pid: self.services.manual_audio_pid(),
+            haptics_running: self.services.haptics_status().running,
+            dsu_running: dsu_st_pre.running,
+            dsx_running: self.services.dsx_running(),
+            telemetry_active: self.services.telemetry_running(),
         };
-        let pnp_act = self.pnp.evaluate(&pnp_ctx);
-        if let Some(pid_opt) = pnp_act.audio_follow_pid {
-            let eff_mode = if self.manual_audio_pid.is_some() {
-                self.manual_audio_mode
-            } else {
-                ProcessLoopbackMode::IncludeTree
-            };
-            self.haptics.set_process_loopback_target(pid_opt, eff_mode);
-        }
-        if pnp_act.start_haptics {
-            let _ = self.start_haptics_internal(LiveSinkMode::Auto);
-            self.wiretap.push(
-                self.now_ms(),
-                "pnp",
-                "P1 Auto Live Haptics started",
-                detected.as_ref().map(|g| g.title.as_str()).unwrap_or(""),
-            );
-        } else if pnp_act.stop_haptics {
-            self.haptics.stop();
-        }
-        if pnp_act.start_dsu {
-            if self.dsu_server.start("127.0.0.1", DSU_DEFAULT_PORT).is_ok() {
-                self.dsu_running = true;
-                self.wiretap.push(
-                    self.now_ms(),
-                    "pnp",
-                    "P3 Auto DSU :26760 started",
-                    detected.as_ref().map(|g| g.exe_name.as_str()).unwrap_or(""),
-                );
-            }
-        } else if pnp_act.stop_dsu {
-            self.dsu_server.stop();
-            self.dsu_running = false;
-        }
-        if pnp_act.start_dsx {
-            if self
-                .start_dsx_internal(ds5_mods::DEFAULT_DSX_UDP_PORT)
-                .is_ok()
-            {
-                self.wiretap.push(
-                    self.now_ms(),
-                    "pnp",
-                    "P3 Auto DSX UDP :6969 started",
-                    detected.as_ref().map(|g| g.title.as_str()).unwrap_or(""),
-                );
-            }
-        } else if pnp_act.stop_dsx {
-            self.dsx_server.stop();
-            self.dsx_running = false;
-        }
-        if let Some(src) = pnp_act.start_telemetry {
-            if self.start_telemetry_internal(src, None).is_ok() {
-                self.wiretap.push(
-                    self.now_ms(),
-                    "pnp",
-                    "P3 Auto Telemetry started",
-                    src.as_str(),
-                );
-            }
-        } else if pnp_act.stop_telemetry {
-            self.telemetry_mgr.stop();
-            self.telemetry_source = None;
+
+        let wire_mode = self.link.wire_mode();
+        let mut plan = self.core.step_input_and_automation(AutomationTickInput {
+            latest_input: &latest_input,
+            received_packet: poll.received_packet,
+            input_changed: poll.input_changed,
+            force_flush,
+            wire_mode,
+            svc: &svc_flags,
+            now_s: poll.rx_now_s,
+        });
+        if let Some(hd_cfg) = plan.updated_haptics_cfg.take() {
+            let _ = self.services.update_haptics_config(hd_cfg);
         }
 
-        // CONCURRENCY-013: pause Live Haptics BEFORE HID disarm on yield entry,
-        // and unpause Live Haptics AFTER HID speaker-mute output flush on yield exit!
-        let should_pause_haptics =
-            yield_state.pause_live_haptics || power_action == PowerAction::SuspendedPause;
-        if should_pause_haptics {
-            self.haptics
-                .set_paused(true, format!("{:?}", yield_state.reason));
+        self.link
+            .on_yield_transition(plan.entered_yield, plan.yield_state.paused);
+
+        let game_label = plan
+            .detected_game
+            .as_ref()
+            .map(|g| (g.title.as_str(), g.exe_name.as_str()));
+        let pnp_mutated = self.execute_pnp_actions(&plan.pnp_actions, game_label, now_s);
+
+        let pause_reason = format!("{:?}", plan.yield_state.reason);
+        let haptics_status = self
+            .services
+            .pre_wire_haptics_step(plan.should_pause_haptics, &pause_reason);
+
+        let mut tick_out = self.core.resolve_tick_output(
+            &latest_input,
+            wire_mode,
+            &plan.yield_state,
+            plan.power_action,
+            haptics_status.vcm_peak,
+            now_s,
+        );
+        if let Some(hd_cfg) = tick_out.updated_haptics_cfg.take() {
+            let _ = self.services.update_haptics_config(hd_cfg);
         }
 
-        let haptics_status = self.haptics.status();
-        if self.vcm_history.len() >= HISTORY_CAP {
-            self.vcm_history.pop_front();
-        }
-        self.vcm_history.push_back(haptics_status.vcm_peak);
-        if self.a2t_history.len() >= HISTORY_CAP {
-            self.a2t_history.pop_front();
-        }
-        self.a2t_history.push_back(haptics_status.vcm_peak);
-
-        if !yield_state.paused {
-            // QW-FEAT-02: evaluate per-profile Edge paddles & touchpad-zone trigger overrides (release-gated).
-            let active_deck_ov = self
-                .profiles
-                .get(&self.selected_profile_id)
-                .ok()
-                .and_then(|p| p.deck_overrides.clone());
-            if let Some(deck_out) =
-                self.deck_override_eval
-                    .step(active_deck_ov.as_ref(), &self.latest_input, false)
-            {
-                match deck_out {
-                    DeckOverrideOutcome::ApplyTriggerShift { command, label } => {
-                        let _ = self.arbiter.set_layer(
-                            PrioritySource::ManualLab,
-                            command,
-                            &label,
-                            None,
-                            false,
-                            now,
-                        );
-                    }
-                    DeckOverrideOutcome::CyclePreset(preset_id) => {
-                        if let Ok(ep) = EasyPresetId::parse(&preset_id)
-                            && let Ok(out) = self.easy.set_preset(ep)
-                        {
-                            let _ = self.apply_easy_output(out, now);
-                        } else if let Ok(prof) = self.profiles.get(&preset_id).cloned()
-                            && let Ok(cmd) = prof.to_output_command()
-                        {
-                            let _ = self.arbiter.set_layer(
-                                PrioritySource::ManualLab,
-                                cmd,
-                                &format!("deck:{preset_id}"),
-                                None,
-                                false,
-                                now,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // HW-002: timed Reactive ADS obeying Bluetooth min_bt_interval_s.
-            let (reactive_opt, _) = self.reactive.evaluate_timed(&self.latest_input, mode, now);
-            if let Some(reactive_cmd) = reactive_opt {
-                let _ = self.arbiter.set_layer(
-                    PrioritySource::GameProfile,
-                    reactive_cmd,
-                    "reactive_ads",
-                    Some(0.25),
-                    true,
-                    now,
-                );
-            }
-            if let Some((a2t_cmd, ttl)) =
-                self.a2t
-                    .evaluate(haptics_status.vcm_peak, &self.latest_input, mode, now)
-            {
-                let _ = self.arbiter.set_layer(
-                    PrioritySource::AudioTrigger,
-                    a2t_cmd,
-                    "audio_trigger",
-                    Some(ttl),
-                    false,
-                    now,
-                );
-            }
-        }
-
-        let mut resolved =
-            self.arbiter
-                .resolve_gear_safe(now, &self.latest_input, self.release_safe_gate);
-
-        apply_power_and_led_overrides(
-            &mut resolved.command,
-            &PowerLedContext {
-                yield_disarm: yield_state.disarm_triggers,
-                power_action,
-                settings: &self.settings,
-                mode,
-                input: &self.latest_input,
-                led_fx: &self.led_fx,
-                vcm_peak: haptics_status.vcm_peak,
-                now_s: now,
+        let live_vcm_active = haptics_status.running && !plan.should_pause_haptics;
+        let now_ms = self.now_ms();
+        let flush = self.link.flush_wire_output(
+            FlushWireParams {
+                resolved: &mut tick_out.resolved,
+                yield_paused: plan.yield_state.paused,
+                entered_yield: plan.entered_yield,
+                exited_yield: plan.exited_yield,
+                entered_idle_disarm: plan.entered_idle_disarm,
+                haptics_running: haptics_status.running,
+                live_vcm_active,
+                force_flush,
             },
+            &self.wiretap,
+            now_ms,
         );
 
-        // CONCURRENCY-013: On yield exit, explicitly assert HID AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS (0x08)
-        // in the HID output report BEFORE unpausing USB 4ch Live Haptics so speaker routing is muted cleanly.
-        let orig_audio_control = resolved.command.audio_control;
-        if exited_yield && haptics_status.running {
-            resolved.command.audio_control = Some(AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS);
+        if flush.sent_wire {
+            self.core
+                .on_wire_output_sent(flush.recorded_cmd.as_ref(), now_s);
+            self.last_error = None;
+        } else if let Some(ref err) = flush.wire_error {
+            self.last_error = Some(err.clone());
         }
 
-        let live_vcm_active = haptics_status.running && !should_pause_haptics;
-        if !yield_state.disarm_triggers && power_action != PowerAction::IdleDisarm {
-            resolved.command.motor_left = resolved.command.motor_left.max(detent_motors.0);
-            resolved.command.motor_right = resolved.command.motor_right.max(detent_motors.1);
-        }
-        self.haptics
-            .set_rumble_motors(resolved.command.motor_left, resolved.command.motor_right);
-
-        let entered_idle_disarm = power_action == PowerAction::IdleDisarm && !self.prev_idle_disarm;
-        self.prev_idle_disarm = power_action == PowerAction::IdleDisarm;
-        let mut wire_cmd = resolved.command.clone();
-        let one_shot_rumble_stop = self.rumble_arbiter.arbitrate(
-            &mut wire_cmd,
-            live_vcm_active,
-            entered_yield || entered_idle_disarm,
+        let record_audio_history = haptics_status.running || force_flush;
+        self.services.post_wire_haptics_step(
+            plan.should_pause_haptics,
+            &pause_reason,
+            (
+                tick_out.resolved.command.motor_left,
+                tick_out.resolved.command.motor_right,
+            ),
+            haptics_status.vcm_peak,
+            tick_out.a2t_sample,
+            record_audio_history,
         );
 
-        // BUG-008: While yield_state.paused is true, emit ONLY the single entered_yield disarm write;
-        // never emit unsolicited HID writes during ongoing yield!
-        let should_send = if yield_state.paused {
-            entered_yield
-        } else {
-            force_flush
-                || exited_yield
-                || one_shot_rumble_stop
-                || self.last_sent_cmd.as_ref() != Some(&wire_cmd)
+        let dsu_local = self.link.dsu_status();
+        let any_live_service = self.services.has_active_service(dsu_local.running)
+            || self.link.is_gyro_tare_active()
+            || self.core.has_active_automation()
+            || tick_out.detents_pulsing;
+
+        let keep_fast = poll.input_changed
+            || flush.sent_wire
+            || any_live_service
+            || plan.entered_yield
+            || plan.exited_yield
+            || plan.detected_game.is_some();
+
+        let left_trig = tick_out
+            .resolved
+            .command
+            .left_trigger
+            .clone()
+            .unwrap_or_default();
+        let right_trig = tick_out
+            .resolved
+            .command
+            .right_trigger
+            .clone()
+            .unwrap_or_default();
+
+        let svc_snap_probe = self.services.snapshot_fields(&dsu_local);
+        let r2_def = tick_out.resolved.r2_deferred
+            || (self.core.has_active_automation()
+                && latest_input.r2 >= TRIGGER_GEAR_SAFE_THRESHOLD
+                && self.last_fp.deferred.1);
+        let next_fp = SnapshotFingerprint {
+            active_source: tick_out.resolved.active_source,
+            active_label: tick_out.resolved.label.clone(),
+            left_trigger: left_trig.clone(),
+            right_trigger: right_trig.clone(),
+            motors: (
+                tick_out.resolved.command.motor_left,
+                tick_out.resolved.command.motor_right,
+            ),
+            deferred: (tick_out.resolved.l2_deferred, r2_def),
+            power_action: plan.power_action,
+            haptics_running: svc_snap_probe.haptics_status.running,
+            haptics_paused: svc_snap_probe.haptics_status.paused,
+            haptics_frames: svc_snap_probe.haptics_status.frames_processed,
+            dsu_running: svc_snap_probe.dsu_running,
+            dsu_clients: svc_snap_probe.dsu_clients,
+            dsx_running: svc_snap_probe.dsx_running,
+            dsx_counter_sum: svc_snap_probe
+                .dsx_status
+                .packets_received
+                .wrapping_add(svc_snap_probe.dsx_status.packets_rejected)
+                .wrapping_add(svc_snap_probe.dsx_status.blocked_opcodes)
+                .wrapping_add(svc_snap_probe.dsx_status.rate_limited),
         };
 
-        if should_send && self.transport.is_connected() {
-            match self.transport.send_output(&wire_cmd) {
-                Ok(raw) => {
-                    self.tx_count = self.tx_count.saturating_add(1);
-                    self.last_tx_hex = format_tx_hex(&raw);
-                    self.recorder.capture(&resolved.command, now);
-                    if self.last_sent_cmd.as_ref() != Some(&wire_cmd) {
-                        push_tx_wiretap(&self.wiretap, self.now_ms(), self.tx_count, &resolved, raw.len());
-                    }
-                    let mut stored = wire_cmd;
-                    if one_shot_rumble_stop {
-                        stored.enable_rumble = false;
-                    }
-                    if exited_yield && haptics_status.running {
-                        stored.audio_control = orig_audio_control;
-                    }
-                    self.last_sent_cmd = Some(stored);
-                    self.last_error = None;
-                }
-                Err(e) => {
-                    self.last_error = Some(scrub_pii(&e.to_string()));
-                }
-            }
+        let tare_heartbeat_due = self.link.is_gyro_tare_active()
+            && (now_s - self.last_snapshot_s >= TARE_PROGRESS_HEARTBEAT_S);
+        let idle_heartbeat_due = now_s - self.last_snapshot_s >= IDLE_SNAPSHOT_HEARTBEAT_S;
+
+        // PERF-003: only rebuild EngineSnapshot when state actually mutated or heartbeat elapsed!
+        let snapshot_dirty = force_flush
+            || poll.received_packet
+            || poll.just_disconnected
+            || has_tare_outcome
+            || poll.transport_error.is_some()
+            || flush.sent_wire
+            || flush.wire_error.is_some()
+            || pnp_mutated
+            || plan.game_polled
+            || plan.entered_yield
+            || plan.exited_yield
+            || next_fp != self.last_fp
+            || tare_heartbeat_due
+            || idle_heartbeat_due;
+
+        if !snapshot_dirty {
+            return keep_fast;
         }
+        self.last_snapshot_s = now_s;
+        self.last_fp = next_fp;
 
-        // CONCURRENCY-013: Unpause Live Haptics strictly AFTER HID output flush completes!
-        if !should_pause_haptics {
-            self.haptics
-                .set_paused(false, format!("{:?}", yield_state.reason));
-        }
-
-        let any_live_service = haptics_status.running
-            || self.dsu_running
-            || self.dsx_running
-            || self.telemetry_source.is_some()
-            || self.gyro_tare.is_active()
-            || self.recorder.is_recording()
-            || self.replayer.is_playing()
-            || self.led_fx.mode() != DynamicLightbarMode::Static;
-        let active = input_changed
-            || should_send
-            || any_live_service
-            || entered_yield
-            || exited_yield
-            || detected.is_some()
-            || self.pending_auto_adapt_disable;
-
-        if !(force_flush
-            || active
-            || game_polled
-            || (now - self.last_snapshot_s >= IDLE_SNAPSHOT_HEARTBEAT_S))
-        {
-            return false;
-        }
-        self.last_snapshot_s = now;
-
-        let dev_info = self.transport.device_info();
-        self.multi_pad.update_slot(
-            PadSlotId::P1,
-            &dev_info,
-            self.transport.is_connected(),
-            &self.latest_input,
-            &self.selected_profile_id,
-        );
-
-        let dsu_st = self.dsu_server.status();
-        let dsx_st = self.dsx_server.status();
-        let telem_st = self.telemetry_mgr.status();
-        let eff_telem_frame = telem_st
-            .last_frame
-            .or_else(|| self.last_injected_frame.clone());
-        let euler = self.ahrs.euler_deg();
-        let left_trig = resolved.command.left_trigger.clone().unwrap_or_default();
-        let right_trig = resolved.command.right_trigger.clone().unwrap_or_default();
+        let core_fields = self.core.snapshot_fields();
+        let link_fields = self
+            .link
+            .snapshot_fields(&core_fields.selected_profile_id, now_s);
+        let r2_deferred = tick_out.resolved.r2_deferred
+            || (core_fields.pending_auto_adapt_disable
+                && link_fields.input.r2 >= TRIGGER_GEAR_SAFE_THRESHOLD);
+        let l2_deferred = tick_out.resolved.l2_deferred
+            || (core_fields.pending_auto_adapt_disable
+                && link_fields.input.l2 >= TRIGGER_GEAR_SAFE_THRESHOLD);
+        let lightbar_rgb = tick_out
+            .resolved
+            .command
+            .lightbar_rgb
+            .unwrap_or(core_fields.led_base_rgb);
+        let mic_dsp_config = core_fields.settings.mic_dsp.clone();
 
         let _ = self.snap_tx.send(Arc::new(EngineSnapshot {
             running: true,
-            connected: self.transport.is_connected(),
-            hid_open_blocked: self.transport.is_hid_open_blocked(),
-            board_revision: parse_board_revision_from_device(&dev_info),
-            ds5_dongle: self.transport.ds5_dongle_snapshot(),
-            edge_telemetry: decode_edge_telemetry(&self.latest_input, dev_info.pid),
-            device: dev_info,
-            input: self.latest_input.clone(),
-            jitter: self.transport.jitter_snapshot(),
-            active_source: resolved.active_source,
-            active_label: resolved.label,
-            active_layers: resolved.active_layers,
+            connected: link_fields.connected,
+            hid_open_blocked: link_fields.hid_open_blocked,
+            board_revision: link_fields.board_revision,
+            ds5_dongle: link_fields.ds5_dongle,
+            edge_telemetry: link_fields.edge_telemetry,
+            device: link_fields.device,
+            input: link_fields.input,
+            jitter: link_fields.jitter,
+            active_source: tick_out.resolved.active_source,
+            active_label: tick_out.resolved.label,
+            active_layers: tick_out.resolved.active_layers,
             left_trigger: left_trig,
             right_trigger: right_trig,
-            motor_left: resolved.command.motor_left,
-            motor_right: resolved.command.motor_right,
-            r2_deferred: resolved.r2_deferred
-                || (self.pending_auto_adapt_disable
-                    && self.latest_input.r2 >= TRIGGER_GEAR_SAFE_THRESHOLD),
-            l2_deferred: resolved.l2_deferred
-                || (self.pending_auto_adapt_disable
-                    && self.latest_input.l2 >= TRIGGER_GEAR_SAFE_THRESHOLD),
-            selected_profile_id: self.selected_profile_id.clone(),
-            profile_ids: self.profiles.list().iter().map(|p| p.id.clone()).collect(),
-            profiles: self.profiles.list().into_iter().cloned().collect(),
-            auto_chains: self.auto_chains.export_rules(),
-            lightbar_rgb: resolved
-                .command
-                .lightbar_rgb
-                .unwrap_or_else(|| self.led_fx.base_rgb()),
-            led_mode: self.led_fx.mode(),
-            led_base_rgb: self.led_fx.base_rgb(),
-            tx_count: self.tx_count,
-            last_tx_hex: self.last_tx_hex.clone(),
-            detected_game: detected,
-            running_exes: self.cached_running_exes.clone(),
-            yield_state,
-            power_action,
-            easy_mode: self.easy.snapshot(),
-            settings: self.settings.clone(),
-            haptics_status,
-            mic_dsp_config: self.settings.mic_dsp.clone(),
-            mic_dsp_telemetry: self.mic_dsp_telemetry,
-            manual_audio_pid: self.manual_audio_pid,
-            vcm_history: self.vcm_history.iter().copied().collect(),
-            a2t_history: self.a2t_history.iter().copied().collect(),
-            a2t_config: self.a2t.config().clone(),
-            a2t_ema_floor: self.a2t.ema_floor(),
-            a2t_fire_count: self.a2t.fire_count(),
-            detents_config: self.detents.config(),
-            reactive_config: self.reactive.config(),
-            reactive_ads_active: self.reactive.is_ads_active(),
-            deck_shift_active: self.deck_override_eval.is_shift_active(),
-            health: self.health.summary(),
-            hardware_deck: self.hardware_deck.state().clone(),
-            active_slot: self.multi_pad.active_slot(),
-            pad_slots: self.multi_pad.statuses(),
+            motor_left: tick_out.resolved.command.motor_left,
+            motor_right: tick_out.resolved.command.motor_right,
+            r2_deferred,
+            l2_deferred,
+            selected_profile_id: core_fields.selected_profile_id,
+            profile_ids: core_fields.profile_ids,
+            profiles: core_fields.profiles,
+            auto_chains: core_fields.auto_chains,
+            lightbar_rgb,
+            led_mode: core_fields.led_mode,
+            led_base_rgb: core_fields.led_base_rgb,
+            tx_count: link_fields.tx_count,
+            last_tx_hex: link_fields.last_tx_hex,
+            detected_game: plan.detected_game,
+            running_exes: core_fields.running_exes,
+            yield_state: plan.yield_state,
+            power_action: plan.power_action,
+            easy_mode: core_fields.easy_mode,
+            settings: core_fields.settings,
+            haptics_status: svc_snap_probe.haptics_status,
+            mic_dsp_config,
+            mic_dsp_telemetry: svc_snap_probe.mic_dsp_telemetry,
+            manual_audio_pid: svc_snap_probe.manual_audio_pid,
+            vcm_history: svc_snap_probe.vcm_history,
+            a2t_history: svc_snap_probe.a2t_history,
+            a2t_config: core_fields.a2t_config,
+            a2t_ema_floor: core_fields.a2t_ema_floor,
+            a2t_fire_count: core_fields.a2t_fire_count,
+            detents_config: core_fields.detents_config,
+            reactive_config: core_fields.reactive_config,
+            reactive_ads_active: core_fields.reactive_ads_active,
+            deck_shift_active: core_fields.deck_shift_active,
+            health: core_fields.health,
+            hardware_deck: core_fields.hardware_deck,
+            active_slot: link_fields.active_slot,
+            pad_slots: link_fields.pad_slots,
             overlay_running: self.overlay_running,
             overlay_port: self.overlay_port,
-            dsu_running: dsu_st.running,
-            dsu_bound_port: dsu_st.bound_port,
-            dsu_clients: dsu_st.active_clients,
-            gyro_tare_active: self.gyro_tare.is_active(),
-            gyro_tare_progress: self.gyro_tare.progress(now),
-            gyro_tare_bias_dps: self.gyro_tare.active_bias(),
-            dsx_running: dsx_st.running,
-            dsx_bound_port: dsx_st.bound_port,
-            dsx_packets_rx: dsx_st.packets_received,
-            dsx_packets_rejected: dsx_st.packets_rejected,
-            dsx_blocked_opcodes: dsx_st.blocked_opcodes,
-            dsx_rate_limited: dsx_st.rate_limited,
-            wiretap: self.wiretap.snapshot(),
-            telemetry_source: if telem_st.running {
-                telem_st
-                    .source
-                    .map(|s| s.as_str().to_string())
-                    .or_else(|| self.telemetry_source.clone())
-            } else {
-                None
-            },
-            telemetry_speed_kmh: eff_telem_frame
+            dsu_running: svc_snap_probe.dsu_running,
+            dsu_bound_port: svc_snap_probe.dsu_bound_port,
+            dsu_clients: svc_snap_probe.dsu_clients,
+            gyro_tare_active: link_fields.gyro_tare_active,
+            gyro_tare_progress: link_fields.gyro_tare_progress,
+            gyro_tare_bias_dps: link_fields.gyro_tare_bias_dps,
+            dsx_running: svc_snap_probe.dsx_running,
+            dsx_bound_port: svc_snap_probe.dsx_status.bound_port,
+            dsx_packets_rx: svc_snap_probe.dsx_status.packets_received,
+            dsx_packets_rejected: svc_snap_probe.dsx_status.packets_rejected,
+            dsx_blocked_opcodes: svc_snap_probe.dsx_status.blocked_opcodes,
+            dsx_rate_limited: svc_snap_probe.dsx_status.rate_limited,
+            wiretap: self.wiretap.shared_snapshot(),
+            telemetry_source: svc_snap_probe.telemetry_source,
+            telemetry_speed_kmh: svc_snap_probe
+                .telemetry_frame
                 .as_ref()
+                .or(self.last_injected_frame.as_ref())
                 .map(|f| f.speed_kmh as f32)
                 .unwrap_or(0.0),
-            telemetry_rpm: eff_telem_frame
+            telemetry_rpm: svc_snap_probe
+                .telemetry_frame
                 .as_ref()
+                .or(self.last_injected_frame.as_ref())
                 .map(|f| f.rpm as f32)
                 .unwrap_or(0.0),
-            telemetry_frame: eff_telem_frame,
-            imu_euler_deg: [
-                euler.roll_deg as f32,
-                euler.pitch_deg as f32,
-                euler.yaw_deg as f32,
-            ],
-            recording_active: self.recorder.is_recording(),
-            recording_events: self.recorder.event_count(),
-            replaying_active: self.replayer.is_playing(),
-            has_last_recording: self.last_recording.is_some(),
+            telemetry_frame: svc_snap_probe
+                .telemetry_frame
+                .or_else(|| self.last_injected_frame.clone()),
+            imu_euler_deg: link_fields.imu_euler_deg,
+            recording_active: core_fields.recording_active,
+            recording_events: core_fields.recording_events,
+            replaying_active: core_fields.replaying_active,
+            has_last_recording: core_fields.has_last_recording,
             last_error: self.last_error.clone(),
         }));
-        active
-    }
 
-    fn apply_tare_outcome(&mut self, outcome: TareStepOutcome) {
-        let now_ms = self.now_ms();
-        if record_tare_outcome(
-            outcome,
-            &self.dsu_server,
-            self.transport.as_ref(),
-            &mut self.settings,
-            &self.wiretap,
-            &mut self.last_error,
-            now_ms,
-        ) {
-            self.persist_settings();
+        if self.core.led_mode_requires_fast_tick(&core_fields.led_mode) {
+            return true;
         }
+        keep_fast
     }
 
-    fn send_disarm_now(&self) -> Result<(), CoreError> {
-        let off = build_disarm_output_command();
-        let _ = self.transport.send_output(&off)?;
-        Ok(())
-    }
-
-    fn publish_snapshot(&self, running: bool) {
+    fn publish_stopped_snapshot(&self) {
         let mut snap = (*self.snap_tx.borrow()).as_ref().clone();
-        snap.running = running;
+        snap.running = false;
         let _ = self.snap_tx.send(Arc::new(snap));
     }
+}
 
-    fn persist_settings(&self) {
-        let _ = self.persist_settings_strict();
-    }
-
-    fn persist_settings_strict(&self) -> Result<(), CoreError> {
-        let Some(ref path) = self.settings_path else {
-            return Ok(());
-        };
-        let json = serde_json::to_string_pretty(&self.settings)
-            .map_err(|e| CoreError::Storage(format!("serialize settings: {e}")))?;
-        atomic_write_json_file(path, &json)
+impl CoreAutomationState {
+    pub(super) fn led_mode_requires_fast_tick(&self, mode: &DynamicLightbarMode) -> bool {
+        *mode != DynamicLightbarMode::Static
     }
 }

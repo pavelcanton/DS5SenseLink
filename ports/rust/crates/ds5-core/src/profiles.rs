@@ -1,6 +1,8 @@
 //! v0.8.3-compatible DualSense profile repository with Trigger Opcode Firewall,
-//! unknown-field preservation, and corrupt JSON quarantine.
+//! NTFS case-insensitive uniqueness (`BUG-015`), 64 KiB / depth-16 / 1,024-profile caps &
+//! `DeckOverrides`/BiDi/hardware validation (`BUG-017`), and O(1) `SharedList` caching (`PERF-003`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,16 +10,35 @@ use std::path::{Path, PathBuf};
 use ds5_protocol::constants::{LedBrightness, MuteLedMode};
 use ds5_protocol::reports::OutputCommand;
 use ds5_protocol::triggers::{TriggerEffect, TriggerMode};
-use ds5_safety::paths::is_windows_reserved_filename;
+use ds5_safety::SafetyError;
+use ds5_safety::paths::{is_windows_reserved_filename, remove_file_with_retry};
 use ds5_safety::reparse::refuse_symlink_or_reparse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{atomic_write_json_file, quarantine_corrupt_file, read_bounded_json_file};
-use crate::error::CoreError;
+use crate::config::{
+    BoundedReadOutcome, MAX_CONFIG_JSON_DEPTH, atomic_write_json_file_bounded,
+    check_json_depth_iterative, check_raw_json_depth, read_bounded_json_classified,
+    try_quarantine_corrupt_file,
+};
+pub use crate::error::sanitize_profile_id;
+use crate::error::{CoreError, SharedList, is_disallowed_text_char};
+
+pub const MAX_PROFILE_JSON_BYTES: usize = 64 * 1024;
+pub const MAX_DISK_PROFILES: usize = 1024;
+
+const VALID_PROFILE_LED_MODES: &[&str] = &[
+    "static",
+    "battery",
+    "charging_pulse",
+    "audio_reactive",
+    "audio_pulse",
+    "trigger_heat",
+    "rainbow",
+];
 
 /// Release-gated trigger shift / preset cycle actions for Edge back paddles and touchpad zones
-/// (QW-FEAT-02: strictly zero `SendInput`, zero keyboard hooks, zero virtual drivers).
+/// (`QW-FEAT-02`: strictly zero `SendInput`, zero keyboard hooks, zero virtual drivers).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeckAction {
@@ -37,7 +58,7 @@ pub enum DeckAction {
     },
 }
 
-/// Optional per-profile hardware deck overrides for DualSense Edge paddles & touchpad L/R zones (QW-FEAT-02).
+/// Optional per-profile hardware deck overrides for DualSense Edge paddles & touchpad L/R zones (`QW-FEAT-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DeckOverrides {
     #[serde(default)]
@@ -58,17 +79,39 @@ impl DeckOverrides {
             &self.touchpad_left_zone,
             &self.touchpad_right_zone,
         ] {
-            if let DeckAction::TriggerShift {
-                left_trigger,
-                right_trigger,
-                ..
-            } = action
-            {
-                if let Some(lt) = left_trigger {
-                    lt.encode(false)?;
+            match action {
+                DeckAction::None => {}
+                DeckAction::TriggerShift {
+                    left_trigger,
+                    right_trigger,
+                    label,
+                } => {
+                    if label.chars().count() > 128 || label.chars().any(is_disallowed_text_char) {
+                        return Err(CoreError::InvalidInput(
+                            "DeckOverrides TriggerShift.label exceeds 128 chars or contains disallowed characters".into(),
+                        ));
+                    }
+                    if let Some(lt) = left_trigger {
+                        lt.encode(false)?;
+                    }
+                    if let Some(rt) = right_trigger {
+                        rt.encode(false)?;
+                    }
                 }
-                if let Some(rt) = right_trigger {
-                    rt.encode(false)?;
+                DeckAction::CycleTriggerPreset { presets } => {
+                    if presets.is_empty() || presets.len() > 32 {
+                        return Err(CoreError::InvalidInput(
+                            "DeckOverrides CycleTriggerPreset.presets must contain 1..=32 preset IDs".into(),
+                        ));
+                    }
+                    for preset in presets {
+                        let clean = sanitize_profile_id(preset)?;
+                        if preset != &clean {
+                            return Err(CoreError::InvalidInput(
+                                "DeckOverrides CycleTriggerPreset entry must not have leading/trailing whitespace".into(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -76,35 +119,12 @@ impl DeckOverrides {
     }
 }
 
-pub const MAX_PROFILE_JSON_BYTES: usize = 64 * 1024;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileOrigin {
     Builtin,
     BuiltinOverride,
     Custom,
-}
-
-pub fn sanitize_profile_id(id: &str) -> Result<String, CoreError> {
-    if id.chars().any(|c| c.is_control()) {
-        return Err(CoreError::InvalidInput(
-            "profile_id must not contain control characters".into(),
-        ));
-    }
-    let clean = id.trim();
-    if clean.is_empty()
-        || clean.len() > 48
-        || !clean
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        || is_windows_reserved_filename(clean)
-    {
-        return Err(CoreError::InvalidInput(format!(
-            "invalid profile_id '{clean}': expected ^[a-zA-Z0-9_-]{{1,48}}$"
-        )));
-    }
-    Ok(clean.to_string())
 }
 
 fn transliterate_cyrillic(ch: char) -> Option<&'static str> {
@@ -153,7 +173,7 @@ fn fnv1a_64_hex8(input: &str) -> String {
 }
 
 /// Derive a valid, NTFS-safe, collision-free ASCII `profile_id` (`<= 48` chars) from any
-/// human profile display name (ASCII, Russian Cyrillic, or arbitrary Unicode) (W5-3-F01).
+/// human profile display name (ASCII, Russian Cyrillic, or arbitrary Unicode) (`W5-3-F01`).
 pub fn derive_unique_profile_slug(raw_name: &str, existing_ids: &[String]) -> String {
     let trimmed = raw_name.trim();
     let mut raw_slug = String::new();
@@ -304,7 +324,6 @@ impl TriggerConfig {
             period: self.period,
             zones: self.zones,
         };
-        // Enforce Trigger Opcode Firewall on every load/conversion.
         eff.encode(true)?;
         Ok(eff)
     }
@@ -344,7 +363,7 @@ pub struct ProfileConfig {
     pub motor_power_reduction: Option<u8>,
     #[serde(default)]
     pub led_mode: Option<String>,
-    /// Optional per-profile Edge paddle & touchpad-zone trigger overrides (QW-FEAT-02, Zero-SendInput).
+    /// Optional per-profile Edge paddle & touchpad-zone trigger overrides (`QW-FEAT-02`, Zero-SendInput).
     #[serde(default)]
     pub deck_overrides: Option<DeckOverrides>,
     #[serde(flatten)]
@@ -363,15 +382,20 @@ fn default_true() -> bool {
 
 impl ProfileConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
-        sanitize_profile_id(&self.id)?;
+        let clean_id = sanitize_profile_id(&self.id)?;
+        if self.id != clean_id {
+            return Err(CoreError::InvalidInput(
+                "profile.id must not contain leading or trailing whitespace".into(),
+            ));
+        }
         if self.name.trim().is_empty()
             || self.name.chars().count() > 80
-            || self.name.chars().any(|c| c.is_control())
+            || self.name.chars().any(is_disallowed_text_char)
         {
             return Err(CoreError::InvalidInput("invalid profile name".into()));
         }
         if self.description.chars().count() > 240
-            || self.description.chars().any(|c| c.is_control())
+            || self.description.chars().any(is_disallowed_text_char)
         {
             return Err(CoreError::InvalidInput(
                 "invalid profile description".into(),
@@ -390,15 +414,28 @@ impl ProfileConfig {
                 "hardware control value out of range".into(),
             ));
         }
+        if let Some(ref lm) = self.led_mode
+            && !VALID_PROFILE_LED_MODES.contains(&lm.as_str())
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "invalid profile led_mode '{lm}'"
+            )));
+        }
         self.left_trigger.to_effect()?;
         self.right_trigger.to_effect()?;
         if let Some(ref deck_ov) = self.deck_overrides {
             deck_ov.validate()?;
         }
+        for v in self.extra.values() {
+            check_json_depth_iterative(v, MAX_CONFIG_JSON_DEPTH.saturating_sub(1))?;
+        }
         Ok(())
     }
 
     pub fn to_output_command(&self) -> Result<OutputCommand, CoreError> {
+        // BUG-017: validate all fields before conversion so out-of-range mute_led/led_brightness/volumes
+        // are NEVER silently coerced.
+        self.validate()?;
         let lt = self.left_trigger.to_effect()?;
         let rt = self.right_trigger.to_effect()?;
         let allow_unofficial = lt.mode.is_unofficial() || rt.mode.is_unofficial();
@@ -408,15 +445,25 @@ impl ProfileConfig {
         cmd.lightbar_rgb = Some(self.lightbar_rgb);
         cmd.player_leds = Some(self.player_leds);
         cmd.led_brightness = match self.led_brightness {
+            None | Some(0) => LedBrightness::High,
             Some(1) => LedBrightness::Medium,
             Some(2) => LedBrightness::Low,
-            _ => LedBrightness::High,
+            Some(other) => {
+                return Err(CoreError::InvalidInput(format!(
+                    "led_brightness out of range: {other}"
+                )));
+            }
         };
         cmd.explicit_led_brightness = self.led_brightness.is_some();
         cmd.mute_led = Some(match self.mute_led {
+            0 => MuteLedMode::Off,
             1 => MuteLedMode::On,
             2 => MuteLedMode::Pulse,
-            _ => MuteLedMode::Off,
+            other => {
+                return Err(CoreError::InvalidInput(format!(
+                    "mute_led out of range: {other}"
+                )));
+            }
         });
         cmd.speaker_volume = self.speaker_volume;
         cmd.headphone_volume = self.headphone_volume;
@@ -426,6 +473,7 @@ impl ProfileConfig {
         cmd.motor_power_reduction = self.motor_power_reduction;
         cmd.preserve_audio_haptics = Some(self.preserve_audio_haptics);
         cmd.allow_unofficial_triggers = allow_unofficial;
+        cmd.validate()?;
         Ok(cmd)
     }
 }
@@ -695,14 +743,20 @@ pub fn builtin_profiles() -> BTreeMap<String, ProfileConfig> {
     map
 }
 
+#[derive(Default)]
+struct CachedProfileLists {
+    profiles: Option<SharedList<ProfileConfig>>,
+    ids: Option<SharedList<String>>,
+}
+
 pub struct ProfileStore {
     dir: Option<PathBuf>,
     builtins: BTreeMap<String, ProfileConfig>,
     profiles: BTreeMap<String, ProfileConfig>,
     disk_ids: BTreeSet<String>,
-    /// Raw verbatim JSON snapshots of disk profiles so replace rollback preserves unknown keys (BUG-030).
     raw_disk_json: BTreeMap<String, String>,
     quarantined_files: Vec<String>,
+    cache: RefCell<CachedProfileLists>,
 }
 
 impl ProfileStore {
@@ -716,6 +770,7 @@ impl ProfileStore {
             disk_ids: BTreeSet::new(),
             raw_disk_json: BTreeMap::new(),
             quarantined_files: Vec::new(),
+            cache: RefCell::new(CachedProfileLists::default()),
         }
     }
 
@@ -738,9 +793,25 @@ impl ProfileStore {
             disk_ids: BTreeSet::new(),
             raw_disk_json: BTreeMap::new(),
             quarantined_files: Vec::new(),
+            cache: RefCell::new(CachedProfileLists::default()),
         };
         store.load_disk_profiles()?;
         Ok(store)
+    }
+
+    fn invalidate_cache(&mut self) {
+        let mut c = self.cache.borrow_mut();
+        c.profiles = None;
+        c.ids = None;
+    }
+
+    /// Returns `Some(existing_id)` if `candidate` differs in casing from an existing profile key
+    /// (`builtins` or `disk_ids`) that maps to the same case-insensitive NTFS filename (`BUG-015`).
+    fn find_case_collision(&self, candidate: &str) -> Option<&str> {
+        self.profiles
+            .keys()
+            .find(|k| k.as_str() != candidate && k.eq_ignore_ascii_case(candidate))
+            .map(String::as_str)
     }
 
     fn load_disk_profiles(&mut self) -> Result<(), CoreError> {
@@ -760,6 +831,7 @@ impl ProfileStore {
                 p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))
             })
+            .take(MAX_DISK_PROFILES * 2 + 64)
             .collect();
         paths.sort();
 
@@ -769,27 +841,40 @@ impl ProfileStore {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            let text = match read_bounded_json_file(&path, MAX_PROFILE_JSON_BYTES) {
-                Ok(t) => t,
-                Err(CoreError::Storage(_)) => {
-                    // Transient I/O lock (e.g. WinError 32) must NOT quarantine a valid profile file!
-                    continue;
-                }
-                Err(_) => {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+
+            let text = match read_bounded_json_classified(&path, MAX_PROFILE_JSON_BYTES) {
+                BoundedReadOutcome::Text(t) => t,
+                // BUG-017: never quarantine or report refused symlinks or transient WinError 32 locks!
+                BoundedReadOutcome::RefusedSafety
+                | BoundedReadOutcome::NotFound
+                | BoundedReadOutcome::LockedOrIo(_) => continue,
+                BoundedReadOutcome::Corrupt(_) => {
+                    if try_quarantine_corrupt_file(&path)
+                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    {
                         self.quarantined_files.push(name.to_string());
                     }
-                    quarantine_corrupt_file(&path);
                     continue;
                 }
             };
+
             let loaded = (|| -> Result<ProfileConfig, CoreError> {
-                let profile: ProfileConfig = serde_json::from_str(&text)
+                check_raw_json_depth(&text, MAX_CONFIG_JSON_DEPTH)?;
+                let val: Value = serde_json::from_str(&text)
                     .map_err(|e| CoreError::InvalidInput(format!("parse profile JSON: {e}")))?;
+                check_json_depth_iterative(&val, MAX_CONFIG_JSON_DEPTH)?;
+                let profile: ProfileConfig = serde_json::from_value(val)
+                    .map_err(|e| CoreError::InvalidInput(format!("parse profile schema: {e}")))?;
                 profile.validate()?;
                 if profile.id != stem {
                     return Err(CoreError::InvalidInput(format!(
                         "profile id '{}' != filename stem '{stem}'",
+                        profile.id
+                    )));
+                }
+                if let Some(existing) = self.find_case_collision(&profile.id) {
+                    return Err(CoreError::InvalidInput(format!(
+                        "profile id '{}' collides case-insensitively with '{existing}'",
                         profile.id
                     )));
                 }
@@ -799,18 +884,24 @@ impl ProfileStore {
 
             match loaded {
                 Ok(p) => {
+                    if !self.disk_ids.contains(&p.id) && self.disk_ids.len() >= MAX_DISK_PROFILES {
+                        // Enforce max custom disk profile count without deleting valid files.
+                        continue;
+                    }
                     self.disk_ids.insert(p.id.clone());
                     self.raw_disk_json.insert(p.id.clone(), text);
                     self.profiles.insert(p.id.clone(), p);
                 }
                 Err(_) => {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if try_quarantine_corrupt_file(&path)
+                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    {
                         self.quarantined_files.push(name.to_string());
                     }
-                    quarantine_corrupt_file(&path);
                 }
             }
         }
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -818,21 +909,58 @@ impl ProfileStore {
         self.profiles.values().collect()
     }
 
+    /// O(1) `Arc`-backed profile collection for 125 Hz snapshots (`PERF-003`).
+    pub(crate) fn shared_profiles(&self) -> SharedList<ProfileConfig> {
+        let mut c = self.cache.borrow_mut();
+        if let Some(ref list) = c.profiles {
+            return list.clone();
+        }
+        let built = SharedList::new(self.profiles.values().cloned().collect());
+        c.profiles = Some(built.clone());
+        built
+    }
+
+    /// O(1) `Arc`-backed profile ID collection for 125 Hz snapshots (`PERF-003`).
+    pub(crate) fn shared_profile_ids(&self) -> SharedList<String> {
+        let mut c = self.cache.borrow_mut();
+        if let Some(ref ids) = c.ids {
+            return ids.clone();
+        }
+        let built = SharedList::new(self.profiles.keys().cloned().collect());
+        c.ids = Some(built.clone());
+        built
+    }
+
     pub fn get(&self, id: &str) -> Result<&ProfileConfig, CoreError> {
         let clean = sanitize_profile_id(id)?;
+        if id != clean {
+            return Err(CoreError::InvalidInput(
+                "profile_id must not contain leading or trailing whitespace".into(),
+            ));
+        }
         self.profiles
             .get(&clean)
             .ok_or(CoreError::ProfileNotFound(clean))
     }
 
-    pub fn origin(&self, id: &str) -> ProfileOrigin {
-        let is_builtin = self.builtins.contains_key(id);
-        let is_disk = self.disk_ids.contains(id);
-        match (is_builtin, is_disk) {
+    /// Returns the `ProfileOrigin` for a sanitized, existing profile ID (`BUG-017`).
+    pub fn origin(&self, id: &str) -> Result<ProfileOrigin, CoreError> {
+        let clean = sanitize_profile_id(id)?;
+        if id != clean {
+            return Err(CoreError::InvalidInput(
+                "profile_id must not contain leading or trailing whitespace".into(),
+            ));
+        }
+        if !self.profiles.contains_key(&clean) {
+            return Err(CoreError::ProfileNotFound(clean));
+        }
+        let is_builtin = self.builtins.contains_key(&clean);
+        let is_disk = self.disk_ids.contains(&clean);
+        Ok(match (is_builtin, is_disk) {
             (true, false) => ProfileOrigin::Builtin,
             (true, true) => ProfileOrigin::BuiltinOverride,
             (false, _) => ProfileOrigin::Custom,
-        }
+        })
     }
 
     pub fn quarantined_files(&self) -> &[String] {
@@ -841,54 +969,106 @@ impl ProfileStore {
 
     pub fn save(&mut self, profile: ProfileConfig) -> Result<(), CoreError> {
         profile.validate()?;
+        if let Some(existing) = self.find_case_collision(&profile.id) {
+            return Err(CoreError::InvalidInput(format!(
+                "profile_id '{}' collides case-insensitively with existing profile '{existing}'",
+                profile.id
+            )));
+        }
+        if !self.disk_ids.contains(&profile.id) && self.disk_ids.len() >= MAX_DISK_PROFILES {
+            return Err(CoreError::InvalidInput(format!(
+                "maximum disk profile count ({MAX_DISK_PROFILES}) reached"
+            )));
+        }
         profile.to_output_command()?;
-        let json = serde_json::to_string_pretty(&profile)
+        let val = serde_json::to_value(&profile)
+            .map_err(|e| CoreError::Storage(format!("serialize profile value: {e}")))?;
+        check_json_depth_iterative(&val, MAX_CONFIG_JSON_DEPTH)?;
+        let json = serde_json::to_string_pretty(&val)
             .map_err(|e| CoreError::Storage(format!("serialize profile: {e}")))?;
+        if json.len() > MAX_PROFILE_JSON_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "profile JSON ({} B) exceeds {MAX_PROFILE_JSON_BYTES} B cap",
+                json.len()
+            )));
+        }
         if let Some(ref dir) = self.dir {
             let dest = dir.join(format!("{}.json", profile.id));
-            atomic_write_json_file(&dest, &json)?;
+            atomic_write_json_file_bounded(&dest, &json, MAX_PROFILE_JSON_BYTES)?;
         }
         self.disk_ids.insert(profile.id.clone());
         self.raw_disk_json.insert(profile.id.clone(), json);
         self.profiles.insert(profile.id.clone(), profile);
+        self.invalidate_cache();
         Ok(())
     }
 
-    /// Save validated raw profile JSON verbatim (used by crash-safe replace rollback, BUG-030).
+    /// Save validated raw profile JSON verbatim (used by crash-safe replace rollback, `BUG-030`).
     pub fn save_raw_json(&mut self, id: &str, raw_json: &str) -> Result<(), CoreError> {
         let clean = sanitize_profile_id(id)?;
-        let profile: ProfileConfig = serde_json::from_str(raw_json)
+        if id != clean {
+            return Err(CoreError::InvalidInput(
+                "profile_id must not contain leading or trailing whitespace".into(),
+            ));
+        }
+        if raw_json.len() > MAX_PROFILE_JSON_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "raw profile JSON ({} B) exceeds {MAX_PROFILE_JSON_BYTES} B cap",
+                raw_json.len()
+            )));
+        }
+        check_raw_json_depth(raw_json, MAX_CONFIG_JSON_DEPTH)?;
+        let val: Value = serde_json::from_str(raw_json)
             .map_err(|e| CoreError::InvalidInput(format!("invalid profile rollback JSON: {e}")))?;
+        check_json_depth_iterative(&val, MAX_CONFIG_JSON_DEPTH)?;
+        let profile: ProfileConfig = serde_json::from_value(val).map_err(|e| {
+            CoreError::InvalidInput(format!("invalid profile rollback schema: {e}"))
+        })?;
         profile.validate()?;
         if profile.id != clean {
             return Err(CoreError::InvalidInput(
                 "rollback profile id mismatch".into(),
             ));
         }
+        if let Some(existing) = self.find_case_collision(&clean) {
+            return Err(CoreError::InvalidInput(format!(
+                "profile_id '{clean}' collides case-insensitively with existing profile '{existing}'"
+            )));
+        }
+        if !self.disk_ids.contains(&clean) && self.disk_ids.len() >= MAX_DISK_PROFILES {
+            return Err(CoreError::InvalidInput(format!(
+                "maximum disk profile count ({MAX_DISK_PROFILES}) reached"
+            )));
+        }
         profile.to_output_command()?;
         if let Some(ref dir) = self.dir {
             let dest = dir.join(format!("{clean}.json"));
-            atomic_write_json_file(&dest, raw_json)?;
+            atomic_write_json_file_bounded(&dest, raw_json, MAX_PROFILE_JSON_BYTES)?;
         }
         self.disk_ids.insert(clean.clone());
         self.raw_disk_json
             .insert(clean.clone(), raw_json.to_string());
         self.profiles.insert(clean, profile);
+        self.invalidate_cache();
         Ok(())
     }
 
     pub fn delete(&mut self, id: &str) -> Result<(), CoreError> {
         let clean = sanitize_profile_id(id)?;
-        if !self.disk_ids.contains(&clean) {
+        if id != clean {
+            return Err(CoreError::InvalidInput(
+                "profile_id must not contain leading or trailing whitespace".into(),
+            ));
+        }
+        if self.find_case_collision(&clean).is_some() || !self.disk_ids.contains(&clean) {
             return Err(CoreError::ProfileNotFound(clean));
         }
         if let Some(ref dir) = self.dir {
             let dest = dir.join(format!("{clean}.json"));
-            refuse_symlink_or_reparse(&dest)?;
-            if fs::symlink_metadata(&dest).is_ok() {
-                fs::remove_file(&dest)
-                    .map_err(|e| CoreError::Storage(format!("remove {}: {e}", dest.display())))?;
-            }
+            remove_file_with_retry(&dest, 6).map_err(|e| match e {
+                SafetyError::Io(msg) => CoreError::Storage(format!("remove {}: {msg}", dest.display())),
+                other => CoreError::Safety(other),
+            })?;
         }
         self.disk_ids.remove(&clean);
         self.raw_disk_json.remove(&clean);
@@ -897,6 +1077,7 @@ impl ProfileStore {
         } else {
             self.profiles.remove(&clean);
         }
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -904,7 +1085,7 @@ impl ProfileStore {
         self.disk_ids.iter().cloned().collect()
     }
 
-    /// Snapshot raw verbatim disk JSON payloads for crash-safe replace rollback (BUG-007/030).
+    /// Snapshot raw verbatim disk JSON payloads for crash-safe replace rollback (`BUG-007/030`).
     pub fn snapshot_raw_disk_profiles(&self) -> BTreeMap<String, String> {
         self.raw_disk_json.clone()
     }

@@ -1,4 +1,5 @@
-//! Multi-Pad P1..P4 slot coordination and Sony player LED bitmasks.
+//! Multi-Pad P1..P4 slot coordination, disconnect sanitization (`BUG-019`, `PROTO-022`),
+//! and Sony player LED bitmasks (`ARCH-002`).
 
 use ds5_protocol::reports::{BatteryStatus, InputState};
 use ds5_transport::{ConnectionMode, DeviceInfo};
@@ -102,6 +103,11 @@ impl MultiPadManager {
         self.active_slot = slot;
     }
 
+    /// Resets `slot` cleanly back to `PadSlotStatus::empty(slot)` (`BUG-019`, `PROTO-022`).
+    pub fn clear_slot(&mut self, slot: PadSlotId) {
+        self.slots[slot.index()] = PadSlotStatus::empty(slot);
+    }
+
     pub fn update_slot(
         &mut self,
         slot: PadSlotId,
@@ -115,12 +121,59 @@ impl MultiPadManager {
         entry.product_name = info.product_name.clone();
         entry.connection_mode = info.connection_mode;
         entry.is_edge = info.is_edge;
-        entry.battery_percent = input.battery_percent;
-        entry.charging = input.battery_status == BatteryStatus::Charging;
+        if connected {
+            entry.battery_percent = input.battery_percent.min(100);
+            entry.charging = input.battery_status == BatteryStatus::Charging;
+        } else {
+            // BUG-019: never leave stale battery_percent or charging=true on disconnected controllers.
+            entry.battery_percent = 0;
+            entry.charging = false;
+        }
         entry.profile_id = profile_id.to_string();
     }
 
     pub fn statuses(&self) -> [PadSlotStatus; 4] {
         self.slots.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ds5_transport::MockTransport;
+
+    #[test]
+    fn multi_pad_slot_indices_led_masks_and_disconnect_clearing() -> Result<(), CoreError> {
+        for (idx, expected_mask) in [(0, 0x04), (1, 0x0A), (2, 0x15), (3, 0x1B)] {
+            let slot = PadSlotId::from_index(idx)?;
+            assert_eq!(slot.index(), idx);
+            assert_eq!(slot.player_led_mask(), expected_mask);
+        }
+        assert!(PadSlotId::from_index(4).is_err());
+
+        let mut mgr = MultiPadManager::default();
+        mgr.select_slot(PadSlotId::P2);
+        assert_eq!(mgr.active_slot(), PadSlotId::P2);
+
+        let tr = MockTransport::new(ConnectionMode::Usb);
+        let info = ds5_transport::ControllerTransport::device_info(&tr);
+        let inp = InputState {
+            battery_percent: 85,
+            battery_status: BatteryStatus::Charging,
+            ..InputState::default()
+        };
+        mgr.update_slot(PadSlotId::P2, &info, true, &inp, "fps_shooter");
+        assert_eq!(mgr.statuses()[1].battery_percent, 85);
+        assert!(mgr.statuses()[1].charging);
+
+        // Disconnected update clears battery_percent & charging
+        mgr.update_slot(PadSlotId::P2, &info, false, &inp, "fps_shooter");
+        assert!(!mgr.statuses()[1].connected);
+        assert_eq!(mgr.statuses()[1].battery_percent, 0);
+        assert!(!mgr.statuses()[1].charging);
+
+        mgr.clear_slot(PadSlotId::P2);
+        assert!(mgr.statuses()[1].product_name.is_empty());
+        Ok(())
     }
 }
