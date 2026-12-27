@@ -2,6 +2,7 @@
 //! boundary scanners for `pii::secrets` (`PERF-005`, `SEC-009`).
 
 use super::key_policy::is_sensitive_key_name;
+use super::obf::is_matching_escaped_close_quote;
 use super::paths::match_local_path_end;
 
 #[derive(Clone, Copy)]
@@ -11,6 +12,8 @@ pub(super) struct KvMatch {
     pub(super) key_end: usize,
     pub(super) val_start: usize,
     pub(super) sep_char: u8,
+    pub(super) open_bs: usize,
+    pub(super) open_quote: u8,
     pub(super) is_escaped_json: bool,
     pub(super) is_quoted_json: bool,
 }
@@ -254,6 +257,8 @@ pub(super) fn collect_sensitive_kv_matches(input: &str) -> Vec<KvMatch> {
                                 key_end: i,
                                 val_start,
                                 sep_char,
+                                open_bs: 0,
+                                open_quote: b'"',
                                 is_escaped_json: false,
                                 is_quoted_json: true,
                             });
@@ -277,6 +282,8 @@ pub(super) fn collect_sensitive_kv_matches(input: &str) -> Vec<KvMatch> {
                                 key_end: esc_start,
                                 val_start,
                                 sep_char,
+                                open_bs,
+                                open_quote: b'"',
                                 is_escaped_json: true,
                                 is_quoted_json: false,
                             });
@@ -310,6 +317,8 @@ pub(super) fn collect_sensitive_kv_matches(input: &str) -> Vec<KvMatch> {
                                 key_end: i,
                                 val_start,
                                 sep_char,
+                                open_bs: 0,
+                                open_quote: b'\'',
                                 is_escaped_json: false,
                                 is_quoted_json: true,
                             });
@@ -333,6 +342,8 @@ pub(super) fn collect_sensitive_kv_matches(input: &str) -> Vec<KvMatch> {
                                 key_end: esc_start,
                                 val_start,
                                 sep_char,
+                                open_bs,
+                                open_quote: b'\'',
                                 is_escaped_json: true,
                                 is_quoted_json: false,
                             });
@@ -446,6 +457,8 @@ pub(super) fn collect_sensitive_kv_matches(input: &str) -> Vec<KvMatch> {
                 key_end,
                 val_start,
                 sep_char: primary_sep,
+                open_bs: 0,
+                open_quote: 0,
                 is_escaped_json: false,
                 is_quoted_json: false,
             });
@@ -613,11 +626,10 @@ impl SecretScanCtx {
                         } else {
                             stack.push((0, k));
                         }
-                    } else if let Some(idx) = stack.iter().rposition(|&(t_bs, _)| {
-                        t_bs > 0
-                            && bs_run >= t_bs
-                            && (bs_run - t_bs).is_multiple_of(2 * (t_bs + 1))
-                    }) {
+                    } else if let Some(idx) = stack
+                        .iter()
+                        .rposition(|&(t_bs, _)| is_matching_escaped_close_quote(bs_run, t_bs))
+                    {
                         stack.truncate(idx);
                     } else {
                         stack.push((bs_run, k - bs_run));
@@ -683,7 +695,7 @@ impl SecretScanCtx {
         &mut self,
         s: &str,
         pos: usize,
-        escaped_json: bool,
+        escaped_open_bs: Option<usize>,
     ) -> Option<usize> {
         let b = s.as_bytes();
         if pos >= b.len()
@@ -718,16 +730,15 @@ impl SecretScanCtx {
                         i += 1;
                     }
                     if i < b.len() && matches!(b[i], b'"' | b'\'') {
-                        if b[i] == eq && bs % 4 == 1 {
+                        if b[i] == eq
+                            && escaped_open_bs
+                                .is_some_and(|esc_bs| is_matching_escaped_close_quote(bs, esc_bs))
+                        {
                             in_esc_quote = None;
                         }
                         i += 1;
                     }
                     continue;
-                }
-                if ch == eq && eq == b'\'' {
-                    // Unescaped single quote inside escaped double quote does not close `\"...\"`;
-                    // only matching `eq` closes.
                 }
                 i += 1;
                 continue;
@@ -755,9 +766,22 @@ impl SecretScanCtx {
                 i = self.eol_at(b, i);
                 continue;
             }
-            if escaped_json && ch == b'\\' && i + 1 < b.len() && matches!(b[i + 1], b'"' | b'\'') {
-                in_esc_quote = Some(b[i + 1]);
-                i += 2;
+            if let Some(esc_bs) = escaped_open_bs
+                && ch == b'\\'
+            {
+                let mut k = i;
+                while k < b.len() && b[k] == b'\\' {
+                    k += 1;
+                }
+                if k < b.len()
+                    && matches!(b[k], b'"' | b'\'')
+                    && is_matching_escaped_close_quote(k - i, esc_bs)
+                {
+                    in_esc_quote = Some(b[k]);
+                    i = k + 1;
+                    continue;
+                }
+                i = k;
                 continue;
             }
             if matches!(ch, b'"' | b'\'') {
@@ -953,10 +977,10 @@ pub(super) fn scan_escaped_quote_end(
                 let next_ok = is_post_quote_delimiter(b, i + 1) || b.get(i + 1) == Some(&b'"');
                 if next_ok
                     && inner_brace_depth == 0
-                    && bs >= open_bs
-                    && ((bs - open_bs).is_multiple_of(open_bs + 1)
+                    && (is_matching_escaped_close_quote(bs, open_bs)
                         || (open_bs == 1
                             && bs >= 2
+                            && bs.is_multiple_of(2)
                             && is_post_quote_delimiter(b, i + 1)
                             && ctx.rest_of_line_has_sensitive_kv(s, i + 1)))
                 {

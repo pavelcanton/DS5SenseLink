@@ -1,5 +1,7 @@
 //! Space-aware Windows/UNC/NT/Volume-GUID/drive-relative/file-URI/env/tilde/POSIX local path scrubber.
 
+use super::obf::is_matching_escaped_close_quote;
+
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len()
         && s.is_char_boundary(prefix.len())
@@ -572,7 +574,54 @@ fn classify_json_path_u_escape(bytes: &[u8], pos: usize) -> Option<JsonPathUEsca
     Some(JsonPathUEscape::Printable)
 }
 
-fn has_upcoming_dir_sep(s: &str, start: usize, double_bs: bool, json_esc_ctx: bool) -> bool {
+/// If `bytes[pos..]` opens a balanced inner escaped-quote segment of width `inner_bs`
+/// (`2 * enclosing_obs + 1`: `\"...\"` inside single-level JSON, `\\\"...\\\"` inside depth-1 JSON)
+/// containing no structural delimiters, return the byte index right after the matching closing quote.
+fn match_balanced_inner_escaped_quote_segment(
+    bytes: &[u8],
+    pos: usize,
+    limit: usize,
+    inner_bs: usize,
+) -> Option<usize> {
+    let cap = limit.min(bytes.len());
+    let mut bs_e = pos;
+    while bs_e < cap && bytes[bs_e] == b'\\' {
+        bs_e += 1;
+    }
+    if bs_e - pos != inner_bs || bs_e >= cap || bytes[bs_e] != b'"' {
+        return None;
+    }
+    let content_start = bs_e + 1;
+    let mut q = content_start;
+    while q < cap {
+        let c = bytes[q];
+        if matches!(c, b'"' | b'\r' | b'\n' | b',' | b';' | b':' | b'=') {
+            return None;
+        }
+        if c == b'\\' {
+            let mut c_bs_e = q;
+            while c_bs_e < cap && bytes[c_bs_e] == b'\\' {
+                c_bs_e += 1;
+            }
+            let c_bs = c_bs_e - q;
+            if c_bs_e < cap && bytes[c_bs_e] == b'"' {
+                return (c_bs == inner_bs && q > content_start).then_some(c_bs_e + 1);
+            }
+            q = c_bs_e;
+            continue;
+        }
+        q += 1;
+    }
+    None
+}
+
+fn has_upcoming_dir_sep(
+    s: &str,
+    start: usize,
+    double_bs: bool,
+    json_esc_ctx: bool,
+    inner_bs: usize,
+) -> bool {
     let bytes = s.as_bytes();
     let mut k = start;
     let limit = (start + 256).min(bytes.len());
@@ -599,6 +648,12 @@ fn has_upcoming_dir_sep(s: &str, start: usize, double_bs: bool, json_esc_ctx: bo
             return false;
         }
         if b == b'\\' {
+            if let Some(after_q) =
+                match_balanced_inner_escaped_quote_segment(bytes, k, limit, inner_bs)
+            {
+                k = after_q;
+                continue;
+            }
             if k + 1 < bytes.len() && bytes[k + 1] == b'"' {
                 return false;
             }
@@ -809,6 +864,8 @@ fn starts_space_separated_secret_key(s: &str, pos: usize) -> bool {
 
 fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx: bool) -> usize {
     let bytes = s.as_bytes();
+    let enclosing_obs = enclosing_escaped_dquote_bs_at(bytes, body_start);
+    let inner_bs = enclosing_obs.map_or(1, |obs| 2 * obs + 1);
     let mut i = body_start;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -819,6 +876,14 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
+            if !looks_like_file_with_ext(&s[seg_start..i])
+                && let Some(after_q) =
+                    match_balanced_inner_escaped_quote_segment(bytes, i, bytes.len(), inner_bs)
+                && has_upcoming_dir_sep(s, after_q, double_bs, json_esc_ctx, inner_bs)
+            {
+                i = after_q;
+                continue;
+            }
             if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
                 break;
             }
@@ -854,8 +919,8 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
                 let bs_run = bs_e - i;
                 if bs_e < bytes.len() && bytes[bs_e] == b'"' {
                     if bs_run % 2 == 1 {
-                        let keep_bs = enclosing_escaped_dquote_bs_at(bytes, body_start)
-                            .filter(|&obs| bs_run >= obs && (bs_run - obs).is_multiple_of(obs + 1))
+                        let keep_bs = enclosing_obs
+                            .filter(|&obs| is_matching_escaped_close_quote(bs_run, obs))
                             .unwrap_or(1);
                         i += bs_run - keep_bs;
                     } else {
@@ -935,7 +1000,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
             if after_c < bytes.len()
                 && match_path_prefix(s, after_c).is_none()
                 && !starts_space_separated_secret_key(s, after_c)
-                && has_upcoming_dir_sep(s, after_c, double_bs, json_esc_ctx)
+                && has_upcoming_dir_sep(s, after_c, double_bs, json_esc_ctx, inner_bs)
             {
                 i += 1;
                 continue;
@@ -944,7 +1009,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
         }
         if b == b'"' {
             if !looks_like_file_with_ext(&s[seg_start..i])
-                && has_upcoming_dir_sep(s, i, double_bs, json_esc_ctx)
+                && has_upcoming_dir_sep(s, i, double_bs, json_esc_ctx, inner_bs)
             {
                 let mut q = i + 1;
                 while q < bytes.len()
@@ -1017,7 +1082,7 @@ fn scan_path_body_end(s: &str, body_start: usize, double_bs: bool, json_esc_ctx:
             if match_path_prefix(s, next).is_some() || starts_space_separated_secret_key(s, next) {
                 break;
             }
-            if has_upcoming_dir_sep(s, next, double_bs, json_esc_ctx) {
+            if has_upcoming_dir_sep(s, next, double_bs, json_esc_ctx, inner_bs) {
                 if spaces_in_seg >= 16 {
                     break;
                 }
@@ -1104,7 +1169,7 @@ fn enclosing_escaped_dquote_bs_at(bytes: &[u8], pos: usize) -> Option<usize> {
                     }
                 } else if let Some(idx) = stack
                     .iter()
-                    .rposition(|&t_bs| t_bs > 0 && bs_run >= t_bs && (bs_run - t_bs).is_multiple_of(t_bs + 1))
+                    .rposition(|&t_bs| is_matching_escaped_close_quote(bs_run, t_bs))
                 {
                     stack.truncate(idx);
                 } else {
@@ -1156,8 +1221,7 @@ pub(super) fn scrub_local_paths(input: &str) -> String {
                     if bytes[end_q] == quote {
                         let close_bs = preceding_backslashes(&bytes[i + 1..], end_q - (i + 1));
                         if open_is_escaped {
-                            let step = open_bs + 1;
-                            if close_bs >= open_bs && (close_bs - open_bs).is_multiple_of(step) {
+                            if is_matching_escaped_close_quote(close_bs, open_bs) {
                                 let after_close = bytes.get(end_q + 1).copied();
                                 if after_close.is_none_or(|c| {
                                     matches!(

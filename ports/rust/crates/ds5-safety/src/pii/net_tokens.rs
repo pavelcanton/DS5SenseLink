@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::obf::{JSON_WS_OR_DELIM_U_ESC, match_json_ws_or_delim_u_escape};
+use super::obf::{
+    JSON_WS_OR_DELIM_U_ESC, is_matching_escaped_close_quote, match_json_ws_or_delim_u_escape,
+};
 
 static IPV4_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -678,7 +680,7 @@ fn summarize_url_token(
                 break;
             }
             if let Some(obs) = open_esc_bs
-                && (bs == 0 || (bs >= obs && (bs - obs).is_multiple_of(obs + 1)))
+                && (bs == 0 || is_matching_escaped_close_quote(bs, obs))
                 && bytes
                     .get(tok_end + 1)
                     .is_none_or(|&c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\\' | b'"'))
@@ -934,7 +936,13 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
                 }
                 let bs_run = bs_e - i;
                 if bs_e < tok_end && bytes[bs_e] == b'"' {
+                    let is_matching_open_esc = open_esc_bs
+                        .is_some_and(|obs| is_matching_escaped_close_quote(bs_run, obs));
+                    let is_inner_nested_esc =
+                        opened_by_esc_dquote && !bs_run.is_multiple_of(2) && !is_matching_open_esc;
                     let is_esc_json_delim = !bs_run.is_multiple_of(2)
+                        && open_esc_bs
+                            .is_none_or(|obs| is_matching_escaped_close_quote(bs_run, obs))
                         && bytes
                             .get(bs_e + 1)
                             .is_none_or(|&c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\\' | b'"'));
@@ -943,7 +951,10 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
                             i = bs_e;
                             break;
                         }
-                    } else if (opened_by_esc_dquote
+                    } else if is_inner_nested_esc && summary.any_at_pos.is_some_and(|a| a > bs_e) {
+                        i = bs_e + 1;
+                        continue;
+                    } else if (is_matching_open_esc
                         && (!seen_colon || is_pure_port || is_empty_port_after_strict_host))
                         || (is_esc_json_delim
                             && (cur_host_complete
@@ -1223,6 +1234,11 @@ pub(super) fn scrub_url_userinfo(input: &str) -> String {
                     b'}' => break,
                     b'\'' => in_squote = true,
                     b'"' if bracket_depth > 0 || brace_depth > 0 => in_dquote_inside_pass = true,
+                    b'"' if !opened_by_dquote
+                        && !opened_by_esc_dquote
+                        && summary.any_at_pos.is_some_and(|a| a > i)
+                        && (!cur_host_complete
+                            || summary.url_cont_at_pos.is_some_and(|a| a > i)) => {}
                     b'"' => break,
                     _ => {}
                 }

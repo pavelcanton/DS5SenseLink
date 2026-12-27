@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use self::key_policy::is_sensitive_json_key;
+use self::key_policy::{is_sensitive_json_key, is_sensitive_key_name};
 use self::net_tokens::{scrub_ipv4_tokens, scrub_ipv6_tokens, scrub_url_userinfo};
 use self::obf::{JSON_WS_OR_DELIM_U_ESC, strip_ansi_preserving_boundaries};
 use self::paths::scrub_local_paths;
@@ -338,31 +338,135 @@ fn scrub_string_leaf(
     scrub_pii_with_rules(s, env_rules)
 }
 
-fn contains_embedded_json_container(s: &str) -> bool {
-    s.contains(r#"{\""#) || s.contains(r#"[\""#)
+const MAX_INLINE_JSON_PARSE_ATTEMPTS: usize = 8;
+
+fn looks_like_json_container_str(s: &str) -> bool {
+    let trimmed = s.trim_ascii();
+    trimmed.len() >= 2
+        && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+}
+
+/// True when `val` contains at least one string leaf that itself parses as a JSON object or array
+/// (bounded by `MAX_SCRUB_NODES` so single-level JSON without nested JSON strings keeps its exact
+/// raw escape representation and formatting, `SEC-007/008/009`).
+fn value_contains_embedded_json(val: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, budget: &mut usize) -> bool {
+        if depth > MAX_SCRUB_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget = budget.saturating_sub(1);
+        match v {
+            Value::String(s) => {
+                s.len() <= MAX_NESTED_JSON_STRING_PARSE_BYTES
+                    && looks_like_json_container_str(s)
+                    && serde_json::from_str::<Value>(s.trim_ascii()).is_ok()
+            }
+            Value::Array(items) => items.iter().any(|item| walk(item, depth + 1, budget)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, child)| walk(&Value::String(k.clone()), depth + 1, budget) || walk(child, depth + 1, budget)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+    let mut budget = MAX_SCRUB_NODES;
+    walk(val, 0, &mut budget)
+}
+
+/// True when `input[..pos]` ends with a sensitive KV prefix (`secret=`, `token: `) so the entire
+/// following JSON container must be redacted as a secret value rather than unwound structurally.
+fn preceded_by_sensitive_kv_prefix(input: &str, pos: usize) -> bool {
+    let b = input.as_bytes();
+    let mut p = pos;
+    while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
+        p -= 1;
+    }
+    if p == 0 || !matches!(b[p - 1], b'=' | b':') {
+        return false;
+    }
+    p -= 1;
+    while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
+        p -= 1;
+    }
+    if p > 0 && matches!(b[p - 1], b'"' | b'\'') {
+        p -= 1;
+    }
+    let key_end = p;
+    while p > 0 && (b[p - 1].is_ascii_alphanumeric() || matches!(b[p - 1], b'_' | b'-' | b'.')) {
+        p -= 1;
+    }
+    p < key_end && is_sensitive_key_name(&input[p..key_end])
+}
+
+/// When `input` contains one or more valid inline or standalone JSON objects/arrays that themselves
+/// embed serialized JSON strings (including pretty-printed, spaced, array-nested, and log-prefixed
+/// `WARN payload={...}` lines), structurally unwind each such JSON span while scrubbing surrounding
+/// log text normally (`SEC-007/008/009`).
+fn try_scrub_inline_nested_json(input: &str, env_rules: &EnvIdentityRules) -> Option<String> {
+    if input.len() > MAX_NESTED_JSON_STRING_PARSE_BYTES || !input.contains(r#"\""#) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut attempts = 0usize;
+
+    while i < bytes.len() && attempts < MAX_INLINE_JSON_PARSE_ATTEMPTS {
+        let ch = bytes[i];
+        if !matches!(ch, b'{' | b'[') {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'=' | b':' | b'('
+            );
+        if !prev_ok || preceded_by_sensitive_kv_prefix(input, i) {
+            i += 1;
+            continue;
+        }
+        attempts += 1;
+        let mut stream = serde_json::Deserializer::from_str(&input[i..]).into_iter::<Value>();
+        if let Some(Ok(parsed)) = stream.next() {
+            let consumed = stream.byte_offset();
+            if consumed >= 2 && value_contains_embedded_json(&parsed) {
+                let mut budget = MAX_SCRUB_NODES;
+                let scrubbed = scrub_json_rec_inner(&parsed, 0, 1, &mut budget, env_rules);
+                if budget > 0
+                    && let Ok(serialized) = serde_json::to_string(&scrubbed)
+                {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    if i > cursor {
+                        buf.push_str(&scrub_pii_with_rules(&input[cursor..i], env_rules));
+                    }
+                    buf.push_str(&serialized);
+                    cursor = i + consumed;
+                    i = cursor;
+                    continue;
+                }
+            }
+            i += consumed.max(1);
+            continue;
+        }
+        i += 1;
+    }
+
+    if let Some(mut buf) = out {
+        if cursor < input.len() {
+            buf.push_str(&scrub_pii_with_rules(&input[cursor..], env_rules));
+        }
+        return Some(buf);
+    }
+    None
 }
 
 /// Scrub all local paths, usernames, hostnames, emails, MACs, hardware IDs, IPs, and secrets.
 pub fn scrub_pii(input: &str) -> String {
     let env_rules = EnvIdentityRules::cached();
-    // If `input` is a valid JSON container containing an embedded serialized JSON object/array
-    // (`{\"...` or `[\"...`), structurally unwind those nested JSON string blobs before running
-    // flat-text scrubbing so multi-level quote parity and sibling non-PII JSON fields stay 100%
-    // intact while preserving raw single-level JSON escape representation (`SEC-007/008/009`).
-    if input.len() <= MAX_NESTED_JSON_STRING_PARSE_BYTES && contains_embedded_json_container(input) {
-        let trimmed = input.trim_ascii();
-        if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-        {
-            let mut budget = MAX_SCRUB_NODES;
-            let scrubbed = scrub_json_rec_inner(&parsed, 0, 1, &mut budget, &env_rules);
-            if budget > 0
-                && let Ok(serialized) = serde_json::to_string(&scrubbed)
-            {
-                return serialized;
-            }
-        }
+    if let Some(unwound) = try_scrub_inline_nested_json(input, &env_rules) {
+        return unwound;
     }
     scrub_pii_with_rules(input, &env_rules)
 }

@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::key_policy::{is_oversized_policy_key, is_sensitive_key_name, normalize_policy_key};
-use super::obf::JSON_WS_OR_DELIM_U_ESC;
+use super::obf::{JSON_WS_OR_DELIM_U_ESC, is_matching_escaped_close_quote};
 use super::paths::match_local_path_end;
 use super::secrets_scan::{
     SecretScanCtx, collect_sensitive_kv_matches, detect_escaped_quote_open, detect_py_str_prefix,
@@ -383,7 +383,7 @@ pub(super) fn scrub_bearer_tokens(input: &str) -> String {
         if matches!(bytes[val_start], b'(' | b'{' | b'[') {
             // Fail CLOSED to EOF if container is unclosed or budget exhausted (`SEC-009`).
             let end = ctx
-                .scan_balanced_container_end(input, val_start, false)
+                .scan_balanced_container_end(input, val_start, None)
                 .unwrap_or(bytes.len());
             out.push_str("<redacted>");
             cursor = end;
@@ -612,7 +612,7 @@ fn scan_header_to_eol_or_json_quote(
                         return i;
                     }
                     if target_bs > 0
-                        && (bs < target_bs || (bs - target_bs).is_multiple_of(2 * (target_bs + 1)))
+                        && (bs < target_bs || is_matching_escaped_close_quote(bs, target_bs))
                     {
                         return i - bs.min(target_bs);
                     }
@@ -649,6 +649,13 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
         let key_str = &input[km.key_start..km.key_end];
         let is_escaped_json = km.is_escaped_json;
         let is_quoted_json = km.is_quoted_json;
+        let open_bs = km.open_bs;
+        let open_quote = if km.open_quote != 0 {
+            km.open_quote
+        } else {
+            b'"'
+        };
+        let escaped_open_bs = is_escaped_json.then_some(open_bs);
         let outer_sep_is_colon = km.sep_char == b':';
         let low_key = if is_oversized_policy_key(key_str) {
             std::borrow::Cow::Borrowed("")
@@ -767,7 +774,7 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
             };
             let end = maybe_extend_header(end, &ctx);
             if is_escaped_json {
-                out.push_str(r#"\"<redacted>\""#);
+                push_escaped_redacted(&mut out, open_bs, open_quote);
             } else {
                 out.push_str("<redacted>");
             }
@@ -822,13 +829,13 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
         // 7. JSON / Python container (`{...}`, `[...]`, `(...)`) — fail CLOSED to EOF if unclosed/exhausted!
         if matches!(bytes[val_start], b'{' | b'[' | b'(') {
             let base_end = ctx
-                .scan_balanced_container_end(input, val_start, is_escaped_json)
+                .scan_balanced_container_end(input, val_start, escaped_open_bs)
                 .unwrap_or(bytes.len());
             let end = maybe_extend_header(base_end, &ctx);
             if is_quoted_json && end == base_end && !had_yaml_props {
                 out.push_str(r#""<redacted>""#);
             } else if is_escaped_json {
-                out.push_str(r#"\"<redacted>\""#);
+                push_escaped_redacted(&mut out, open_bs, open_quote);
             } else {
                 out.push_str("<redacted>");
             }
@@ -872,7 +879,7 @@ pub(super) fn scrub_secret_kv_and_json(input: &str) -> String {
                         end = scan_unquoted_scalar_word(bytes, sp).max(sp + 10);
                     } else if is_auth_scheme && matches!(bytes[sp], b'(' | b'{' | b'[') {
                         end = ctx
-                            .scan_balanced_container_end(input, sp, false)
+                            .scan_balanced_container_end(input, sp, None)
                             .unwrap_or(bytes.len());
                     } else if matches!(bytes[sp], b'"' | b'\'') {
                         if let Some(q_end) = ctx.scan_quoted_value_budgeted(input, sp, bytes[sp]) {

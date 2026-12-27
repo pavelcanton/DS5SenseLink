@@ -11,6 +11,17 @@ use regex::Regex;
 /// whitespace, line separator, BOM, or structural punctuation delimiter (never alphanumeric, `-`, `.`, `+`, `%`, `_`).
 pub(super) const JSON_WS_OR_DELIM_U_ESC: &str = r"\\u(?:00(?:0[0-9A-Fa-f]|1[0-9A-Fa-f]|2[0289CcFf]|3[A-Fa-f]|5[B-Db-d]|7[B-Fb-f]|[89][0-9A-Fa-f]|[aA]0)|1680|20(?:0[0-9A-Fa-f]|2[89A-Fa-f]|5[Ff])|3000|[fF][eE][fF][fF])";
 
+/// True when `close_bs` backslashes before a quote close an escaped quote opened with `open_bs`
+/// backslashes (JSON nesting depth `d >= 1`, `open_bs = 2^d - 1`). Each literal trailing backslash
+/// at depth `d` adds `2 * (open_bs + 1)` backslashes, whereas an inner depth `d + 1` escaped quote
+/// sits at offset `open_bs + 1` (`2 * open_bs + 1`) and is rejected (`SEC-007/008/009`).
+#[inline]
+pub(super) fn is_matching_escaped_close_quote(close_bs: usize, open_bs: usize) -> bool {
+    open_bs > 0
+        && close_bs >= open_bs
+        && (close_bs - open_bs).is_multiple_of(2 * (open_bs + 1))
+}
+
 /// Returns `Some(6)` if `b` starts with a JSON `\uXXXX` escape representing whitespace, control, or punctuation delimiter.
 pub(super) fn match_json_ws_or_delim_u_escape(b: &[u8]) -> Option<usize> {
     if b.len() < 6 || b[0] != b'\\' || b[1] != b'u' || !b[2..6].iter().all(u8::is_ascii_hexdigit) {
