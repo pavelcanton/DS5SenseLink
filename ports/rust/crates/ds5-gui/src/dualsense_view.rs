@@ -1,6 +1,7 @@
 //! GPU-accelerated curved Bezier DualSense vector silhouette (matching docs/screenshots/*.png),
-//! pixel-grid snapped strokes, WCAG 2.2 Light/Dark contrast fills (QW-UI-03), AccessKit UIA
-//! annotations, 3D Mahony AHRS horizon, and miniature preset force-curve sparklines.
+//! pixel-grid snapped strokes, WCAG 2.2 Light/Dark contrast fills (`BUG-028`, `QW-UI-01`),
+//! non-color state cues (`QW-UI-03`), AccessKit UIA annotations, 3D Mahony AHRS horizon
+//! (`MATH-022`, `QW-UI-04`), and miniature dashed-R2 preset force-curve sparklines.
 
 use ds5_protocol::reports::InputState;
 use ds5_transport::JitterSnapshot;
@@ -10,11 +11,73 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Str
 use crate::theme::Palette;
 
 fn snap_px(v: f32, ppp: f32) -> f32 {
-    (v * ppp).round() / ppp
+    let clean = if v.is_finite() { v } else { 0.0 };
+    let scale = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    (clean * scale).round() / scale
 }
 
 fn snap_pos(p: Pos2, ppp: f32) -> Pos2 {
     Pos2::new(snap_px(p.x, ppp), snap_px(p.y, ppp))
+}
+
+fn sanitize_deg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-360.0, 360.0)
+    } else {
+        0.0
+    }
+}
+
+/// Renders a dashed polyline along `pts` so R2 curves remain distinguishable without color (`QW-UI-03`).
+pub(crate) fn draw_dashed_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    if pts.len() < 2 || !dash_len.is_finite() || !gap_len.is_finite() || dash_len <= 0.0 {
+        return;
+    }
+    let step_cycle = dash_len + gap_len.max(0.0);
+    let mut carry = 0.0_f32;
+    let mut drawing = true;
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            continue;
+        }
+        let seg = b - a;
+        let seg_len = seg.length();
+        if seg_len <= 1e-4 {
+            continue;
+        }
+        let dir = seg / seg_len;
+        let mut cursor = 0.0_f32;
+        while cursor < seg_len {
+            let phase_limit = if drawing { dash_len } else { gap_len.max(1.0) };
+            let remain_phase = (phase_limit - carry).max(0.5);
+            let advance = remain_phase.min(seg_len - cursor);
+            if drawing {
+                let p0 = a + dir * cursor;
+                let p1 = a + dir * (cursor + advance);
+                painter.line_segment([p0, p1], stroke);
+            }
+            cursor += advance;
+            carry += advance;
+            if carry + 1e-4 >= phase_limit {
+                carry = 0.0;
+                if step_cycle > dash_len {
+                    drawing = !drawing;
+                }
+            }
+        }
+    }
 }
 
 /// Renders the smooth curved two-tone DualSense vector silhouette with live controls & AccessKit UIA.
@@ -32,17 +95,24 @@ pub(crate) fn draw_dualsense_widget(
     } else {
         "—".to_string()
     };
-    let desired = Vec2::new(ui.available_width().max(240.0), compact_height);
+    let mute_active = (input.buttons_2 & 0x04) != 0 || input.mic_muted;
+    let safe_h = if compact_height.is_finite() {
+        compact_height.clamp(120.0, 480.0)
+    } else {
+        210.0
+    };
+    let desired = Vec2::new(ui.available_width().max(220.0), safe_h);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Image,
             true,
             format!(
-                "DualSense controller live telemetry: L2 {}%, R2 {}%, Battery {}",
+                "DualSense controller live telemetry: L2 {}%, R2 {}%, Battery {}, Mic {}",
                 (f32::from(input.l2) / 2.55).round() as u8,
                 (f32::from(input.r2) / 2.55).round() as u8,
-                bat_txt
+                bat_txt,
+                if mute_active { "MUTED" } else { "LIVE" }
             ),
         )
     });
@@ -50,7 +120,7 @@ pub(crate) fn draw_dualsense_widget(
     let p = ui.painter_at(rect);
     let ppp = ui.ctx().pixels_per_point().max(1.0);
 
-    // Outer recessed showcase canvas (high-contrast Light frame vs white shell, QW-UI-03)
+    // Outer recessed showcase canvas (high-contrast Light frame vs white shell, QW-UI-01)
     p.rect(
         rect,
         CornerRadius::same(12),
@@ -59,24 +129,17 @@ pub(crate) fn draw_dualsense_widget(
         } else {
             Color32::from_rgb(8, 13, 24)
         },
-        Stroke::new(
-            1.2,
-            if palette.is_light {
-                Color32::from_rgb(71, 85, 105)
-            } else {
-                palette.border
-            },
-        ),
+        Stroke::new(1.2, palette.border_control),
         StrokeKind::Inside,
     );
 
     let cx = rect.center().x;
     let cy = rect.center().y + 10.0;
-    let scale = (rect.width() / 460.0).min(rect.height() / 240.0);
+    let scale = (rect.width() / 460.0).min(rect.height() / 240.0).max(0.25);
     let pt = |dx: f32, dy: f32| snap_pos(Pos2::new(cx + dx * scale, cy + dy * scale), ppp);
     let r = |val: f32| val * scale;
 
-    // L2 (cyan/blue) & R2 (rose/crimson) shoulder trigger bars above shoulders (QW-UI-03 contrast)
+    // L2 (cyan/blue) & R2 (rose/crimson) shoulder trigger bars above shoulders
     draw_shoulder_trigger(
         &p,
         palette,
@@ -87,6 +150,7 @@ pub(crate) fn draw_dualsense_widget(
             label: "L2",
             value: input.l2,
             fill_col: palette.ds_l2_fill,
+            striped: false,
         },
     );
     draw_shoulder_trigger(
@@ -99,6 +163,7 @@ pub(crate) fn draw_dualsense_widget(
             label: "R2",
             value: input.r2,
             fill_col: palette.ds_r2_fill,
+            striped: true,
         },
     );
 
@@ -113,66 +178,39 @@ pub(crate) fn draw_dualsense_widget(
             Rect::from_center_size(pt(x_off, -73.0), Vec2::new(r(62.0), r(9.0))),
             CornerRadius::same(4),
             if pressed { col } else { palette.ds_shell_dark },
-            Stroke::new(1.1, palette.border),
+            Stroke::new(1.1, palette.border_control),
             StrokeKind::Inside,
         );
     }
 
-    // Smooth curved DualSense outer shell polygon (ergonomic PS5 contour matching docs/screenshots)
-    let shell_pts = [
+    // Unified seam-free PS5 DualSense silhouette (MATH-022 / QW-UI-04: removed dead closed_line(Stroke::NONE))
+    let shell_stroke = Stroke::new(1.8, palette.border_control);
+    let upper_bridge = vec![
         pt(-108.0, -64.0),
         pt(-52.0, -68.0),
         pt(52.0, -68.0),
         pt(108.0, -64.0),
-        pt(138.0, -48.0),
-        pt(154.0, -14.0),
-        pt(164.0, 38.0),
-        pt(162.0, 74.0),
-        pt(146.0, 94.0),
-        pt(122.0, 94.0),
-        pt(102.0, 68.0),
-        pt(82.0, 40.0),
-        pt(48.0, 36.0),
-        pt(-48.0, 36.0),
-        pt(-82.0, 40.0),
-        pt(-102.0, 68.0),
-        pt(-122.0, 94.0),
-        pt(-146.0, 94.0),
-        pt(-162.0, 74.0),
-        pt(-164.0, 38.0),
-        pt(-154.0, -14.0),
-        pt(-138.0, -48.0),
+        pt(126.0, -40.0),
+        pt(-126.0, -40.0),
     ];
     p.add(PathShape::convex_polygon(
-        shell_pts[0..4].to_vec(),
+        upper_bridge,
         palette.ds_shell_light,
         Stroke::NONE,
     ));
-    // Closed organic outline + smooth Bezier grip flanks (WCAG 2.2 >= 3:1 shell border in Light & Dark)
-    let shell_stroke = Stroke::new(
-        1.8,
-        if palette.is_light {
-            Color32::from_rgb(71, 85, 105)
-        } else {
-            Color32::from_rgb(100, 116, 139) // #64748B (4.16:1 on #080D18 dark showcase canvas)
-        },
-    );
-    // Left grip + body filled cleanly via 3 overlapping rounded sections
-    p.add(PathShape::closed_line(shell_pts.to_vec(), Stroke::NONE));
-    // Fill main upper body & lower curved grips without concave polygon triangulation artifacts
     p.rect_filled(
-        Rect::from_min_max(pt(-132.0, -65.0), pt(132.0, 34.0)),
+        Rect::from_min_max(pt(-132.0, -64.0), pt(132.0, 36.0)),
         CornerRadius::same(r(34.0).clamp(8.0, 44.0) as u8),
         palette.ds_shell_light,
     );
     for sign in [-1.0_f32, 1.0_f32] {
         let grip = vec![
-            pt(sign * 96.0, -34.0),
+            pt(sign * 92.0, -38.0),
             pt(sign * 144.0, -28.0),
             pt(sign * 162.0, 42.0),
             pt(sign * 150.0, 88.0),
             pt(sign * 124.0, 92.0),
-            pt(sign * 92.0, 48.0),
+            pt(sign * 90.0, 46.0),
         ];
         p.add(PathShape::convex_polygon(
             grip,
@@ -180,9 +218,8 @@ pub(crate) fn draw_dualsense_widget(
             Stroke::NONE,
         ));
         p.circle_filled(pt(sign * 136.0, 76.0), r(20.0), palette.ds_shell_light);
-        // Stroke inner & bottom rounded grip contour without an interior circle seam.
         p.line_segment(
-            [pt(sign * 92.0, 48.0), pt(sign * 124.0, 92.0)],
+            [pt(sign * 90.0, 46.0), pt(sign * 124.0, 92.0)],
             shell_stroke,
         );
         p.add(CubicBezierShape::from_points_stroke(
@@ -198,7 +235,7 @@ pub(crate) fn draw_dualsense_widget(
         ));
     }
 
-    // Two-tone black lower center faceplate (iconic PS5 DualSense styling!)
+    // Two-tone black lower center faceplate
     let lower_trim = vec![
         pt(-86.0, 4.0),
         pt(86.0, 4.0),
@@ -210,11 +247,11 @@ pub(crate) fn draw_dualsense_widget(
     p.add(PathShape::convex_polygon(
         lower_trim,
         palette.ds_shell_dark,
-        Stroke::new(1.0, palette.border),
+        Stroke::new(1.0, palette.border_control),
     ));
 
     // Smooth Bezier outer contour lines for true PS5 curves
-    let left_arc = CubicBezierShape::from_points_stroke(
+    p.add(CubicBezierShape::from_points_stroke(
         [
             pt(-108.0, -64.0),
             pt(-158.0, -56.0),
@@ -224,8 +261,8 @@ pub(crate) fn draw_dualsense_widget(
         false,
         Color32::TRANSPARENT,
         shell_stroke,
-    );
-    let right_arc = CubicBezierShape::from_points_stroke(
+    ));
+    p.add(CubicBezierShape::from_points_stroke(
         [
             pt(108.0, -64.0),
             pt(158.0, -56.0),
@@ -235,9 +272,7 @@ pub(crate) fn draw_dualsense_widget(
         false,
         Color32::TRANSPARENT,
         shell_stroke,
-    );
-    p.add(left_arc);
-    p.add(right_arc);
+    ));
     p.line_segment([pt(-108.0, -64.0), pt(108.0, -64.0)], shell_stroke);
 
     // Trapezoidal Touchpad + Glowing PS5 Lightbar flanking strips
@@ -254,13 +289,12 @@ pub(crate) fn draw_dualsense_widget(
         if tp_pressed {
             lb_color.gamma_multiply(0.35)
         } else if palette.is_light {
-            Color32::from_rgb(248, 250, 252)
+            Color32::from_rgb(241, 245, 249)
         } else {
             Color32::from_rgb(16, 24, 42)
         },
-        Stroke::new(1.1, palette.border),
+        Stroke::new(1.2, palette.border_control),
     ));
-    // Glowing DualSense lightbar edge lines along touchpad flanks
     p.line_segment(
         [pt(-62.0, -60.0), pt(-54.0, -10.0)],
         Stroke::new(3.0, lb_color),
@@ -269,7 +303,6 @@ pub(crate) fn draw_dualsense_widget(
         [pt(62.0, -60.0), pt(54.0, -10.0)],
         Stroke::new(3.0, lb_color),
     );
-    // Player LED dots along bottom of touchpad
     for i in 0..5 {
         let dx = -16.0 + (i as f32) * 8.0;
         let lit = i == 2;
@@ -279,7 +312,7 @@ pub(crate) fn draw_dualsense_widget(
             if lit {
                 lb_color
             } else {
-                palette.text_muted.gamma_multiply(0.4)
+                palette.border_control
             },
         );
     }
@@ -298,10 +331,7 @@ pub(crate) fn draw_dualsense_widget(
         }
     }
 
-    // D-Pad cross (high-contrast idle fill in Light theme, QW-UI-03)
     draw_dpad(&p, palette, pt(-104.0, -24.0), r(10.5), input.dpad);
-
-    // PlayStation geometric Face Buttons (△ ○ × □)
     draw_face_buttons(
         &p,
         palette,
@@ -311,7 +341,6 @@ pub(crate) fn draw_dualsense_widget(
         input.buttons_0,
     );
 
-    // Analog sticks inside lower two-tone section
     let l3 = (input.buttons_1 & 0x40) != 0;
     let r3 = (input.buttons_1 & 0x80) != 0;
     draw_stick(
@@ -325,43 +354,53 @@ pub(crate) fn draw_dualsense_widget(
     );
     draw_stick(&p, palette, pt(48.0, 22.0), r(22.0), input.rx, input.ry, r3);
 
-    // PS button & Mute LED bar
+    // PS button & WCAG >= 3.0:1 Mute LED bar + explicit non-color MUTE tag (BUG-028 / QW-UI-03)
     let ps_pressed = (input.buttons_2 & 0x01) != 0;
-    let mute_pressed = (input.buttons_2 & 0x04) != 0;
     p.circle(
-        pt(0.0, 16.0),
+        pt(0.0, 15.0),
         r(6.5),
         if ps_pressed {
             palette.accent_blue
         } else {
             palette.bg_elevated
         },
-        Stroke::new(1.1, palette.accent_cyan.gamma_multiply(0.7)),
+        Stroke::new(1.2, palette.border_control),
     );
+    let mute_bar_rect = Rect::from_center_size(pt(0.0, 29.0), Vec2::new(r(18.0), r(5.0)));
     p.rect(
-        Rect::from_center_size(pt(0.0, 31.0), Vec2::new(r(16.0), r(4.5))),
+        mute_bar_rect,
         CornerRadius::same(2),
-        if mute_pressed || input.mic_muted {
-            palette.warn
+        if mute_active {
+            Color32::from_rgb(245, 158, 11)
         } else {
-            palette.border
+            palette.ds_mute_idle
         },
-        Stroke::NONE,
+        Stroke::new(0.8, Color32::WHITE.gamma_multiply(0.55)),
         StrokeKind::Inside,
     );
+    if mute_active {
+        p.text(
+            pt(0.0, 38.0),
+            Align2::CENTER_CENTER,
+            "MUTE",
+            FontId::monospace((8.5 * scale).clamp(7.5, 10.5)),
+            Color32::from_rgb(253, 224, 71),
+        );
+    }
 
     // Compact bottom telemetry caption
+    let hz = if jitter.polling_hz.is_finite() {
+        jitter.polling_hz
+    } else {
+        0.0
+    };
     let telem = if jitter.sample_count > 0 {
-        format!(
-            "{:.0} Hz · p99 {} us · Bat {}",
-            jitter.polling_hz, jitter.p99_us, bat_txt
-        )
+        format!("{hz:.0} Hz · p99 {} us · Bat {bat_txt}", jitter.p99_us)
     } else {
         format!(
-            "L2: {}% · R2: {}% · Bat: {}",
+            "L2: {}% · R2: {}% · Bat: {bat_txt}",
             (f32::from(input.l2) / 2.55).round() as u8,
             (f32::from(input.r2) / 2.55).round() as u8,
-            bat_txt
         )
     };
     p.text(
@@ -380,6 +419,7 @@ struct ShoulderBarSpec<'a> {
     label: &'a str,
     value: u8,
     fill_col: Color32,
+    striped: bool,
 }
 
 fn draw_shoulder_trigger(p: &egui::Painter, palette: &Palette, spec: ShoulderBarSpec<'_>) {
@@ -388,16 +428,27 @@ fn draw_shoulder_trigger(p: &egui::Painter, palette: &Palette, spec: ShoulderBar
         outer,
         CornerRadius::same(5),
         palette.bg_input,
-        Stroke::new(1.0, palette.border),
+        Stroke::new(1.0, palette.border_control),
         StrokeKind::Inside,
     );
     let frac = f32::from(spec.value) / 255.0;
     if frac > 0.01 {
-        let fill_rect = Rect::from_min_size(
-            outer.min,
-            Vec2::new((outer.width() * frac).max(6.0), outer.height()),
-        );
+        let fill_w = (outer.width() * frac).max(6.0);
+        let fill_rect = Rect::from_min_size(outer.min, Vec2::new(fill_w, outer.height()));
         p.rect_filled(fill_rect, CornerRadius::same(5), spec.fill_col);
+        if spec.striped {
+            let mut sx = fill_rect.left() + 6.0;
+            while sx < fill_rect.right() - 2.0 {
+                p.line_segment(
+                    [
+                        Pos2::new(sx, fill_rect.top() + 1.0),
+                        Pos2::new(sx, fill_rect.bottom() - 1.0),
+                    ],
+                    Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.45)),
+                );
+                sx += 6.0;
+            }
+        }
     }
     p.text(
         Pos2::new(outer.center().x, outer.top() - 7.5),
@@ -451,7 +502,6 @@ fn draw_face_buttons(
         let st = Stroke::new(1.4, fg);
         match shape_id {
             0 => {
-                // Triangle △
                 let pts = [
                     Pos2::new(pos.x, pos.y - s),
                     Pos2::new(pos.x + s, pos.y + s * 0.8),
@@ -460,16 +510,13 @@ fn draw_face_buttons(
                 p.add(PathShape::closed_line(pts.to_vec(), st));
             }
             1 => {
-                // Circle ○
                 p.circle_stroke(pos, s * 0.9, st);
             }
             2 => {
-                // Cross ×
                 p.line_segment([pos + Vec2::new(-s, -s), pos + Vec2::new(s, s)], st);
                 p.line_segment([pos + Vec2::new(s, -s), pos + Vec2::new(-s, s)], st);
             }
             _ => {
-                // Square □
                 p.rect_stroke(
                     Rect::from_center_size(pos, Vec2::splat(s * 1.6)),
                     CornerRadius::ZERO,
@@ -493,13 +540,13 @@ fn draw_stick(
     p.circle(
         center,
         radius,
-        Color32::from_rgb(18, 25, 40),
+        palette.ds_stick_base,
         Stroke::new(
-            1.4,
+            1.5,
             if pressed {
-                palette.accent_cyan
+                palette.focus_ring
             } else {
-                palette.border
+                palette.border_control
             },
         ),
     );
@@ -509,14 +556,11 @@ fn draw_stick(
         center.x + nx * (radius * 0.58),
         center.y + ny * (radius * 0.58),
     );
-    p.circle_filled(
+    p.circle(
         dot,
         radius * 0.42,
-        if pressed {
-            palette.accent_cyan
-        } else {
-            palette.accent_blue
-        },
+        palette.ds_stick_thumb,
+        Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.7)),
     );
 }
 
@@ -536,78 +580,120 @@ fn draw_dpad(p: &egui::Painter, palette: &Palette, center: Pos2, sz: f32, dpad: 
             } else {
                 palette.ds_dpad_idle
             },
-            Stroke::new(1.0, palette.border),
+            Stroke::new(1.0, palette.border_control),
             StrokeKind::Inside,
         );
     }
 }
 
-/// Miniature 10-zone sparkline rendered inside Simple Mode preset cards matching `easy_mode_*.png`.
+/// Miniature 10-zone sparkline with solid L2 & dashed R2 + non-color L2/R2 cues (`QW-UI-03`).
 pub(crate) fn draw_preset_sparkline(
     ui: &mut egui::Ui,
     palette: &Palette,
     l2_curve: &[f32; 10],
     r2_curve: &[f32; 10],
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 22.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(96.0, 22.0), Sense::hover());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            "L2 solid and R2 dashed 10-zone trigger force curve preview",
+        )
+    });
     let painter = ui.painter_at(rect);
     let map_pts = |curve: &[f32; 10]| -> Vec<Pos2> {
         curve
             .iter()
             .enumerate()
             .map(|(i, &v)| {
+                let clean = if v.is_finite() {
+                    v.clamp(0.0, 8.0)
+                } else {
+                    0.0
+                };
                 let x = rect.left() + (i as f32 / 9.0) * rect.width();
-                let y = rect.bottom() - 2.0 - (v.clamp(0.0, 8.0) / 8.0) * (rect.height() - 4.0);
+                let y = rect.bottom() - 2.0 - (clean / 8.0) * (rect.height() - 4.0);
                 Pos2::new(x, y)
             })
             .collect()
     };
+    let l2_pts = map_pts(l2_curve);
+    let r2_pts = map_pts(r2_curve);
     painter.add(egui::Shape::line(
-        map_pts(l2_curve),
+        l2_pts,
         Stroke::new(1.6, palette.ds_l2_fill),
     ));
-    painter.add(egui::Shape::line(
-        map_pts(r2_curve),
-        Stroke::new(1.6, palette.ds_r2_fill),
-    ));
+    draw_dashed_polyline(
+        &painter,
+        &r2_pts,
+        Stroke::new(1.7, palette.ds_r2_fill),
+        4.5,
+        2.5,
+    );
 }
 
-/// Compact live 3D Gyro / Mahony AHRS artificial horizon gauge.
+/// Compact live 3D Gyro / Mahony AHRS artificial horizon gauge with finite guards (`MATH-022`),
+/// strict circle-chord clamping (`QW-UI-04`), and AccessKit `Role::Image` summary (`QW-UI-03`).
 pub(crate) fn draw_gyro_tilt_horizon(ui: &mut egui::Ui, palette: &Palette, euler_deg: [f32; 3]) {
-    let [roll, pitch, yaw] = euler_deg;
-    let size = Vec2::new(148.0, 114.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let roll = sanitize_deg(euler_deg[0]);
+    let pitch = sanitize_deg(euler_deg[1]);
+    let yaw = sanitize_deg(euler_deg[2]);
+
+    let size = Vec2::new(152.0, 114.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            format!("3D Gyro Horizon: Roll {roll:+.0} deg, Pitch {pitch:+.0} deg, Yaw {yaw:+.0} deg"),
+        )
+    });
     let p = ui.painter_at(rect);
 
     p.rect_filled(rect, CornerRadius::same(10), palette.bg_elevated);
     p.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, palette.border),
+        Stroke::new(1.0, palette.border_control),
         StrokeKind::Inside,
     );
 
     let center = Pos2::new(rect.center().x, rect.top() + 46.0);
     let rad = 32.0_f32;
-    p.circle_stroke(center, rad, Stroke::new(1.2, palette.border));
+    p.circle_stroke(center, rad, Stroke::new(1.2, palette.border_control));
 
+    // QW-UI-04 / MATH-022: solve exact circle intersection `(x - cx)^2 + (y - cy)^2 <= inner_r^2`
+    // for line `n . (P - P0) = 0` where `P0 = (cx, cy + pitch_off)` and `d = (cos(roll), sin(roll))`
+    // so the artificial horizon chord NEVER overflows outside the circle boundary at any roll/pitch!
+    let inner_r = rad - 2.5;
+    let pitch_off = (pitch / 45.0).clamp(-0.88, 0.88) * inner_r;
     let roll_r = roll.to_radians();
-    let pitch_off = (pitch / 45.0).clamp(-1.0, 1.0) * (rad * 0.65);
-    let dx = roll_r.cos() * (rad - 4.0);
-    let dy = roll_r.sin() * (rad - 4.0);
-    p.line_segment(
-        [
-            Pos2::new(center.x - dx, center.y - dy + pitch_off),
-            Pos2::new(center.x + dx, center.y + dy + pitch_off),
-        ],
-        Stroke::new(2.0, palette.accent_cyan),
+    let cos_r = roll_r.cos();
+    let sin_r = roll_r.sin();
+    // Solve `|(pitch_off * sin_r) + t|^2 + (pitch_off * cos_r)^2 = inner_r^2`
+    let perp_dist = pitch_off * cos_r;
+    let half_chord = (inner_r * inner_r - perp_dist * perp_dist).max(0.0).sqrt();
+    let proj_shift = -pitch_off * sin_r;
+    let t0 = proj_shift - half_chord;
+    let t1 = proj_shift + half_chord;
+    let p0 = Pos2::new(
+        center.x + cos_r * t0,
+        center.y + pitch_off + sin_r * t0,
     );
+    let p1 = Pos2::new(
+        center.x + cos_r * t1,
+        center.y + pitch_off + sin_r * t1,
+    );
+    if p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite() {
+        p.line_segment([p0, p1], Stroke::new(2.0, palette.accent_cyan));
+    }
     p.circle_filled(center, 3.0, palette.accent_blue);
 
     p.text(
         Pos2::new(rect.center().x, rect.bottom() - 13.0),
         Align2::CENTER_CENTER,
-        format!("R:{roll:+.0} P:{pitch:+.0} Y:{yaw:+.0}"),
+        format!("R:{roll:+.0}° P:{pitch:+.0}° Y:{yaw:+.0}°"),
         FontId::monospace(9.5),
         palette.text_muted,
     );

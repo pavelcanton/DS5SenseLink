@@ -2,12 +2,15 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ds5_audio::MicDspConfig;
-use ds5_core::{AudioTriggerConfig, EasyPresetId, EngineCommand, EngineConfig, EngineRuntime};
+use ds5_core::{
+    AudioTriggerConfig, EasyPresetId, EngineCommand, EngineConfig, EngineHandle, EngineRuntime,
+    EngineSnapshot,
+};
 use ds5_gui::{
-    Lang, RendererChoice, StudioApp, StudioLaunchConfig, StudioTab, StudioTheme, UiMode,
+    GuiEnv, Lang, RendererChoice, StudioApp, StudioLaunchConfig, StudioTab, StudioTheme, UiMode,
     configure_cyrillic_fonts,
 };
 use ds5_overlay::OverlayServerHandle;
@@ -31,19 +34,47 @@ fn make_app(
         None,
     )?;
     let init_ctx = egui::Context::default();
-    let app = StudioApp::new_for_context(
-        &init_ctx,
-        StudioLaunchConfig {
-            engine: rt.handle(),
-            overlay: OverlayServerHandle::new(),
-            show_request: Arc::new(AtomicBool::new(false)),
-            shutdown_request: Arc::new(AtomicBool::new(false)),
-            renderer: RendererChoice::Auto,
-            zip_picker: None,
-        },
-        None,
-    );
+    let launch = StudioLaunchConfig {
+        engine: rt.handle(),
+        overlay: OverlayServerHandle::new(),
+        show_request: Arc::new(AtomicBool::new(false)),
+        shutdown_request: Arc::new(AtomicBool::new(false)),
+        renderer: RendererChoice::Auto,
+        zip_picker: None,
+    };
+    let app = if std::env::var_os("DUALSENSE_DATA_DIR").is_some() {
+        StudioApp::new_for_context(&init_ctx, launch, None)
+    } else {
+        StudioApp::new_with_env(
+            &init_ctx,
+            launch,
+            None,
+            GuiEnv {
+                data_dir: Some(data_dir.to_path_buf()),
+                ..GuiEnv::default()
+            },
+        )
+    };
     Ok((rt, app, init_ctx))
+}
+
+fn wait_engine_until(
+    harness: Option<&mut Harness<'_, StudioApp>>,
+    engine: &EngineHandle,
+    mut pred: impl FnMut(&EngineSnapshot) -> bool,
+) -> Arc<EngineSnapshot> {
+    let mut h_opt = harness;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(ref mut h) = h_opt {
+            h.run_steps(1);
+        }
+        let snap = engine.snapshot();
+        if pred(&snap) || Instant::now() >= deadline {
+            return snap;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
 }
 
 fn rect_overlap_area(
@@ -143,11 +174,16 @@ fn w5_1_f01_reset_bundled_deletes_synced_catalogs_from_disk() -> TestResult {
         "Synced Sentinel Game should initially appear from persisted catalogs/games_catalog.json"
     );
 
-    // Click Reset Bundled!
+    // Click Reset Bundled -> confirm destructive dialog (QW-UI-05)!
     let reset_btn = harness
         .query_by_label("Reset Bundled")
         .ok_or("Reset Bundled button not found")?;
     reset_btn.click();
+    harness.run_steps(2);
+    let confirm_btn = harness
+        .query_by_label("Confirm & Apply")
+        .ok_or("Confirm & Apply modal button not found for Reset Bundled")?;
+    confirm_btn.click();
     harness.run_steps(2);
     rt.stop();
 
@@ -259,10 +295,11 @@ fn w5_1_f02_audio_view_resyncs_drafts_on_external_engine_updates() -> TestResult
         .query_by_label("Enable Audio-to-Trigger Recoil")
         .ok_or("Enable Audio-to-Trigger Recoil checkbox not found")?;
     a2t_cb.click();
-    harness.run_steps(2);
-    std::thread::sleep(Duration::from_millis(60));
-
-    let final_snap = engine.snapshot();
+    let final_snap = wait_engine_until(Some(&mut harness), &engine, |s| {
+        s.settings.haptics.hpf_subsonic_enabled != pre_hpf
+            && s.settings.mic_dsp.enabled != pre_mic_en
+            && s.a2t_config.enabled != pre_a2t_en
+    });
     rt.stop();
 
     // Non-vacuous check: clicks MUST have actually toggled each checkbox!
@@ -335,7 +372,7 @@ fn w5_1_f03_services_view_resyncs_on_external_settings_update() -> TestResult {
         settings: Box::new(settings),
         reply: Some(reply),
     })?;
-    std::thread::sleep(Duration::from_millis(60));
+    wait_engine_until(None, &engine, |s| s.settings.overlay_port == 18765);
     harness.run_steps(2);
 
     let labels = collect_all_labels(&harness);
@@ -390,17 +427,19 @@ fn w5_3_f01_cyrillic_clone_active_creates_distinct_profiles_without_overwrite() 
 
     for ru_name in ["Шутер", "Гонки"] {
         let input = harness
-            .query_by_label("New / Clone Profile:")
+            .query_by_label(ds5_gui::Tr::NewCloneProfileLabel.get(Lang::Ru))
             .ok_or("New / Clone Profile input not found")?;
         input.click();
         input.type_text(ru_name);
         harness.run_steps(1);
         let clone_btn = harness
-            .query_by_label("Clone Active")
+            .query_by_label(ds5_gui::Tr::CloneActiveBtn.get(Lang::Ru))
             .ok_or("Clone Active button not found")?;
         clone_btn.click();
-        harness.run_steps(2);
-        std::thread::sleep(Duration::from_millis(60));
+        for _ in 0..15 {
+            harness.run_steps(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     let snap = engine.snapshot();
@@ -464,7 +503,9 @@ fn w5_3_f02_long_profile_title_never_overlaps_activate_or_delete_buttons() -> Te
         profile: Box::new(long_ru),
         reply: Some(reply),
     })?;
-    std::thread::sleep(Duration::from_millis(60));
+    wait_engine_until(None, &engine, |s| {
+        s.profiles.iter().any(|p| p.id == "long_title_ru")
+    });
 
     for (size, ppp) in [
         (egui::vec2(1280.0, 800.0), 1.0_f32),
@@ -478,7 +519,7 @@ fn w5_3_f02_long_profile_title_never_overlaps_activate_or_delete_buttons() -> Te
             .with_accessibility_check(false)
             .build_ui_state(
                 |ui, state: &mut StudioApp| state.render_ui(ui),
-                StudioApp::new_for_context(
+                StudioApp::new_with_env(
                     &init_ctx,
                     StudioLaunchConfig {
                         engine: engine.clone(),
@@ -489,6 +530,10 @@ fn w5_3_f02_long_profile_title_never_overlaps_activate_or_delete_buttons() -> Te
                         zip_picker: None,
                     },
                     None,
+                    GuiEnv {
+                        data_dir: Some(tmp.path().to_path_buf()),
+                        ..GuiEnv::default()
+                    },
                 ),
             );
         let ctx = harness.ctx.clone();
@@ -509,7 +554,10 @@ fn w5_3_f02_long_profile_title_never_overlaps_activate_or_delete_buttons() -> Te
                 .ok_or_else(|| format!("long profile title '{needle}' not found"))?;
 
             for (lbl, rect) in &all {
-                if lbl == "Activate" || lbl == "Delete" || lbl == "ACTIVE" {
+                if matches!(
+                    lbl.as_str(),
+                    "Activate" | "Delete" | "ACTIVE" | "Активировать" | "Удалить" | "АКТИВЕН"
+                ) {
                     let area = rect_overlap_area(*title_rect, *rect);
                     assert!(
                         area <= 0.01,

@@ -1,8 +1,12 @@
-//! Pro Tabs 7 & 8 — DSX UDP 6969 + Read-Only F8 Wiretap (`docs/screenshots/dsx_udp.png`)
-//! and Opt-in OBS `/overlay` Server + BUG-031 Validated URL Builder + DS5Dongle Buyers Guide.
-
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
+//! Pro Tabs 7 & 8 — DSX UDP 6969 + Read-Only F8 Wiretap & Opt-in OBS `/overlay` + Buyers Guide
+//! (`BUG-028`, `BUG-030`, `CONCURRENCY-012`, `PERF-013`, `SEC-011`, `QW-UI-01`, `QW-UI-02`, `QW-FEAT-04`):
+//! - DSX TTL `(0, 0.001)` gap guard (`0.0` or `>= 0.001`), dynamic DSX port title/button label,
+//!   and separate `dsx_status_msg` vs `overlay_status_msg` (`BUG-030`)
+//! - Explicit validation notice when all OBS `?show=` sections are unchecked (`BUG-030`) and
+//!   full-width wrapped OBS URL (`QW-UI-02`)
+//! - Strict DualSense BDM serial validation (Sony CFI alphanumeric serial format, length 8..=20) (`BUG-030`)
+//! - Read-only DS5Dongle live telemetry, all 6 localized warnings, and Pico 2 W BOOTSEL UF2 guide (`QW-FEAT-04`)
+//! - Non-blocking `ManagedWorker` for DSX start/test and OBS start/stop (`CONCURRENCY-012`).
 
 use ds5_core::{AppSettings, EngineCommand, EngineHandle, EngineSnapshot};
 use ds5_overlay::{
@@ -12,14 +16,24 @@ use ds5_protocol::constants::DUALSENSE_PID;
 use ds5_protocol::hardware::decode_board_revision;
 use egui::{RichText, Ui};
 
+use crate::human_error::{
+    ManagedWorker, WorkerPoll, humanize_core_error, humanize_overlay_error,
+    localize_dongle_warning, sanitize_ui_message,
+};
 use crate::i18n::{Lang, Tr};
-use crate::theme::{Palette, card_frame, inner_frame, pill_badge};
+use crate::theme::{Palette, inner_frame, pill_badge, segment_btn, show_full_width_card};
+
+enum DsxAsyncOutcome {
+    Started(Result<u16, ds5_core::CoreError>),
+    TestSent(Result<(), ds5_core::CoreError>),
+}
 
 pub(crate) struct ServicesViewState {
     dsx_port: u16,
     dsx_ttl_draft: f64,
     last_synced_dsx_ttl: f64,
     dsx_test_json: String,
+    dsx_status_msg: String,
     overlay_port: u16,
     last_synced_overlay_port: u16,
     overlay_theme: String,
@@ -32,8 +46,9 @@ pub(crate) struct ServicesViewState {
     show_pad: bool,
     show_exe: bool,
     guide_serial_input: String,
-    status_msg: String,
-    overlay_job_rx: Option<Receiver<String>>,
+    overlay_status_msg: String,
+    dsx_worker: ManagedWorker<DsxAsyncOutcome>,
+    overlay_worker: ManagedWorker<String>,
 }
 
 impl Default for ServicesViewState {
@@ -44,6 +59,7 @@ impl Default for ServicesViewState {
             last_synced_dsx_ttl: 5.0,
             dsx_test_json: r#"{"instructions":[{"type":1,"parameters":[0,2,2,0,0,0,0,0,0,0,0]}]}"#
                 .into(),
+            dsx_status_msg: String::new(),
             overlay_port: 8765,
             last_synced_overlay_port: 8765,
             overlay_theme: "dark".into(),
@@ -56,9 +72,21 @@ impl Default for ServicesViewState {
             show_pad: false,
             show_exe: false,
             guide_serial_input: String::new(),
-            status_msg: String::new(),
-            overlay_job_rx: None,
+            overlay_status_msg: String::new(),
+            dsx_worker: ManagedWorker::default(),
+            overlay_worker: ManagedWorker::default(),
         }
+    }
+}
+
+/// BUG-030: Enforce valid `AppSettings::validate()` DSX TTL domain (`0.0` disabled, or `0.001..=3600.0`).
+fn normalize_dsx_ttl(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        0.0
+    } else if raw < 0.001 {
+        0.001
+    } else {
+        raw.min(3600.0)
     }
 }
 
@@ -69,7 +97,7 @@ impl ServicesViewState {
         } else {
             "dark".to_string()
         };
-        let ttl = settings.dsx_ttl_seconds.clamp(0.0, 3600.0);
+        let ttl = normalize_dsx_ttl(settings.dsx_ttl_seconds);
         Self {
             dsx_ttl_draft: ttl,
             last_synced_dsx_ttl: ttl,
@@ -81,13 +109,11 @@ impl ServicesViewState {
         }
     }
 
-    /// W5-1-F03: keep `dsx_ttl_draft`, `overlay_port`, and `overlay_theme` in sync when
-    /// `EngineSnapshot` changes externally (e.g. `ctl backup import` or `UpdateSettings`).
     fn sync_from_snapshot(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
         if ctx.dragged_id().is_some() {
             return;
         }
-        let snap_ttl = snap.settings.dsx_ttl_seconds.clamp(0.0, 3600.0);
+        let snap_ttl = normalize_dsx_ttl(snap.settings.dsx_ttl_seconds);
         if (snap_ttl - self.last_synced_dsx_ttl).abs() > 1e-6 {
             self.dsx_ttl_draft = snap_ttl;
             self.last_synced_dsx_ttl = snap_ttl;
@@ -116,30 +142,70 @@ impl ServicesViewState {
         engine: &EngineHandle,
     ) {
         self.sync_from_snapshot(ui.ctx(), snap);
+        match self.dsx_worker.poll() {
+            WorkerPoll::Ready(DsxAsyncOutcome::Started(Ok(p))) => {
+                self.dsx_status_msg = match lang {
+                    Lang::Ru => format!("DSX UDP слушает 127.0.0.1:{p}"),
+                    Lang::En => format!("DSX UDP listening on 127.0.0.1:{p}"),
+                };
+            }
+            WorkerPoll::Ready(DsxAsyncOutcome::TestSent(Ok(()))) => {
+                self.dsx_status_msg = match lang {
+                    Lang::Ru => "Тестовый пакет DSX отправлен".into(),
+                    Lang::En => "DSX test packet sent".into(),
+                };
+            }
+            WorkerPoll::Ready(DsxAsyncOutcome::Started(Err(e)))
+            | WorkerPoll::Ready(DsxAsyncOutcome::TestSent(Err(e))) => {
+                self.dsx_status_msg = humanize_core_error(lang, &e);
+            }
+            WorkerPoll::Failed(err) => {
+                self.dsx_status_msg = sanitize_ui_message(&err);
+            }
+            WorkerPoll::Idle | WorkerPoll::Running => {}
+        }
+
+        let dsx_busy = self.dsx_worker.is_busy();
+        let display_port = if snap.dsx_running && snap.dsx_bound_port > 0 {
+            snap.dsx_bound_port
+        } else {
+            self.dsx_port
+        };
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            card_frame(palette).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(Tr::DsxTitle.get(lang)).size(14.5).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(
-                            ui,
-                            if snap.dsx_running {
-                                palette.ok.gamma_multiply(0.18)
-                            } else {
-                                palette.bg_elevated
-                            },
-                            if snap.dsx_running {
-                                palette.ok
-                            } else {
-                                palette.text_muted
-                            },
-                            if snap.dsx_running {
-                                "ACTIVE"
-                            } else {
-                                "STOPPED"
-                            },
-                        );
-                    });
+            show_full_width_card(ui, palette, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    // BUG-030: dynamic DSX port in header & button instead of hardcoded `:6969`!
+                    ui.label(
+                        RichText::new(format!(
+                            "{} (127.0.0.1:{display_port})",
+                            Tr::DsxTitle.get(lang)
+                        ))
+                        .size(14.5)
+                        .strong(),
+                    );
+                    pill_badge(
+                        ui,
+                        if snap.dsx_running {
+                            palette.ok.gamma_multiply(0.18)
+                        } else {
+                            palette.bg_elevated
+                        },
+                        if snap.dsx_running {
+                            palette.ok
+                        } else {
+                            palette.text_muted
+                        },
+                        match (snap.dsx_running, lang) {
+                            (true, Lang::Ru) => "АКТИВЕН",
+                            (false, Lang::Ru) => "ОСТАНОВЛЕН",
+                            (true, Lang::En) => "ACTIVE",
+                            (false, Lang::En) => "STOPPED",
+                        },
+                    );
+                    if dsx_busy {
+                        ui.spinner();
+                    }
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -148,42 +214,49 @@ impl ServicesViewState {
                         .labelled_by(port_lbl.id);
                     if !snap.dsx_running {
                         let btn = egui::Button::new(
-                            RichText::new("Start DSX :6969")
-                                .color(palette.text_on_accent)
-                                .strong(),
+                            RichText::new(format!(
+                                "{} :{}",
+                                Tr::StartDsxBtn.get(lang),
+                                self.dsx_port
+                            ))
+                            .color(palette.text_on_accent)
+                            .strong(),
                         )
                         .fill(palette.accent_blue);
-                        if ui.add(btn).clicked() {
-                            match engine.request(|reply| EngineCommand::StartDsx {
-                                port: self.dsx_port,
-                                reply: Some(reply),
-                            }) {
-                                Ok(p) => {
-                                    self.status_msg = format!("DSX UDP listening 127.0.0.1:{p}")
-                                }
-                                Err(e) => self.status_msg = format!("DSX error: {e}"),
-                            }
+                        if ui.add_enabled(!dsx_busy, btn).clicked() {
+                            let port = self.dsx_port;
+                            let eng = engine.clone();
+                            let _ = self.dsx_worker.spawn(ui.ctx(), "ds5-start-dsx", move |_| {
+                                DsxAsyncOutcome::Started(eng.request(|reply| {
+                                    EngineCommand::StartDsx {
+                                        port,
+                                        reply: Some(reply),
+                                    }
+                                }))
+                            });
                         }
-                    } else if ui.button("Stop DSX").clicked() {
+                    } else if ui.button(Tr::StopDsxBtn.get(lang)).clicked() {
                         let _ = engine.send(EngineCommand::StopDsx);
                     }
                     let ttl_lbl = ui.label("TTL (s):");
-                    if ui
+                    let ttl_resp = ui
                         .add(
                             egui::DragValue::new(&mut self.dsx_ttl_draft)
-                                .speed(0.5)
+                                .speed(0.25)
                                 .range(0.0..=3600.0),
                         )
-                        .labelled_by(ttl_lbl.id)
-                        .changed()
-                    {
+                        .labelled_by(ttl_lbl.id);
+                    if ttl_resp.drag_stopped() || (ttl_resp.changed() && !ttl_resp.dragged()) {
+                        let clean_ttl = normalize_dsx_ttl(self.dsx_ttl_draft);
+                        self.dsx_ttl_draft = clean_ttl;
+                        self.last_synced_dsx_ttl = clean_ttl;
                         let _ = engine.send(EngineCommand::SetDsxTtl {
-                            ttl_seconds: self.dsx_ttl_draft,
+                            ttl_seconds: clean_ttl,
                         });
                     }
                 });
                 ui.label(format!(
-                    "RX: {} | Rejected: {} | Firewall Blocked (0xFC-0xFE): {} | Rate-limited: {}",
+                    "RX: {} | Rejected: {} | Firewall (0xFC-0xFE): {} | Rate-limited: {}",
                     snap.dsx_packets_rx,
                     snap.dsx_packets_rejected,
                     snap.dsx_blocked_opcodes,
@@ -192,56 +265,72 @@ impl ServicesViewState {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let dsx_lbl = ui.label("DSX JSON:");
+                    let max_w = (ui.available_width() - 210.0).clamp(130.0, 420.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.dsx_test_json)
-                            .hint_text("DSX JSON payload"),
+                            .desired_width(max_w)
+                            .char_limit(4096),
                     )
                     .labelled_by(dsx_lbl.id);
-                    if ui.small_button("Send Test JSON").clicked() {
-                        match engine.request(|reply| EngineCommand::SendDsxTestPacket {
-                            packet_json: self.dsx_test_json.clone(),
-                            reply: Some(reply),
-                        }) {
-                            Ok(()) => self.status_msg = "DSX test packet sent".into(),
-                            Err(e) => self.status_msg = format!("DSX test error: {e}"),
-                        }
+                    if ui
+                        .add_enabled(
+                            !dsx_busy,
+                            egui::Button::new(Tr::SendTestJsonBtn.get(lang)).small(),
+                        )
+                        .clicked()
+                    {
+                        let payload = self.dsx_test_json.clone();
+                        let eng = engine.clone();
+                        let _ = self.dsx_worker.spawn(ui.ctx(), "ds5-dsx-test", move |_| {
+                            DsxAsyncOutcome::TestSent(eng.request(|reply| {
+                                EngineCommand::SendDsxTestPacket {
+                                    packet_json: payload,
+                                    reply: Some(reply),
+                                }
+                            }))
+                        });
                     }
                 });
             });
 
             ui.add_space(8.0);
-            card_frame(palette).show(ui, |ui| {
-                ui.horizontal(|ui| {
+            show_full_width_card(ui, palette, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(Tr::WiretapTitle.get(lang))
                             .size(14.0)
                             .strong(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            let _ = engine.send(EngineCommand::ClearWiretap);
-                        }
-                    });
+                    if ui.small_button(Tr::ClearBtn.get(lang)).clicked() {
+                        let _ = engine.send(EngineCommand::ClearWiretap);
+                    }
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("wiretap_scroll")
                     .max_height(260.0)
                     .show(ui, |ui| {
                         for entry in snap.wiretap.iter().rev() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "#{} [{}] {} — {}",
-                                    entry.seq, entry.channel, entry.summary, entry.detail
-                                ))
-                                .monospace()
-                                .size(10.5),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "#{} [{}] {} — {}",
+                                        entry.seq,
+                                        sanitize_ui_message(&entry.channel),
+                                        sanitize_ui_message(&entry.summary),
+                                        sanitize_ui_message(&entry.detail)
+                                    ))
+                                    .monospace()
+                                    .size(10.5),
+                                )
+                                .wrap(),
                             );
                         }
                     });
             });
 
-            if !self.status_msg.is_empty() {
-                ui.colored_label(palette.accent_cyan, &self.status_msg);
+            if !self.dsx_status_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.colored_label(palette.accent_cyan, &self.dsx_status_msg);
             }
         });
     }
@@ -256,42 +345,44 @@ impl ServicesViewState {
         overlay: &OverlayServerHandle,
     ) {
         self.sync_from_snapshot(ui.ctx(), snap);
-        if let Some(ref rx) = self.overlay_job_rx
-            && let Ok(msg) = rx.try_recv()
-        {
-            self.status_msg = msg;
-            self.overlay_job_rx = None;
+        match self.overlay_worker.poll() {
+            WorkerPoll::Ready(msg) | WorkerPoll::Failed(msg) => {
+                self.overlay_status_msg = sanitize_ui_message(&msg);
+            }
+            WorkerPoll::Idle | WorkerPoll::Running => {}
         }
-        let ov_busy = self.overlay_job_rx.is_some();
+        let ov_busy = self.overlay_worker.is_busy();
         egui::ScrollArea::vertical().show(ui, |ui| {
             let ov_st = overlay.status();
-            card_frame(palette).show(ui, |ui| {
-                ui.horizontal(|ui| {
+            show_full_width_card(ui, palette, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(Tr::ObsOverlayTitle.get(lang))
                             .size(14.5)
                             .strong(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(
-                            ui,
-                            if ov_st.running {
-                                palette.ok.gamma_multiply(0.18)
-                            } else {
-                                palette.bg_elevated
-                            },
-                            if ov_st.running {
-                                palette.ok
-                            } else {
-                                palette.text_muted
-                            },
-                            if ov_st.running {
-                                "LISTENING"
-                            } else {
-                                "OFF (0 SOCKETS)"
-                            },
-                        );
-                    });
+                    pill_badge(
+                        ui,
+                        if ov_st.running {
+                            palette.ok.gamma_multiply(0.18)
+                        } else {
+                            palette.bg_elevated
+                        },
+                        if ov_st.running {
+                            palette.ok
+                        } else {
+                            palette.text_muted
+                        },
+                        match (ov_st.running, lang) {
+                            (true, Lang::Ru) => "СЛУШАЕТ",
+                            (false, Lang::Ru) => "ВЫКЛ (0 СОКЕТОВ)",
+                            (true, Lang::En) => "LISTENING",
+                            (false, Lang::En) => "OFF (0 SOCKETS)",
+                        },
+                    );
+                    if ov_busy {
+                        ui.spinner();
+                    }
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -304,20 +395,17 @@ impl ServicesViewState {
                             .clicked()
                         {
                             let ov = overlay.clone();
-                            let ctx_bg = ui.ctx().clone();
-                            let (tx, rx) = mpsc::channel();
-                            self.status_msg = "Stopping OBS overlay...".into();
-                            if thread::Builder::new()
-                                .name("ds5-ov-stop".to_string())
-                                .spawn(move || {
-                                    ov.stop();
-                                    let _ = tx.send("OBS overlay stopped (0 open sockets)".into());
-                                    ctx_bg.request_repaint();
-                                })
-                                .is_ok()
-                            {
-                                self.overlay_job_rx = Some(rx);
-                            }
+                            self.overlay_status_msg = match lang {
+                                Lang::Ru => "Остановка OBS-оверлея...".into(),
+                                Lang::En => "Stopping OBS overlay...".into(),
+                            };
+                            let _ = self.overlay_worker.spawn(ui.ctx(), "ds5-ov-stop", move |_| {
+                                ov.stop();
+                                match lang {
+                                    Lang::Ru => "OBS-оверлей остановлен (0 открытых сокетов)".into(),
+                                    Lang::En => "OBS overlay stopped (0 open sockets)".into(),
+                                }
+                            });
                         }
                     } else {
                         let btn = egui::Button::new(
@@ -330,39 +418,47 @@ impl ServicesViewState {
                             let ov = overlay.clone();
                             let eng = engine.clone();
                             let port = self.overlay_port;
-                            let ctx_bg = ui.ctx().clone();
-                            let (tx, rx) = mpsc::channel();
-                            self.status_msg = format!("Starting OBS overlay on 127.0.0.1:{port}...");
-                            if thread::Builder::new()
-                                .name("ds5-ov-start".to_string())
-                                .spawn(move || {
-                                    let msg = match ov.start(port, eng) {
-                                        Ok(p) => format!("OBS overlay active at 127.0.0.1:{p}"),
-                                        Err(e) => format!("Overlay error: {e}"),
-                                    };
-                                    let _ = tx.send(msg);
-                                    ctx_bg.request_repaint();
-                                })
-                                .is_ok()
-                            {
-                                self.overlay_job_rx = Some(rx);
-                            }
+                            self.overlay_status_msg = format!("127.0.0.1:{port}...");
+                            let _ =
+                                self.overlay_worker
+                                    .spawn(ui.ctx(), "ds5-ov-start", move |_| {
+                                        match ov.start(port, eng) {
+                                            Ok(p) => match lang {
+                                                Lang::Ru => {
+                                                    format!("OBS-оверлей активен на 127.0.0.1:{p}")
+                                                }
+                                                Lang::En => {
+                                                    format!("OBS overlay active at 127.0.0.1:{p}")
+                                                }
+                                            },
+                                            Err(e) => humanize_overlay_error(lang, &e),
+                                        }
+                                    });
                         }
                     }
                 });
 
                 ui.add_space(6.0);
-                // BUG-031: Validated OBS URL builder with `?show=<sections>,pad` and `?show_exe=1`
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Theme:");
+                    ui.label(match lang {
+                        Lang::Ru => "Тема:",
+                        Lang::En => "Theme:",
+                    });
                     for &t in VALID_OVERLAY_THEMES {
-                        ui.selectable_value(&mut self.overlay_theme, t.to_string(), t);
+                        if segment_btn(ui, palette, self.overlay_theme == t, t).clicked() {
+                            self.overlay_theme = t.to_string();
+                        }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Layout:");
+                    ui.label(match lang {
+                        Lang::Ru => "Макет:",
+                        Lang::En => "Layout:",
+                    });
                     for &l in VALID_OVERLAY_LAYOUTS {
-                        ui.selectable_value(&mut self.overlay_layout, l.to_string(), l);
+                        if segment_btn(ui, palette, self.overlay_layout == l, l).clicked() {
+                            self.overlay_layout = l.to_string();
+                        }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -390,119 +486,222 @@ impl ServicesViewState {
                 if self.show_pad {
                     sections.push("pad");
                 }
-                let eff_port = if ov_st.running {
-                    ov_st.port
+
+                // BUG-030 / QW-UI-02: Never silently pass `None` when the user unchecked all sections!
+                // And wrap the full OBS URL inside a full-width column so narrow viewports never overflow.
+                if sections.is_empty() {
+                    ui.colored_label(
+                        palette.warn,
+                        Tr::OverlaySelectAtLeastOneSection.get(lang),
+                    );
                 } else {
-                    self.overlay_port
-                };
-                let url_res = build_overlay_url(
-                    eff_port,
-                    &self.overlay_theme,
-                    &self.overlay_layout,
-                    lang.code(),
-                    if sections.is_empty() {
-                        None
+                    let eff_port = if ov_st.running && ov_st.port > 0 {
+                        ov_st.port
                     } else {
-                        Some(&sections)
-                    },
-                    self.show_exe,
-                );
-                match url_res {
-                    Ok(url) => {
-                        inner_frame(palette).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&url).monospace().size(11.0));
+                        self.overlay_port
+                    };
+                    match build_overlay_url(
+                        eff_port,
+                        &self.overlay_theme,
+                        &self.overlay_layout,
+                        lang.code(),
+                        Some(sections.as_slice()),
+                        self.show_exe,
+                    ) {
+                        Ok(url) => {
+                            inner_frame(palette).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(RichText::new(&url).monospace().size(11.0))
+                                        .wrap(),
+                                );
                                 if ui.small_button(Tr::CopyOverlayUrl.get(lang)).clicked() {
                                     ui.ctx().copy_text(url.clone());
-                                    self.status_msg = "OBS overlay URL copied".into();
+                                    self.overlay_status_msg = match lang {
+                                        Lang::Ru => "URL для OBS скопирован".into(),
+                                        Lang::En => "OBS overlay URL copied".into(),
+                                    };
                                 }
                             });
-                        });
-                    }
-                    Err(e) => {
-                        ui.colored_label(palette.danger, format!("URL validation error: {e}"));
+                        }
+                        Err(e) => {
+                            ui.colored_label(palette.danger, humanize_overlay_error(lang, &e));
+                        }
                     }
                 }
             });
 
             ui.add_space(8.0);
-            card_frame(palette).show(ui, |ui| {
-                ui.label(
-                    RichText::new(Tr::BuyersGuideTitle.get(lang))
-                        .size(14.5)
-                        .strong(),
-                );
-                ui.add_space(4.0);
-                let guide_items: [(&str, &str); 3] = match lang {
-                    Lang::Ru => [
-                        (
-                            "USB-C напрямую (максимальное качество)",
-                            "Полная 4-кан. WASAPI VCM аудио-хаптика + 1000 Гц HID + авто-уступка нативным портам Sony.",
-                        ),
-                        (
-                            "Bluetooth 5.x + BT 0x32 хаптика",
-                            "Беспроводные адаптивные курки + 3000 Гц BT 0x32 TLV хаптика + 800 Гц гироскоп.",
-                        ),
-                        (
-                            "DS5Dongle (RP2040/ESP32 — только чтение)",
-                            "Беспроводной USB-мост DualSense. DS5SenseLink определяет DS5Dongle строго Read-Only и НИКОГДА не прошивает EEPROM/NVS.",
-                        ),
-                    ],
-                    Lang::En => [
-                        (
-                            "USB-C Direct (Best Quality)",
-                            "Full 4-ch WASAPI VCM Audio-to-Haptics + 1000 Hz HID + native Sony PC ports auto-yield.",
-                        ),
-                        (
-                            "Bluetooth 5.x + BT 0x32 Haptics",
-                            "Wireless adaptive triggers + 3000 Hz BT 0x32 TLV audio-haptics + 800 Hz ACL motion.",
-                        ),
-                        (
-                            "DS5Dongle (RP2040/ESP32 — Strictly Read-Only)",
-                            "Wireless USB-class DualSense bridge. DS5SenseLink detects DS5Dongle read-only and NEVER flashes EEPROM/NVS.",
-                        ),
-                    ],
-                };
-                for (title, body) in guide_items {
-                    inner_frame(palette).show(ui, |ui| {
-                        ui.strong(title);
-                        ui.label(RichText::new(body).color(palette.text_muted).size(11.5));
-                    });
-                    ui.add_space(4.0);
-                }
+            self.draw_buyers_and_dongle_guide(ui, palette, lang, snap);
 
-                ui.separator();
-                let ser_lbl = ui.label(RichText::new(match lang {
-                    Lang::Ru => "Определение ревизии платы BDM по серийному номеру (Read-Only):",
-                    Lang::En => "Board Revision (BDM-010..060) Serial Lookup (Read-Only):",
-                }).strong());
+            if !self.overlay_status_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.colored_label(palette.accent_cyan, &self.overlay_status_msg);
+            }
+        });
+    }
+
+    fn draw_buyers_and_dongle_guide(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        snap: &EngineSnapshot,
+    ) {
+        show_full_width_card(ui, palette, |ui| {
+            ui.label(
+                RichText::new(Tr::BuyersGuideTitle.get(lang))
+                    .size(14.5)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+
+            // QW-FEAT-04: Live read-only DS5Dongle telemetry + 6 localized conflict warnings + Pico 2 W BOOTSEL guidance
+            inner_frame(palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.guide_serial_input)
-                            .hint_text("e.g. F423... (2nd digit = BDM rev)"),
-                    )
-                    .labelled_by(ser_lbl.id);
-                    if let Some(summary) = lookup_bdm_from_serial(&self.guide_serial_input) {
+                    ui.strong(Tr::Ds5DongleTitle.get(lang));
+                    if snap.ds5_dongle.detected {
+                        let fw = if snap.ds5_dongle.firmware_version.is_empty() {
+                            "RO".to_string()
+                        } else {
+                            format!("v{}", sanitize_ui_message(&snap.ds5_dongle.firmware_version))
+                        };
+                        pill_badge(ui, palette.ok.gamma_multiply(0.18), palette.ok, &fw);
+                        if let Some(rssi) = snap.ds5_dongle.rssi_dbm {
+                            pill_badge(
+                                ui,
+                                palette.bg_card,
+                                palette.accent_cyan,
+                                &format!("RSSI {rssi} dBm"),
+                            );
+                        }
+                    } else {
                         pill_badge(
                             ui,
-                            palette.accent_blue.gamma_multiply(0.18),
-                            palette.accent_cyan,
-                            &summary,
+                            palette.bg_card,
+                            palette.text_muted,
+                            match lang {
+                                Lang::Ru => "Не подключён (0xF7/0xF8/0xF9 RO)",
+                                Lang::En => "Not detected (0xF7/0xF8/0xF9 RO)",
+                            },
                         );
                     }
                 });
+                for code in &snap.ds5_dongle.warnings {
+                    ui.colored_label(
+                        palette.warn,
+                        format!("• {}", localize_dongle_warning(lang, code)),
+                    );
+                }
+                ui.label(
+                    RichText::new(match lang {
+                        Lang::Ru => {
+                            "Pico 2 W / RP2350 & RP2040 BOOTSEL: для обновления прошивки зажмите кнопку BOOTSEL при подключении USB и скопируйте официальный .uf2 на диск RPI-RP2 / RP2350. DS5SenseLink читает только отчёты 0xF7/0xF8/0xF9 и НИКОГДА не отправляет команды записи флеш-памяти (0xF6/0xFA/0xFB)."
+                        }
+                        Lang::En => {
+                            "Pico 2 W / RP2350 & RP2040 BOOTSEL: to update dongle firmware, hold BOOTSEL while plugging in USB and copy the official .uf2 onto the RPI-RP2 / RP2350 drive. DS5SenseLink reads 0xF7/0xF8/0xF9 strictly read-only and NEVER sends flash-write reports (0xF6/0xFA/0xFB)."
+                        }
+                    })
+                    .color(palette.text_muted)
+                    .size(11.0),
+                );
             });
+            ui.add_space(4.0);
 
-            if !self.status_msg.is_empty() {
-                ui.colored_label(palette.accent_cyan, &self.status_msg);
+            let guide_items: [(&str, &str); 2] = match lang {
+                Lang::Ru => [
+                    (
+                        "USB-C напрямую (максимальное качество — кабель с линиями данных USB 2.0+)",
+                        "Полная 4-кан. WASAPI VCM аудио-хаптика + 1000 Гц HID + авто-уступка нативным портам Sony. Зарядные кабели без линий данных не создают аудиоустройство DualSense.",
+                    ),
+                    (
+                        "Bluetooth 5.x + BT 0x32 хаптика",
+                        "Беспроводные адаптивные курки + 3000 Гц BT 0x32 TLV хаптика + 800 Гц гироскоп.",
+                    ),
+                ],
+                Lang::En => [
+                    (
+                        "USB-C Direct (Best Quality — data-capable USB-C cable required)",
+                        "Full 4-ch WASAPI VCM Audio-to-Haptics + 1000 Hz HID + native Sony PC ports auto-yield. Charge-only USB cables omit the DualSense WASAPI audio endpoint.",
+                    ),
+                    (
+                        "Bluetooth 5.x + BT 0x32 Haptics",
+                        "Wireless adaptive triggers + 3000 Hz BT 0x32 TLV audio-haptics + 800 Hz ACL motion.",
+                    ),
+                ],
+            };
+            for (title, body) in guide_items {
+                inner_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.strong(title);
+                    ui.add(
+                        egui::Label::new(RichText::new(body).color(palette.text_muted).size(11.5))
+                            .wrap(),
+                    );
+                });
+                ui.add_space(4.0);
             }
+
+            ui.separator();
+            let ser_lbl = ui.label(
+                RichText::new(match lang {
+                    Lang::Ru => "Определение ревизии платы BDM по серийному номеру (Read-Only):",
+                    Lang::En => "Board Revision (BDM-010..060) Serial Lookup (Read-Only):",
+                })
+                .strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.guide_serial_input)
+                        .desired_width(210.0)
+                        .char_limit(24)
+                        .hint_text("e.g. G223001A123456789"),
+                )
+                .labelled_by(ser_lbl.id);
+                if let Some((ok, summary)) = lookup_bdm_from_serial(&self.guide_serial_input, lang)
+                {
+                    let fg = if ok {
+                        palette.accent_cyan
+                    } else {
+                        palette.warn
+                    };
+                    pill_badge(ui, fg.gamma_multiply(0.18), fg, &summary);
+                }
+            });
         });
     }
 }
 
-fn lookup_bdm_from_serial(serial: &str) -> Option<String> {
-    let trimmed = serial.trim();
-    let second = trimmed.chars().nth(1)?;
+/// BUG-030: Strict Sony DualSense 17-char (tolerating 11..=20 alphanumeric) serial lookup
+/// so arbitrary 2-character typos like `"a1"` are never misclassified as BDM-010!
+fn lookup_bdm_from_serial(serial: &str, lang: Lang) -> Option<(bool, String)> {
+    let cleaned: String = serial
+        .trim()
+        .chars()
+        .filter(|c| *c != '-' && *c != ' ')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() < 11
+        || cleaned.len() > 20
+        || !cleaned.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Some((
+            false,
+            match lang {
+                Lang::Ru => "Введите полный серийный номер DualSense (17 символов на задней панели)".into(),
+                Lang::En => "Enter full DualSense serial number (11-20 alphanumeric chars)".into(),
+            },
+        ));
+    }
+    let mut chars = cleaned.chars();
+    let first = chars.next()?;
+    let second = chars.next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
     let hw_code: u32 = match second {
         '1' => 0x03,
         '2' => 0x04,
@@ -510,11 +709,19 @@ fn lookup_bdm_from_serial(serial: &str) -> Option<String> {
         '4' => 0x06,
         '5' => 0x07,
         '6' => 0x09,
-        _ => return Some("Unknown serial prefix (expected 2nd char 1..6)".into()),
+        _ => {
+            return Some((
+                false,
+                match lang {
+                    Lang::Ru => "Неизвестный код ревизии (2-й символ должен быть 1..6)".into(),
+                    Lang::En => "Unknown revision digit (expected 2nd char 1..6)".into(),
+                },
+            ));
+        }
     };
     let info = decode_board_revision(hw_code << 8, DUALSENSE_PID, 0x0402);
-    Some(format!(
-        "{} · LED: {:?}",
-        info.bdm_revision, info.player_led_layout
+    Some((
+        true,
+        format!("{} · LED: {:?}", info.bdm_revision, info.player_led_layout),
     ))
 }

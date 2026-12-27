@@ -9,7 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use ds5_gui::{
-    Lang, RendererChoice, StudioApp, StudioLaunchConfig, StudioTab, StudioTheme, UiMode,
+    GuiEnv, Lang, RendererChoice, StudioApp, StudioLaunchConfig, StudioTab, StudioTheme, UiMode,
     configure_cyrillic_fonts,
 };
 
@@ -69,9 +69,17 @@ fn image_luma_stats(rgba: &[u8]) -> (f64, f64) {
 
 #[test]
 fn kittest_headless_views_and_zero_missing_glyphs() -> TestResult {
-    let (_tmp, mut runtime, launch) = make_test_runtime()?;
+    let (tmp, mut runtime, launch) = make_test_runtime()?;
     let init_ctx = egui::Context::default();
-    let app = StudioApp::new_for_context(&init_ctx, launch, None);
+    let app = StudioApp::new_with_env(
+        &init_ctx,
+        launch,
+        None,
+        GuiEnv {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..GuiEnv::default()
+        },
+    );
 
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 800.0))
@@ -173,9 +181,17 @@ fn kittest_wgpu_render_all_views_and_optional_screenshot_dump() -> TestResult {
         std::fs::create_dir_all(dir)?;
     }
 
-    let (_tmp, mut runtime, launch) = make_test_runtime()?;
+    let (tmp, mut runtime, launch) = make_test_runtime()?;
     let init_ctx = egui::Context::default();
-    let app = StudioApp::new_for_context(&init_ctx, launch, None);
+    let app = StudioApp::new_with_env(
+        &init_ctx,
+        launch,
+        None,
+        GuiEnv {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..GuiEnv::default()
+        },
+    );
 
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 800.0))
@@ -317,9 +333,17 @@ fn kittest_wgpu_render_all_views_and_optional_screenshot_dump() -> TestResult {
     }
 
     // 150% DPI scaling check (1280x800 logical -> 1920x1200 physical)
-    let (_tmp2, mut runtime2, launch2) = make_test_runtime()?;
+    let (tmp2, mut runtime2, launch2) = make_test_runtime()?;
     let init_ctx2 = egui::Context::default();
-    let app2 = StudioApp::new_for_context(&init_ctx2, launch2, None);
+    let app2 = StudioApp::new_with_env(
+        &init_ctx2,
+        launch2,
+        None,
+        GuiEnv {
+            data_dir: Some(tmp2.path().to_path_buf()),
+            ..GuiEnv::default()
+        },
+    );
     let mut harness_150 = Harness::builder()
         .with_size(egui::vec2(1280.0, 800.0))
         .with_pixels_per_point(1.5)
@@ -393,10 +417,14 @@ fn kittest_interactive_controls_shortcuts_and_modals_boost_gui_coverage() -> Tes
         zip_picker: Some(Arc::new(move || Some(zip_clone.clone()))),
     };
     let init_ctx = egui::Context::default();
-    let app = StudioApp::new_for_context(
+    let app = StudioApp::new_with_env(
         &init_ctx,
         launch,
         Some("Fallback renderer active: WARP software GPU".into()),
+        GuiEnv {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..GuiEnv::default()
+        },
     );
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 800.0))
@@ -416,33 +444,35 @@ fn kittest_interactive_controls_shortcuts_and_modals_boost_gui_coverage() -> Tes
         harness.run_steps(2);
     }
 
-    // 1b. Click interactive Simple Mode controls & Licenses modal (exercises real button handlers & modal rendering)
+    // 1b. Open & dismiss focus-trapped Licenses modal, then click interactive Simple Mode controls
+    //     with strict non-vacuous selector checks (TEST-013: zero silent no-op selectors!)
+    let lic_btn = harness
+        .query_by_label("Licenses")
+        .ok_or("Licenses button missing")?;
+    lic_btn.click();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+
     for label in [
-        "Licenses",
-        "Shooter",
+        "FPS Shooter",
         "Racing",
         "Story",
         "Eco",
         "Weapon",
         "Bow",
         "ABS",
-        "Rain",
+        "Rain VCM",
         "Stop",
-        "Copy code",
-        "Paste code",
-        "Select .zip",
+        "Copy Code",
+        "Paste Code",
     ] {
-        let clicked = {
-            if let Some(node) = harness.query_all_by_label_contains(label).next() {
-                node.click();
-                true
-            } else {
-                false
-            }
-        };
-        if clicked {
-            harness.run_steps(2);
-        }
+        let node = harness
+            .query_all_by_label_contains(label)
+            .next()
+            .ok_or_else(|| format!("Simple Mode control '{label}' did not match"))?;
+        node.click();
+        harness.run_steps(2);
     }
 
     // 2. Trigger Shift+Escape Panic Reset shortcut & Pro Alt+1..9 tab navigation shortcuts
@@ -489,46 +519,40 @@ fn kittest_interactive_controls_shortcuts_and_modals_boost_gui_coverage() -> Tes
             .configure_view(&ctx, StudioTheme::Ps5Light, Lang::En, UiMode::Pro, tab);
         harness.run_steps(2);
         if tab == StudioTab::Triggers {
-            for lbl in ["Apply", "Disarm", "Start Recording", "Reset"] {
-                let hit = {
-                    if let Some(n) = harness.query_all_by_label_contains(lbl).next() {
-                        n.click();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if hit {
-                    harness.run_steps(1);
-                }
+            for lbl in ["Apply L2", "Disarm Both (0x05)", "Record", "0"] {
+                let n = harness
+                    .query_by_label(lbl)
+                    .ok_or_else(|| format!("Triggers control '{lbl}' did not match"))?;
+                n.click();
+                harness.run_steps(1);
             }
         } else if tab == StudioTab::ModHub {
-            for lbl in ["Validate", "Select .zip", "Install ZIP"] {
-                let hit = {
-                    if let Some(n) = harness.query_all_by_label_contains(lbl).next() {
-                        n.click();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if hit {
-                    harness.run_steps(1);
-                }
+            for lbl in ["Validate", "Choose .zip File", "Install ZIP"] {
+                let n = harness
+                    .query_by_label(lbl)
+                    .ok_or_else(|| format!("ModHub control '{lbl}' did not match"))?;
+                n.click();
+                harness.run_steps(2);
             }
         } else if tab == StudioTab::DoctorHealth {
-            for lbl in ["Run diagnostics", "Export JSON", "Export Markdown"] {
-                let hit = {
-                    if let Some(n) = harness.query_all_by_label_contains(lbl).next() {
-                        n.click();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if hit {
-                    harness.run_steps(1);
-                }
+            // Wait deterministically for initial Doctor scan to finish so Copy buttons are enabled (BUG-030)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while harness.query_by_label("Re-run Checks").is_none()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                harness.run_steps(1);
+            }
+            for lbl in [
+                "Copy JSON (Zero-PII)",
+                "Copy Markdown (Zero-PII)",
+                "Re-run Checks",
+            ] {
+                let n = harness
+                    .query_by_label(lbl)
+                    .ok_or_else(|| format!("DoctorHealth control '{lbl}' did not match"))?;
+                n.click();
+                harness.run_steps(1);
             }
         }
     }
