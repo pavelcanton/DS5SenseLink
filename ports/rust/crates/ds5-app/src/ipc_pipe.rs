@@ -1,16 +1,18 @@
 //! Current-user SID DACL Windows Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`) for sub-ms `ctl`
-//! remote control and second-instance `ShowWindow` handoff.
+//! remote control and second-instance `ShowWindow` handoff (`ARCH-002`, `CONCURRENCY-013`,
+//! `HW-009`, `PROTO-026`, `SEC-024`, `TEST-001`, `TEST-012`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ds5_audio::LiveSinkMode;
+use ds5_core::automation::YieldReason;
 use ds5_core::{BackupImportMode, EasyPresetId, EngineCommand, EngineHandle, PadSlotId};
 use ds5_doctor::{
-    DiagnosticOptions, Win32ProcessWindowProbe, export_json as export_doctor_json,
-    run_diagnostics_with_options,
+    DiagnosticOptions, RuntimeDiagnosticContext, Win32ProcessWindowProbe,
+    export_json as export_doctor_json, run_diagnostics_with_runtime,
 };
 use ds5_overlay::{OverlayServerHandle, build_overlay_url};
 use ds5_protocol::triggers::{TriggerSide, trigger_preset};
@@ -20,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
+/// Raised bounded IPC frame ceiling (`16 MiB`) so valid `<= 512 KiB`..`16 MiB` `ConfigBackup`
+/// JSON exports and imports round-trip cleanly without double-copying or pipe drops (`PROTO-026`).
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PIPE_SUFFIX_LEN: usize = 48;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -38,7 +43,7 @@ pub struct IpcResponse {
 }
 
 impl IpcResponse {
-    fn ok_val(message: impl Into<String>, data: Value) -> Self {
+    pub fn ok_val(message: impl Into<String>, data: Value) -> Self {
         Self {
             ok: true,
             message: message.into(),
@@ -46,7 +51,7 @@ impl IpcResponse {
         }
     }
 
-    fn err(message: impl Into<String>) -> Self {
+    pub fn err(message: impl Into<String>) -> Self {
         Self {
             ok: false,
             message: scrub_pii(&message.into()),
@@ -55,7 +60,31 @@ impl IpcResponse {
     }
 }
 
-/// Returns the deterministic user-SID hash used for both Named Pipe & SingleInstanceMutex.
+/// Deferred post-reply action executed by the Named Pipe server loop ONLY AFTER the client
+/// response frame has been transmitted and boundedly drained (`CONCURRENCY-013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcPostReplyAction {
+    None,
+    InitiateShutdown,
+}
+
+/// Context passed into `dispatch_ipc_request` (narrow parameter object — `ARCH-002`).
+pub struct IpcDispatchContext<'a> {
+    pub engine: &'a EngineHandle,
+    pub overlay: &'a OverlayServerHandle,
+    pub show_request: &'a Arc<AtomicBool>,
+    pub wakeup: Option<&'a Arc<(Mutex<()>, Condvar)>>,
+    pub headless: bool,
+}
+
+fn notify_wakeup(wakeup: Option<&Arc<(Mutex<()>, Condvar)>>) {
+    if let Some(pair) = wakeup {
+        let _g = pair.0.lock().unwrap_or_else(|p| p.into_inner());
+        pair.1.notify_all();
+    }
+}
+
+/// Returns the deterministic user-SID hash used for both Named Pipe & `SingleInstanceGuard`.
 pub fn current_user_sid_and_hash() -> (Option<String>, String) {
     #[cfg(windows)]
     {
@@ -83,19 +112,60 @@ pub fn current_user_sid_and_hash() -> (Option<String>, String) {
     (None, hex)
 }
 
-pub fn default_pipe_path(custom_suffix: Option<&str>) -> String {
-    if let Some(raw) = custom_suffix {
-        let s = raw.trim();
-        if !s.is_empty()
-            && s.len() <= 48
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return format!(r"\\.\pipe\DS5SenseLink_ctl_{s}");
+/// Strictly validates an explicit `--pipe-name` suffix (`SEC-024`):
+/// rejects empty strings, `> 48` chars, path traversal/backslashes, NULs, and non-ASCII characters.
+pub fn validate_pipe_suffix(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() || raw.len() > MAX_PIPE_SUFFIX_LEN {
+        return Err("invalid --pipe-name length (expected 1..=48 ASCII chars)".into());
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "invalid --pipe-name characters (only ASCII alphanumeric, '_', and '-' allowed)"
+                .into(),
+        );
+    }
+    Ok(raw)
+}
+
+/// Resolves the Named Pipe path and corresponding per-user session mutex key (`SEC-024`).
+/// Never falls back silently to the production pipe when an invalid `--pipe-name` is supplied,
+/// and scopes custom pipe names with the current user's SID hash (`{hash}_{suffix}`).
+pub fn resolve_pipe_and_mutex_for_sid_hash(
+    sid_hash: &str,
+    custom_suffix: Option<&str>,
+) -> Result<(String, String), String> {
+    match custom_suffix {
+        None => Ok((
+            format!(r"\\.\pipe\DS5SenseLink_ctl_{sid_hash}"),
+            sid_hash.to_string(),
+        )),
+        Some(raw) => {
+            let clean = validate_pipe_suffix(raw)?;
+            let scoped_key = format!("{sid_hash}_{clean}");
+            Ok((
+                format!(r"\\.\pipe\DS5SenseLink_ctl_{scoped_key}"),
+                scoped_key,
+            ))
         }
     }
+}
+
+pub fn resolve_pipe_path(custom_suffix: Option<&str>) -> Result<String, String> {
     let (_, hash) = current_user_sid_and_hash();
-    format!(r"\\.\pipe\DS5SenseLink_ctl_{hash}")
+    resolve_pipe_and_mutex_for_sid_hash(&hash, custom_suffix).map(|(p, _)| p)
+}
+
+pub struct NamedPipeServerConfig {
+    pub pipe_path: String,
+    pub engine: EngineHandle,
+    pub overlay: OverlayServerHandle,
+    pub show_request: Arc<AtomicBool>,
+    pub shutdown_request: Arc<AtomicBool>,
+    pub wakeup: Option<Arc<(Mutex<()>, Condvar)>>,
+    pub headless: bool,
 }
 
 pub struct NamedPipeServer {
@@ -106,13 +176,16 @@ pub struct NamedPipeServer {
 }
 
 impl NamedPipeServer {
-    pub fn start(
-        pipe_path: String,
-        engine: EngineHandle,
-        overlay: OverlayServerHandle,
-        show_request: Arc<AtomicBool>,
-        shutdown_request: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
+    pub fn start(cfg: NamedPipeServerConfig) -> Result<Self, String> {
+        let NamedPipeServerConfig {
+            pipe_path,
+            engine,
+            overlay,
+            show_request,
+            shutdown_request,
+            wakeup,
+            headless,
+        } = cfg;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let (sid_opt, _) = current_user_sid_and_hash();
@@ -134,9 +207,32 @@ impl NamedPipeServer {
             .name("ds5-ipc-pipe".to_string())
             .spawn(move || {
                 #[cfg(windows)]
-                win32_pipe::serve_pipe_loop(pipe_handle, stop_bg, stop_event_bg, move |req| {
-                    dispatch_ipc_request(req, &engine, &overlay, &show_request, &shutdown_request)
-                });
+                win32_pipe::serve_pipe_loop(
+                    pipe_handle,
+                    stop_bg,
+                    stop_event_bg,
+                    |req| {
+                        let ctx = IpcDispatchContext {
+                            engine: &engine,
+                            overlay: &overlay,
+                            show_request: &show_request,
+                            wakeup: wakeup.as_ref(),
+                            headless,
+                        };
+                        dispatch_ipc_request(req, &ctx)
+                    },
+                    || {
+                        // CONCURRENCY-013: perform shutdown teardown AFTER the client has received
+                        // and read the `stop` acknowledgement frame!
+                        let _ = engine.query(|reply| EngineCommand::DisarmTriggers {
+                            reply: Some(reply),
+                        });
+                        shutdown_request.store(true, Ordering::SeqCst);
+                        notify_wakeup(wakeup.as_ref());
+                        overlay.stop();
+                        engine.shutdown();
+                    },
+                );
                 #[cfg(not(windows))]
                 {
                     let _ = (
@@ -147,6 +243,8 @@ impl NamedPipeServer {
                         overlay,
                         show_request,
                         shutdown_request,
+                        wakeup,
+                        headless,
                     );
                 }
             })
@@ -192,430 +290,35 @@ pub fn send_pipe_request(
     }
 }
 
-fn dispatch_ipc_request(
-    req: IpcRequest,
-    engine: &EngineHandle,
-    overlay: &OverlayServerHandle,
-    show_request: &Arc<AtomicBool>,
-    shutdown_request: &Arc<AtomicBool>,
-) -> IpcResponse {
-    match req.op.as_str() {
-        "ping" => IpcResponse::ok_val("pong", json!({"pong": true})),
-        "show" => {
-            show_request.store(true, Ordering::Release);
-            IpcResponse::ok_val("Studio window focused", json!({"shown": true}))
-        }
-        "status" => {
-            let snap = engine.snapshot();
-            let ov = overlay.status();
-            IpcResponse::ok_val(
-                format!(
-                    "Running={} Connected={} Mode={} Battery={}% Profile={} Overlay={}",
-                    snap.running,
-                    snap.connected,
-                    snap.device.connection_mode.as_str(),
-                    snap.input.battery_percent,
-                    snap.selected_profile_id,
-                    ov.running
-                ),
-                json!({
-                    "running": snap.running,
-                    "connected": snap.connected,
-                    "mode": snap.device.connection_mode.as_str(),
-                    "product_name": snap.device.product_name,
-                    "battery_percent": snap.input.battery_percent,
-                    "selected_profile_id": snap.selected_profile_id,
-                    "active_source": snap.active_source.as_str(),
-                    "active_label": snap.active_label,
-                    "paused": snap.yield_state.paused,
-                    "haptics_running": snap.haptics_status.running,
-                    "dsu_running": snap.dsu_running,
-                    "dsx_running": snap.dsx_running,
-                    "overlay_running": ov.running,
-                    "overlay_port": ov.port,
-                    "tx_count": snap.tx_count,
-                }),
-            )
-        }
-        "battery" => {
-            let snap = engine.snapshot();
-            IpcResponse::ok_val(
-                format!(
-                    "{}% ({:?})",
-                    snap.input.battery_percent, snap.input.battery_status
-                ),
-                json!({
-                    "battery_percent": snap.input.battery_percent,
-                    "battery_status": format!("{:?}", snap.input.battery_status).to_ascii_lowercase(),
-                    "usb_power": snap.input.usb_power,
-                }),
-            )
-        }
-        "profile_list" => {
-            let snap = engine.snapshot();
-            IpcResponse::ok_val(
-                snap.profile_ids.join(", "),
-                json!({ "profiles": snap.profile_ids, "selected": snap.selected_profile_id }),
-            )
-        }
-        "profile_select" => {
-            let id = req.args.get("id").and_then(Value::as_str).unwrap_or("");
-            match engine.request(|reply| EngineCommand::SelectProfile {
-                profile_id: id.into(),
-                reply: Some(reply),
-            }) {
-                Ok(()) => {
-                    IpcResponse::ok_val(format!("Selected profile '{id}'"), json!({"profile": id}))
-                }
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "trigger_apply" => {
-            let preset = req.args.get("preset").and_then(Value::as_str).unwrap_or("");
-            let side = match req
-                .args
-                .get("side")
-                .and_then(Value::as_str)
-                .unwrap_or("right")
-            {
-                "left" => TriggerSide::Left,
-                _ => TriggerSide::Right,
-            };
-            let Some(eff) = trigger_preset(preset) else {
-                return IpcResponse::err(format!("Unknown preset '{preset}'"));
-            };
-            match engine.request(|reply| EngineCommand::ApplyManualTrigger {
-                side,
-                effect: eff,
-                label: preset.into(),
-                ttl_s: None,
-                reply: Some(reply),
-            }) {
-                Ok(()) => IpcResponse::ok_val(
-                    format!("Applied '{preset}' on {side:?}"),
-                    json!({"preset": preset}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "trigger_disarm" => {
-            let _ = engine.query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) });
-            IpcResponse::ok_val("Triggers disarmed", json!({"disarmed": true}))
-        }
-        "easy_preset" => {
-            let name = req
-                .args
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("auto");
-            match EasyPresetId::parse(name).and_then(|preset| {
-                engine.request(|reply| EngineCommand::SetEasyPreset {
-                    preset,
-                    reply: Some(reply),
-                })
-            }) {
-                Ok(()) => IpcResponse::ok_val(
-                    format!("Easy preset '{name}' active"),
-                    json!({"preset": name}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "easy_cycle" => {
-            match engine.request(|reply| EngineCommand::CycleEasyPreset { reply: Some(reply) }) {
-                Ok(p) => IpcResponse::ok_val(
-                    format!("Easy preset cycled to '{}'", p.as_str()),
-                    json!({"preset": p.as_str()}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "easy_mode" => {
-            let raw_mode = req
-                .args
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let normalized = match raw_mode.as_str() {
-                "simple" | "easy" => "simple",
-                "pro" | "advanced" => "pro",
-                other => {
-                    return IpcResponse::err(format!(
-                        "Unsupported UI mode '{other}' (expected 'simple' or 'pro')"
-                    ));
-                }
-            };
-            let mut next = engine.snapshot().settings.clone();
-            next.ui_mode = normalized.to_string();
-            match engine.request(|reply| EngineCommand::UpdateSettings {
-                settings: Box::new(next),
-                reply: Some(reply),
-            }) {
-                Ok(()) => IpcResponse::ok_val(
-                    format!("UI mode set to '{normalized}'"),
-                    json!({"ui_mode": normalized}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "pause" => {
-            let _ = engine.send(EngineCommand::SetManualPause { paused: true });
-            IpcResponse::ok_val("Paused", json!({"paused": true}))
-        }
-        "resume" => {
-            let _ = engine.send(EngineCommand::SetManualPause { paused: false });
-            IpcResponse::ok_val("Resumed", json!({"paused": false}))
-        }
-        "toggle_pause" => {
-            let next = !engine.snapshot().yield_state.paused;
-            let _ = engine.send(EngineCommand::SetManualPause { paused: next });
-            IpcResponse::ok_val(
-                if next { "Paused" } else { "Resumed" },
-                json!({"paused": next}),
-            )
-        }
-        "overlay_on" => {
-            let port = match parse_ipc_opt_port(
-                &req.args,
-                "port",
-                engine.snapshot().settings.overlay_port,
-            ) {
-                Ok(p) => p,
-                Err(e) => return IpcResponse::err(e),
-            };
-            if port != 0
-                && let Err(e) = validate_port(port, true)
-            {
-                return IpcResponse::err(e.to_string());
-            }
-            match overlay.start(port, engine.clone()) {
-                Ok(bound) => IpcResponse::ok_val(
-                    format!("OBS overlay running on http://127.0.0.1:{bound}/overlay"),
-                    json!({"running": true, "port": bound}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "overlay_off" => {
-            overlay.stop();
-            IpcResponse::ok_val("OBS overlay stopped (0 sockets)", json!({"running": false}))
-        }
-        "overlay_status" => {
-            let st = overlay.status();
-            IpcResponse::ok_val(
-                if st.running {
-                    format!("Overlay running on port {}", st.port)
-                } else {
-                    "Overlay stopped (0 sockets)".into()
-                },
-                json!(st),
-            )
-        }
-        "overlay_url" => {
-            let st = overlay.status();
-            let port = if st.running {
-                st.port
-            } else {
-                engine.snapshot().settings.overlay_port
-            };
-            let theme = req
-                .args
-                .get("theme")
-                .and_then(Value::as_str)
-                .unwrap_or("dark");
-            let layout = req
-                .args
-                .get("layout")
-                .and_then(Value::as_str)
-                .unwrap_or("full");
-            let lang = req.args.get("lang").and_then(Value::as_str).unwrap_or("ru");
-            let show_owned: Option<Vec<String>> = match req.args.get("show") {
-                Some(Value::String(s)) => Some(
-                    s.split(',')
-                        .map(|p| p.trim().to_string())
-                        .filter(|p| !p.is_empty())
-                        .collect(),
-                ),
-                Some(Value::Array(arr)) => Some(
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let show_refs: Option<Vec<&str>> = show_owned
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let show_exe = req
-                .args
-                .get("show_exe")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            match build_overlay_url(port, theme, layout, lang, show_refs.as_deref(), show_exe) {
-                Ok(url) => IpcResponse::ok_val(
-                    url.clone(),
-                    json!({"url": url, "overlay_running": st.running, "port": port}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "doctor" => {
-            let snap = engine.snapshot();
-            let report = run_diagnostics_with_options(
-                &Win32ProcessWindowProbe,
-                DiagnosticOptions {
-                    data_dir_override: None,
-                    hid_open_blocked: snap.hid_open_blocked,
-                },
-            );
-            match export_doctor_json(&report)
-                .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
-            {
-                Ok(v) => IpcResponse::ok_val(
-                    format!(
-                        "Doctor: {} OK, {} Warn, {} Fail",
-                        report.ok_count, report.warn_count, report.fail_count
-                    ),
-                    v,
-                ),
-                Err(e) => IpcResponse::err(e),
-            }
-        }
-        "recipe_apply" => {
-            let code = req.args.get("code").and_then(Value::as_str).unwrap_or("");
-            match engine.request(|reply| EngineCommand::ApplyRecipeCode {
-                code: code.into(),
-                reply: Some(reply),
-            }) {
-                Ok(()) => IpcResponse::ok_val("Recipe applied", json!({"applied": true})),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "haptics" => {
-            let mode = req
-                .args
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("toggle");
-            let running = engine.snapshot().haptics_status.running;
-            let start = match mode {
-                "start" => true,
-                "stop" => false,
-                _ => !running,
-            };
-            if start {
-                match engine.request(|reply| EngineCommand::StartHaptics {
-                    mode: LiveSinkMode::Auto,
-                    reply: Some(reply),
-                }) {
-                    Ok(()) => IpcResponse::ok_val("Haptics started", json!({"running": true})),
-                    Err(e) => IpcResponse::err(e.to_string()),
-                }
-            } else {
-                let _ = engine.send(EngineCommand::StopHaptics);
-                IpcResponse::ok_val("Haptics stopped", json!({"running": false}))
-            }
-        }
-        "yield" => {
-            let enabled = req
-                .args
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let _ = engine.send(EngineCommand::SetAutoYield { enabled });
-            IpcResponse::ok_val(
-                format!("Auto-yield={enabled}"),
-                json!({"auto_yield": enabled}),
-            )
-        }
-        "dsu_start" => {
-            let port = match parse_ipc_opt_port(&req.args, "port", 26760) {
-                Ok(p) => p,
-                Err(e) => return IpcResponse::err(e),
-            };
-            match engine.request(|reply| EngineCommand::StartDsu {
-                port,
-                reply: Some(reply),
-            }) {
-                Ok(p) => IpcResponse::ok_val(
-                    format!("DSU running on 127.0.0.1:{p}"),
-                    json!({"running": true, "port": p}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "dsu_stop" => {
-            let _ = engine.send(EngineCommand::StopDsu);
-            IpcResponse::ok_val("DSU stopped", json!({"running": false}))
-        }
-        "dsx_start" => {
-            let port = match parse_ipc_opt_port(&req.args, "port", 6969) {
-                Ok(p) => p,
-                Err(e) => return IpcResponse::err(e),
-            };
-            match engine.request(|reply| EngineCommand::StartDsx {
-                port,
-                reply: Some(reply),
-            }) {
-                Ok(p) => IpcResponse::ok_val(
-                    format!("DSX UDP running on 127.0.0.1:{p}"),
-                    json!({"running": true, "port": p}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "dsx_stop" => {
-            let _ = engine.send(EngineCommand::StopDsx);
-            IpcResponse::ok_val("DSX UDP stopped", json!({"running": false}))
-        }
-        "bt_disconnect" => {
-            // Safe hardware policy: never call BluetoothRemoveDevice; pause & disarm cleanly.
-            let _ = engine.query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) });
-            let _ = engine.send(EngineCommand::SetManualPause { paused: true });
-            IpcResponse::ok_val(
-                "Disarmed triggers and paused (use PS button hold 10s to power off BT pad without unpairing)",
-                json!({"disarmed": true}),
-            )
-        }
-        "slot_select" => {
-            let idx = req.args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            match PadSlotId::from_index(idx)
-                .and_then(|slot| engine.send(EngineCommand::SelectPadSlot { slot }))
-            {
-                Ok(()) => {
-                    IpcResponse::ok_val(format!("Selected slot P{}", idx + 1), json!({"slot": idx}))
-                }
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "backup_export" => {
-            match engine.request(|reply| EngineCommand::ExportConfigBackup { reply }) {
-                Ok(txt) => IpcResponse::ok_val(txt.clone(), json!({"backup": txt})),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "backup_import" => {
-            let raw = req.args.get("json").and_then(Value::as_str).unwrap_or("");
-            match engine.request(|reply| EngineCommand::ImportConfigBackup {
-                json: raw.into(),
-                mode: BackupImportMode::Merge,
-                reply,
-            }) {
-                Ok(()) => IpcResponse::ok_val("Config backup imported", json!({"imported": true})),
-                Err(e) => IpcResponse::err(e.to_string()),
-            }
-        }
-        "stop" | "shutdown" => {
-            shutdown_request.store(true, Ordering::SeqCst);
-            engine.shutdown();
-            overlay.stop();
-            IpcResponse::ok_val("Shutdown initiated", json!({"stopping": true}))
-        }
-        other => IpcResponse::err(format!("Unknown IPC op: {other}")),
-    }
+/// Returns `true` when a client-side `send_pipe_request` error indicates the daemon is not running
+/// or timed out connecting (`QW-FEAT-02`: exit code `3` / `--soft-fail` eligibility).
+pub fn is_pipe_unreachable_error(err: &str) -> bool {
+    err.contains("could not connect to running DS5SenseLink IPC pipe")
+        || err.contains("timed out waiting for DS5SenseLink runtime")
+}
+
+/// Normalizes Simple Mode Easy preset aliases (`racing -> race`, `silent -> eco`) and lists valid names on error (`CONCURRENCY-015`).
+pub fn parse_easy_preset_alias(raw: &str) -> Result<EasyPresetId, String> {
+    let low = raw.trim().to_ascii_lowercase();
+    let canonical = match low.as_str() {
+        "racing" => "race",
+        "silent" => "eco",
+        other => other,
+    };
+    EasyPresetId::parse(canonical).map_err(|_| {
+        format!(
+            "Unsupported easy preset '{}'. Valid presets: auto, fps, race (racing), story, eco (silent)",
+            scrub_pii(raw)
+        )
+    })
+}
+
+fn parse_required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing or empty '{key}' string argument"))
 }
 
 fn parse_ipc_opt_port(args: &Value, key: &str, default_port: u16) -> Result<u16, String> {
@@ -628,6 +331,632 @@ fn parse_ipc_opt_port(args: &Value, key: &str, default_port: u16) -> Result<u16,
     }
 }
 
+fn parse_trigger_side_strict(args: &Value) -> Result<TriggerSide, String> {
+    match args.get("side") {
+        None | Some(Value::Null) => Ok(TriggerSide::Right),
+        Some(val) => match val.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("left") => Ok(TriggerSide::Left),
+            Some("right") => Ok(TriggerSide::Right),
+            Some(other) => Err(format!(
+                "invalid trigger side '{}' (expected 'left' or 'right')",
+                scrub_pii(other)
+            )),
+            None => Err("trigger 'side' must be 'left' or 'right'".into()),
+        },
+    }
+}
+
+fn parse_backup_import_mode_strict(args: &Value) -> Result<BackupImportMode, String> {
+    match args.get("mode") {
+        None | Some(Value::Null) => Ok(BackupImportMode::Merge),
+        Some(val) => match val.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("merge") => Ok(BackupImportMode::Merge),
+            Some("replace") => Ok(BackupImportMode::Replace),
+            Some(other) => Err(format!(
+                "invalid backup import mode '{}' (expected 'merge' or 'replace')",
+                scrub_pii(other)
+            )),
+            None => Err("backup import 'mode' must be 'merge' or 'replace'".into()),
+        },
+    }
+}
+
+fn dispatch_query_and_window_op(
+    op: &str,
+    args: &Value,
+    ctx: &IpcDispatchContext<'_>,
+) -> Option<IpcResponse> {
+    match op {
+        "ping" => Some(IpcResponse::ok_val("pong", json!({"pong": true}))),
+        "show" => {
+            // CONCURRENCY-015: in headless daemon mode there is no GUI window to focus (`shown = false`).
+            if ctx.headless {
+                Some(IpcResponse::ok_val(
+                    "Running in headless mode (no Studio window to show)",
+                    json!({"shown": false, "headless": true}),
+                ))
+            } else {
+                ctx.show_request.store(true, Ordering::Release);
+                notify_wakeup(ctx.wakeup);
+                Some(IpcResponse::ok_val(
+                    "Studio window focused",
+                    json!({"shown": true}),
+                ))
+            }
+        }
+        "status" => {
+            let snap = ctx.engine.snapshot();
+            let ov = ctx.overlay.status();
+            let mode_str = if snap.device.connection_mode == ds5_transport::ConnectionMode::Mock {
+                "mock"
+            } else {
+                snap.device.connection_mode.as_str()
+            };
+            Some(IpcResponse::ok_val(
+                format!(
+                    "Running={} Connected={} Mode={} Battery={}% Profile={} Overlay={}",
+                    snap.running,
+                    snap.connected,
+                    mode_str,
+                    snap.input.battery_percent,
+                    snap.selected_profile_id,
+                    ov.running
+                ),
+                json!({
+                    "running": snap.running,
+                    "connected": snap.connected,
+                    "mode": mode_str,
+                    "product_name": snap.device.product_name,
+                    "battery_percent": snap.input.battery_percent,
+                    "selected_profile_id": snap.selected_profile_id,
+                    "active_source": snap.active_source.as_str(),
+                    "active_label": snap.active_label,
+                    "paused": snap.yield_state.paused,
+                    "manual_paused": snap.yield_state.reason == YieldReason::ManualPause,
+                    "yield_reason": snap.yield_state.reason,
+                    "haptics_running": snap.haptics_status.running,
+                    "dsu_running": snap.dsu_running,
+                    "dsx_running": snap.dsx_running,
+                    "overlay_running": ov.running,
+                    "overlay_port": ov.port,
+                    "tx_count": snap.tx_count,
+                }),
+            ))
+        }
+        "battery" => {
+            let snap = ctx.engine.snapshot();
+            Some(IpcResponse::ok_val(
+                format!(
+                    "{}% ({:?})",
+                    snap.input.battery_percent, snap.input.battery_status
+                ),
+                json!({
+                    "battery_percent": snap.input.battery_percent,
+                    "battery_status": format!("{:?}", snap.input.battery_status).to_ascii_lowercase(),
+                    "usb_power": snap.input.usb_power,
+                }),
+            ))
+        }
+        "doctor" => {
+            let snap = ctx.engine.snapshot();
+            let rt_ctx = RuntimeDiagnosticContext::from_snapshot(&snap);
+            let report = run_diagnostics_with_runtime(
+                &Win32ProcessWindowProbe,
+                DiagnosticOptions {
+                    data_dir_override: None,
+                    hid_open_blocked: snap.hid_open_blocked,
+                },
+                Some(&rt_ctx),
+            );
+            Some(
+                match export_doctor_json(&report)
+                    .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(v) => IpcResponse::ok_val(
+                        format!(
+                            "Doctor: {} OK, {} Warn, {} Fail",
+                            report.ok_count, report.warn_count, report.fail_count
+                        ),
+                        v,
+                    ),
+                    Err(e) => IpcResponse::err(e),
+                },
+            )
+        }
+        "overlay_on" => {
+            let default_port = ctx.engine.snapshot().settings.overlay_port;
+            let port = match parse_ipc_opt_port(args, "port", default_port) {
+                Ok(p) => p,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            if port != 0
+                && let Err(e) = validate_port(port, true)
+            {
+                return Some(IpcResponse::err(e.to_string()));
+            }
+            Some(match ctx.overlay.start(port, ctx.engine.clone()) {
+                Ok(bound) => IpcResponse::ok_val(
+                    format!("OBS overlay running on http://127.0.0.1:{bound}/overlay"),
+                    json!({"running": true, "port": bound}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
+        "overlay_off" => {
+            ctx.overlay.stop();
+            Some(IpcResponse::ok_val(
+                "OBS overlay stopped (0 sockets)",
+                json!({"running": false}),
+            ))
+        }
+        "overlay_status" => {
+            let st = ctx.overlay.status();
+            Some(IpcResponse::ok_val(
+                if st.running {
+                    format!("Overlay running on port {}", st.port)
+                } else {
+                    "Overlay stopped (0 sockets)".into()
+                },
+                json!(st),
+            ))
+        }
+        "overlay_url" => {
+            let st = ctx.overlay.status();
+            let port = if st.running {
+                st.port
+            } else {
+                ctx.engine.snapshot().settings.overlay_port
+            };
+            let theme = args.get("theme").and_then(Value::as_str).unwrap_or("dark");
+            let layout = args.get("layout").and_then(Value::as_str).unwrap_or("full");
+            let lang = args.get("lang").and_then(Value::as_str).unwrap_or("ru");
+            let show_owned: Result<Option<Vec<String>>, String> = match args.get("show") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(
+                    s.split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
+                )),
+                Some(Value::Array(arr)) => {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Some(IpcResponse::err(
+                                "overlay_url 'show' array elements must be strings",
+                            ));
+                        };
+                        list.push(s.to_string());
+                    }
+                    Ok(Some(list))
+                }
+                Some(_) => Err("overlay_url 'show' must be a string or array of strings".into()),
+            };
+            let show_vec = match show_owned {
+                Ok(v) => v,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let show_refs: Option<Vec<&str>> = show_vec
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let show_exe = match args.get("show_exe") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Some(IpcResponse::err("overlay_url 'show_exe' must be a boolean"));
+                }
+            };
+            Some(
+                match build_overlay_url(port, theme, layout, lang, show_refs.as_deref(), show_exe) {
+                    Ok(url) => IpcResponse::ok_val(
+                        url.clone(),
+                        json!({"url": url, "overlay_running": st.running, "port": port}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
+fn dispatch_profile_and_trigger_op(
+    op: &str,
+    args: &Value,
+    engine: &EngineHandle,
+) -> Option<IpcResponse> {
+    match op {
+        "profile_list" => {
+            let snap = engine.snapshot();
+            Some(IpcResponse::ok_val(
+                snap.profile_ids.join(", "),
+                json!({ "profiles": snap.profile_ids, "selected": snap.selected_profile_id }),
+            ))
+        }
+        "profile_select" => {
+            let id = match parse_required_str(args, "id") {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(
+                match engine.request(|reply| EngineCommand::SelectProfile {
+                    profile_id: id.into(),
+                    reply: Some(reply),
+                }) {
+                    Ok(()) => IpcResponse::ok_val(
+                        format!("Selected profile '{id}'"),
+                        json!({"profile": id}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        "trigger_apply" => {
+            let preset = match parse_required_str(args, "preset") {
+                Ok(p) => p,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let side = match parse_trigger_side_strict(args) {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let Some(eff) = trigger_preset(preset) else {
+                return Some(IpcResponse::err(format!("Unknown preset '{preset}'")));
+            };
+            Some(
+                match engine.request(|reply| EngineCommand::ApplyManualTrigger {
+                    side,
+                    effect: eff,
+                    label: preset.into(),
+                    ttl_s: None,
+                    reply: Some(reply),
+                }) {
+                    Ok(()) => IpcResponse::ok_val(
+                        format!("Applied '{preset}' on {side:?}"),
+                        json!({"preset": preset, "side": match side { TriggerSide::Left => "left", TriggerSide::Right => "right" }}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        // HW-009: NEVER swallow DisarmTriggers failures on safety-critical Panic Reset!
+        "trigger_disarm" => Some(
+            match engine.query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) }) {
+                Ok(()) => IpcResponse::ok_val("Triggers disarmed", json!({"disarmed": true})),
+                Err(e) => IpcResponse::err(e.to_string()),
+            },
+        ),
+        "easy_preset" => {
+            let raw_name = match parse_required_str(args, "name") {
+                Ok(n) => n,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let preset = match parse_easy_preset_alias(raw_name) {
+                Ok(p) => p,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(
+                match engine.request(|reply| EngineCommand::SetEasyPreset {
+                    preset,
+                    reply: Some(reply),
+                }) {
+                    Ok(()) => IpcResponse::ok_val(
+                        format!("Easy preset '{}' active", preset.as_str()),
+                        json!({"preset": preset.as_str()}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        "easy_cycle" => Some(
+            match engine.request(|reply| EngineCommand::CycleEasyPreset { reply: Some(reply) }) {
+                Ok(p) => IpcResponse::ok_val(
+                    format!("Easy preset cycled to '{}'", p.as_str()),
+                    json!({"preset": p.as_str()}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            },
+        ),
+        "easy_mode" => {
+            static EASY_MODE_LOCK: Mutex<()> = Mutex::new(());
+            let raw_mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let normalized = match raw_mode.as_str() {
+                "simple" | "easy" => "simple",
+                "pro" | "advanced" | "studio" => "pro",
+                other => {
+                    return Some(IpcResponse::err(format!(
+                        "Unsupported UI mode '{other}' (expected 'simple' or 'pro')"
+                    )));
+                }
+            };
+            let _rmw_guard = EASY_MODE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let cur = engine.snapshot().settings.clone();
+            if cur.ui_mode == normalized {
+                return Some(IpcResponse::ok_val(
+                    format!("UI mode set to '{normalized}'"),
+                    json!({"ui_mode": normalized}),
+                ));
+            }
+            let mut next = cur;
+            next.ui_mode = normalized.to_string();
+            Some(
+                match engine.request(|reply| EngineCommand::UpdateSettings {
+                    settings: Box::new(next),
+                    reply: Some(reply),
+                }) {
+                    Ok(()) => IpcResponse::ok_val(
+                        format!("UI mode set to '{normalized}'"),
+                        json!({"ui_mode": normalized}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        "recipe_apply" => {
+            let code = match parse_required_str(args, "code") {
+                Ok(c) => c,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(
+                match engine.request(|reply| EngineCommand::ApplyRecipeCode {
+                    code: code.into(),
+                    reply: Some(reply),
+                }) {
+                    Ok(()) => IpcResponse::ok_val("Recipe applied", json!({"applied": true})),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
+fn dispatch_service_and_state_op(
+    op: &str,
+    args: &Value,
+    engine: &EngineHandle,
+) -> Option<IpcResponse> {
+    match op {
+        // HW-009: propagate EngineHandle::send failures across pause/resume/toggle_pause/yield/services!
+        "pause" => Some(match engine.send(EngineCommand::SetManualPause { paused: true }) {
+            Ok(()) => IpcResponse::ok_val("Paused", json!({"paused": true})),
+            Err(e) => IpcResponse::err(e.to_string()),
+        }),
+        "resume" => Some(match engine.send(EngineCommand::SetManualPause { paused: false }) {
+            Ok(()) => IpcResponse::ok_val("Resumed", json!({"paused": false})),
+            Err(e) => IpcResponse::err(e.to_string()),
+        }),
+        // CONCURRENCY-013: distinguish `YieldReason::ManualPause` from auto-yield (`NativeUsbGame` / `DirectHidModGame`)!
+        "toggle_pause" => {
+            let ys = engine.snapshot().yield_state.clone();
+            let currently_manual = ys.paused && ys.reason == YieldReason::ManualPause;
+            let next = !currently_manual;
+            Some(match engine.send(EngineCommand::SetManualPause { paused: next }) {
+                Ok(()) => IpcResponse::ok_val(
+                    if next { "Paused" } else { "Resumed" },
+                    json!({"paused": next}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
+        "haptics" => {
+            let mode = match args.get("mode") {
+                None | Some(Value::Null) => "toggle",
+                Some(v) => match v.as_str() {
+                    Some(s) => s.trim(),
+                    None => {
+                        return Some(IpcResponse::err(
+                            "haptics 'mode' must be 'start', 'stop', or 'toggle'",
+                        ));
+                    }
+                },
+            };
+            let running = engine.snapshot().haptics_status.running;
+            let start = match mode {
+                "start" => true,
+                "stop" => false,
+                "toggle" => !running,
+                other => {
+                    return Some(IpcResponse::err(format!(
+                        "invalid haptics mode '{}' (expected 'start', 'stop', or 'toggle')",
+                        scrub_pii(other)
+                    )));
+                }
+            };
+            Some(if start {
+                match engine.request(|reply| EngineCommand::StartHaptics {
+                    mode: LiveSinkMode::Auto,
+                    reply: Some(reply),
+                }) {
+                    Ok(()) => IpcResponse::ok_val("Haptics started", json!({"running": true})),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                }
+            } else {
+                match engine.send(EngineCommand::StopHaptics) {
+                    Ok(()) => IpcResponse::ok_val("Haptics stopped", json!({"running": false})),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                }
+            })
+        }
+        "yield" => {
+            let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
+                return Some(IpcResponse::err(
+                    "yield requires boolean 'enabled' argument",
+                ));
+            };
+            Some(match engine.send(EngineCommand::SetAutoYield { enabled }) {
+                Ok(()) => IpcResponse::ok_val(
+                    format!("Auto-yield={enabled}"),
+                    json!({"auto_yield": enabled}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
+        "dsu_start" => {
+            let port = match parse_ipc_opt_port(args, "port", 26760) {
+                Ok(p) => p,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            if port != 0
+                && let Err(e) = validate_port(port, true)
+            {
+                return Some(IpcResponse::err(e.to_string()));
+            }
+            Some(
+                match engine.request(|reply| EngineCommand::StartDsu {
+                    port,
+                    reply: Some(reply),
+                }) {
+                    Ok(p) => IpcResponse::ok_val(
+                        format!("DSU running on 127.0.0.1:{p}"),
+                        json!({"running": true, "port": p}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        "dsu_stop" => Some(match engine.send(EngineCommand::StopDsu) {
+            Ok(()) => IpcResponse::ok_val("DSU stopped", json!({"running": false})),
+            Err(e) => IpcResponse::err(e.to_string()),
+        }),
+        "dsx_start" => {
+            let port = match parse_ipc_opt_port(args, "port", 6969) {
+                Ok(p) => p,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            if port != 0
+                && let Err(e) = validate_port(port, true)
+            {
+                return Some(IpcResponse::err(e.to_string()));
+            }
+            Some(
+                match engine.request(|reply| EngineCommand::StartDsx {
+                    port,
+                    reply: Some(reply),
+                }) {
+                    Ok(p) => IpcResponse::ok_val(
+                        format!("DSX UDP running on 127.0.0.1:{p}"),
+                        json!({"running": true, "port": p}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        "dsx_stop" => Some(match engine.send(EngineCommand::StopDsx) {
+            Ok(()) => IpcResponse::ok_val("DSX UDP stopped", json!({"running": false})),
+            Err(e) => IpcResponse::err(e.to_string()),
+        }),
+        // HW-009: NEVER return ok=true if DisarmTriggers or SetManualPause fails!
+        "bt_disconnect" => Some(
+            match engine
+                .query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) })
+                .and_then(|()| engine.send(EngineCommand::SetManualPause { paused: true }))
+            {
+                Ok(()) => IpcResponse::ok_val(
+                    "Disarmed triggers and paused (use PS button hold 10s to power off BT pad without unpairing)",
+                    json!({"disarmed": true, "paused": true}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            },
+        ),
+        "slot_select" => {
+            let Some(raw_idx) = args.get("index").and_then(Value::as_u64) else {
+                return Some(IpcResponse::err(
+                    "slot_select requires integer 'index' in 0..=3",
+                ));
+            };
+            let Ok(idx) = usize::try_from(raw_idx) else {
+                return Some(IpcResponse::err("slot_select 'index' out of range"));
+            };
+            Some(
+                match PadSlotId::from_index(idx)
+                    .and_then(|slot| engine.send(EngineCommand::SelectPadSlot { slot }))
+                {
+                    Ok(()) => IpcResponse::ok_val(
+                        format!("Selected slot P{}", idx + 1),
+                        json!({"slot": idx}),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        // PROTO-026 & CONCURRENCY-013: store backup JSON strictly once in `data.backup` (no 2x duplication in `message`)!
+        "backup_export" => Some(
+            match engine.request(|reply| EngineCommand::ExportConfigBackup { reply }) {
+                Ok(txt) => IpcResponse::ok_val(
+                    format!("Config backup exported ({} bytes)", txt.len()),
+                    json!({"backup": txt}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            },
+        ),
+        "backup_import" => {
+            let Some(raw) = args.get("json").and_then(Value::as_str) else {
+                return Some(IpcResponse::err(
+                    "backup_import requires string 'json' argument",
+                ));
+            };
+            let mode = match parse_backup_import_mode_strict(args) {
+                Ok(m) => m,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(
+                match engine.request(|reply| EngineCommand::ImportConfigBackup {
+                    json: raw.into(),
+                    mode,
+                    reply,
+                }) {
+                    Ok(()) => IpcResponse::ok_val(
+                        "Config backup imported",
+                        json!({
+                            "imported": true,
+                            "mode": match mode {
+                                BackupImportMode::Merge => "merge",
+                                BackupImportMode::Replace => "replace",
+                            }
+                        }),
+                    ),
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Pure, testable IPC request dispatcher decomposed into focused sub-handlers (`ARCH-002`, `TEST-012`).
+/// Returns `(IpcResponse, IpcPostReplyAction)` so `stop`/`shutdown` never disconnects before replying (`CONCURRENCY-013`).
+pub fn dispatch_ipc_request(
+    req: IpcRequest,
+    ctx: &IpcDispatchContext<'_>,
+) -> (IpcResponse, IpcPostReplyAction) {
+    let op = req.op.as_str();
+    if matches!(op, "stop" | "shutdown") {
+        return (
+            IpcResponse::ok_val("Shutdown initiated", json!({"stopping": true})),
+            IpcPostReplyAction::InitiateShutdown,
+        );
+    }
+    if let Some(resp) = dispatch_query_and_window_op(op, &req.args, ctx) {
+        return (resp, IpcPostReplyAction::None);
+    }
+    if let Some(resp) = dispatch_profile_and_trigger_op(op, &req.args, ctx.engine) {
+        return (resp, IpcPostReplyAction::None);
+    }
+    if let Some(resp) = dispatch_service_and_state_op(op, &req.args, ctx.engine) {
+        return (resp, IpcPostReplyAction::None);
+    }
+    (
+        IpcResponse::err(format!("Unknown IPC op: {op}")),
+        IpcPostReplyAction::None,
+    )
+}
+
 #[cfg(windows)]
 mod win32_pipe {
     use std::mem::size_of;
@@ -637,16 +966,19 @@ mod win32_pipe {
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-        GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+        FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+        SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
@@ -654,13 +986,14 @@ mod win32_pipe {
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
-    use windows::core::HSTRING;
+    use windows::core::{HSTRING, PWSTR};
 
-    use super::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES};
+    use super::{IpcPostReplyAction, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES};
 
-    const SERVER_IO_TIMEOUT_MS: u32 = 2_000;
+    const SERVER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+    const SERVER_RESPONSE_DEADLINE: Duration = Duration::from_secs(5);
 
     pub(crate) struct PipeEvent(HANDLE);
 
@@ -701,13 +1034,15 @@ mod win32_pipe {
 
     pub(crate) struct OwnedPipeHandle(HANDLE);
 
-    // SAFETY: Owned single-instance Named Pipe kernel handle transferred into the server thread (WAIVER-006).
+    // SAFETY: Owned Named Pipe kernel handle transferred cleanly to single owner (WAIVER-006).
     unsafe impl Send for OwnedPipeHandle {}
 
     impl Drop for OwnedPipeHandle {
         fn drop(&mut self) {
-            // SAFETY: Closing owned Named Pipe handle once server loop exits (WAIVER-006).
-            let _ = unsafe { CloseHandle(self.0) };
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                // SAFETY: Closing owned Named Pipe handle once (WAIVER-006).
+                let _ = unsafe { CloseHandle(self.0) };
+            }
         }
     }
 
@@ -724,9 +1059,9 @@ mod win32_pipe {
         }
         let wide_name = HSTRING::from(pipe_path);
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        // Protected DACL (`D:P`): denies inheritance and grants access strictly to current user SID.
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{user_sid})"));
-        // SAFETY: Fail-closed SDDL conversion (never falls back to default DACL) (WAIVER-006).
+        // SEC-024: Protected owner-only DACL (`D:P(A;;GA;;;<UserSID>)`) + Medium Mandatory Integrity Label (`S:(ML;;NW;;;ME)`).
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"));
+        // SAFETY: Fail-closed SDDL conversion; `sd` freed via `LocalFree` after `GetLastError` capture below (WAIVER-006).
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 &sddl,
@@ -743,8 +1078,7 @@ mod win32_pipe {
             bInheritHandle: false.into(),
         };
 
-        // SAFETY: Creating exclusive (`FILE_FLAG_FIRST_PIPE_INSTANCE`, nMaxInstances=1) overlapped
-        // local-only (`PIPE_REJECT_REMOTE_CLIENTS`) Named Pipe with strict current-user DACL (WAIVER-006).
+        // SAFETY: Creating exclusive overlapped local-only (`PIPE_REJECT_REMOTE_CLIENTS`) Named Pipe with strict user DACL (WAIVER-006).
         let handle = unsafe {
             CreateNamedPipeW(
                 &wide_name,
@@ -757,29 +1091,108 @@ mod win32_pipe {
                 Some(&raw const sa),
             )
         };
-        // SAFETY: Freeing descriptor allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW (WAIVER-006).
+        // SEC-024: strictly capture `GetLastError()` BEFORE `LocalFree` can clobber thread-local Win32 error!
+        // SAFETY: Querying thread-local last error immediately after `CreateNamedPipeW` before `LocalFree` (WAIVER-006).
+        let create_err = unsafe { GetLastError() };
+        // SAFETY: Freeing descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` once (WAIVER-006).
         let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+
         if handle == INVALID_HANDLE_VALUE {
-            // SAFETY: Querying thread-local last error immediately after CreateNamedPipeW failure (WAIVER-006).
-            let err = unsafe { GetLastError() };
             Err(format!(
-                "CreateNamedPipeW failed (pipe may already be held): {err:?}"
+                "CreateNamedPipeW failed (pipe may already be held): {create_err:?}"
             ))
         } else {
             Ok(OwnedPipeHandle(handle))
         }
     }
 
-    fn wait_overlapped_or_stop(
+    fn verify_client_pipe_handle_and_owner(
+        handle: HANDLE,
+        expected_sid: &str,
+    ) -> Result<(), String> {
+        // SEC-024: verify `GetFileType(handle) == FILE_TYPE_PIPE` so symlinks/device tricks never fool client.
+        // SAFETY: Read-only kernel handle type inspection on opened client handle (WAIVER-006).
+        let ftype = unsafe { GetFileType(handle) };
+        if ftype != FILE_TYPE_PIPE {
+            return Err("refused IPC target: opened handle is not a Windows Named Pipe".into());
+        }
+
+        let mut owner_sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: Querying kernel pipe owner SID; `sd` freed via `LocalFree` below (WAIVER-006).
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&raw mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&raw mut sd),
+            )
+        };
+        if rc != WIN32_ERROR(0) || owner_sid.0.is_null() {
+            if !sd.0.is_null() {
+                // SAFETY: Freeing security descriptor buffer if allocated (WAIVER-006).
+                let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+            }
+            return Err(format!(
+                "failed to verify Named Pipe owner SID (Win32 error {})",
+                rc.0
+            ));
+        }
+
+        let mut sid_pwstr = PWSTR::null();
+        // SAFETY: `owner_sid` points inside live `sd`; `sid_pwstr` freed via `LocalFree` below (WAIVER-006).
+        let conv_res = unsafe { ConvertSidToStringSidW(owner_sid, &mut sid_pwstr) };
+        let owner_str = if conv_res.is_ok() && !sid_pwstr.is_null() {
+            // SAFETY: `sid_pwstr` is valid NUL-terminated UTF-16 from `ConvertSidToStringSidW` (WAIVER-006).
+            let s = unsafe { sid_pwstr.to_string() }.ok();
+            // SAFETY: Freeing string buffer allocated by `ConvertSidToStringSidW` once (WAIVER-006).
+            let _ = unsafe { LocalFree(Some(HLOCAL(sid_pwstr.0.cast()))) };
+            s
+        } else {
+            None
+        };
+        // SAFETY: Freeing security descriptor allocated by `GetSecurityInfo` once (WAIVER-006).
+        let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+
+        let Some(actual_sid) = owner_str else {
+            return Err("failed decoding Named Pipe server owner SID".into());
+        };
+        if !actual_sid.eq_ignore_ascii_case(expected_sid) {
+            return Err("refused Named Pipe connection: pipe owner SID mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn remaining_timeout_ms(deadline: Instant) -> Result<u32, String> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("IPC pipe operation timed out".into());
+        }
+        let ms = deadline.duration_since(now).as_millis();
+        Ok(u32::try_from(ms.clamp(1, u128::from(u32::MAX) - 1)).unwrap_or(u32::MAX - 1))
+    }
+
+    fn wait_overlapped_bounded(
         pipe: HANDLE,
         io_event: &PipeEvent,
-        stop_event: &PipeEvent,
+        stop_event: Option<&PipeEvent>,
         ov: &mut OVERLAPPED,
         timeout_ms: u32,
     ) -> Result<u32, String> {
-        let handles = [io_event.raw(), stop_event.raw()];
-        // SAFETY: Waiting on valid owned event handles until I/O completes, stop fires, or timeout (WAIVER-006).
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+        // SAFETY: Waiting on valid owned event handle(s) until I/O completes, stop fires, or timeout (WAIVER-006).
+        let wait = unsafe {
+            match stop_event {
+                Some(stop) => {
+                    let handles = [io_event.raw(), stop.raw()];
+                    WaitForMultipleObjects(&handles, false, timeout_ms)
+                }
+                None => WaitForSingleObject(io_event.raw(), timeout_ms),
+            }
+        };
         if wait == WAIT_OBJECT_0 {
             let mut xfer = 0u32;
             // SAFETY: Overlapped I/O completed; `ov` is pinned on caller stack (WAIVER-006).
@@ -787,54 +1200,53 @@ mod win32_pipe {
                 .map_err(|e| format!("GetOverlappedResult failed: {e}"))?;
             return Ok(xfer);
         }
-        // SAFETY: Cancel AND reap (bWait=true) pending IRP before stack `ov`/buffer unwinds (WAIVER-006).
+        // SAFETY: Cancel AND reap (`bWait=true`) pending IRP before stack `ov`/buffer unwinds (WAIVER-006).
         unsafe {
             let _ = CancelIoEx(pipe, Some(ov));
             let mut xfer = 0u32;
             let _ = GetOverlappedResult(pipe, ov, &mut xfer, true);
         }
-        if wait.0 == WAIT_OBJECT_0.0 + 1 {
+        if stop_event.is_some() && wait.0 == WAIT_OBJECT_0.0 + 1 {
             Err("IPC server stopping".into())
         } else {
             Err("IPC pipe operation timed out".into())
         }
     }
 
+    /// Unified overlapped exact-byte reader shared by both Named Pipe server and client (`ARCH-002`,
+    /// `CONCURRENCY-013`, `SEC-024`): passes `None` for `lpNumberOfBytesRead` per Win32 overlapped
+    /// contract and enforces a single total `Instant` deadline (defeating 1-byte Slowloris tricklers).
     fn read_exact_overlapped(
         pipe: HANDLE,
         io_event: &PipeEvent,
-        stop_event: &PipeEvent,
+        stop_event: Option<&PipeEvent>,
         buf: &mut [u8],
+        deadline: Instant,
     ) -> Result<(), String> {
         let mut offset = 0usize;
         while offset < buf.len() {
+            let timeout_ms = remaining_timeout_ms(deadline)?;
             io_event.reset();
             let mut ov = OVERLAPPED {
                 hEvent: io_event.raw(),
                 ..Default::default()
             };
-            let mut read = 0u32;
-            // SAFETY: `buf` and `ov` stay pinned until `wait_overlapped_or_stop` completes/reaps (WAIVER-006).
-            let res = unsafe {
-                ReadFile(
-                    pipe,
-                    Some(&mut buf[offset..]),
-                    Some(&mut read),
-                    Some(&mut ov),
-                )
-            };
+            // CONCURRENCY-013: pass `None` for `lpnumberofbytesread` on `FILE_FLAG_OVERLAPPED` handles!
+            // SAFETY: `buf[offset..]` and `ov` stay pinned until `GetOverlappedResult` completes/reaps (WAIVER-006).
+            let res = unsafe { ReadFile(pipe, Some(&mut buf[offset..]), None, Some(&mut ov)) };
             let n = match res {
-                Ok(()) => read,
+                Ok(()) => {
+                    let mut xfer = 0u32;
+                    // SAFETY: Immediate completion; retrieving byte count via `GetOverlappedResult` (WAIVER-006).
+                    unsafe { GetOverlappedResult(pipe, &ov, &mut xfer, false) }
+                        .map_err(|e| format!("GetOverlappedResult read failed: {e}"))?;
+                    xfer
+                }
                 Err(e) => {
                     // SAFETY: Querying thread-local error immediately after overlapped ReadFile (WAIVER-006).
-                    if unsafe { GetLastError() } == ERROR_IO_PENDING {
-                        wait_overlapped_or_stop(
-                            pipe,
-                            io_event,
-                            stop_event,
-                            &mut ov,
-                            SERVER_IO_TIMEOUT_MS,
-                        )?
+                    let last = unsafe { GetLastError() };
+                    if last == ERROR_IO_PENDING || e.code() == ERROR_IO_PENDING.to_hresult() {
+                        wait_overlapped_bounded(pipe, io_event, stop_event, &mut ov, timeout_ms)?
                     } else {
                         return Err(format!("ReadFile pipe failed: {e}"));
                     }
@@ -848,33 +1260,40 @@ mod win32_pipe {
         Ok(())
     }
 
+    /// Unified overlapped exact-byte writer shared by both Named Pipe server and client (`ARCH-002`,
+    /// `CONCURRENCY-013`, `SEC-024`): passes `None` for `lpNumberOfBytesWritten` and enforces total deadline.
     fn write_exact_overlapped(
         pipe: HANDLE,
         io_event: &PipeEvent,
-        stop_event: &PipeEvent,
+        stop_event: Option<&PipeEvent>,
         mut data: &[u8],
+        deadline: Instant,
     ) -> Result<(), String> {
+        const CHUNK_CAP: usize = 65_536;
         while !data.is_empty() {
+            let timeout_ms = remaining_timeout_ms(deadline)?;
+            let slice = &data[..data.len().min(CHUNK_CAP)];
             io_event.reset();
             let mut ov = OVERLAPPED {
                 hEvent: io_event.raw(),
                 ..Default::default()
             };
-            let mut written = 0u32;
-            // SAFETY: `data` and `ov` stay pinned until `wait_overlapped_or_stop` completes/reaps (WAIVER-006).
-            let res = unsafe { WriteFile(pipe, Some(data), Some(&mut written), Some(&mut ov)) };
+            // CONCURRENCY-013: pass `None` for `lpnumberofbyteswritten` on `FILE_FLAG_OVERLAPPED` handles!
+            // SAFETY: `slice` and `ov` stay pinned until `GetOverlappedResult` completes/reaps (WAIVER-006).
+            let res = unsafe { WriteFile(pipe, Some(slice), None, Some(&mut ov)) };
             let n = match res {
-                Ok(()) => written,
+                Ok(()) => {
+                    let mut xfer = 0u32;
+                    // SAFETY: Immediate completion; retrieving byte count via `GetOverlappedResult` (WAIVER-006).
+                    unsafe { GetOverlappedResult(pipe, &ov, &mut xfer, false) }
+                        .map_err(|e| format!("GetOverlappedResult write failed: {e}"))?;
+                    xfer
+                }
                 Err(e) => {
                     // SAFETY: Querying thread-local error immediately after overlapped WriteFile (WAIVER-006).
-                    if unsafe { GetLastError() } == ERROR_IO_PENDING {
-                        wait_overlapped_or_stop(
-                            pipe,
-                            io_event,
-                            stop_event,
-                            &mut ov,
-                            SERVER_IO_TIMEOUT_MS,
-                        )?
+                    let last = unsafe { GetLastError() };
+                    if last == ERROR_IO_PENDING || e.code() == ERROR_IO_PENDING.to_hresult() {
+                        wait_overlapped_bounded(pipe, io_event, stop_event, &mut ov, timeout_ms)?
                     } else {
                         return Err(format!("WriteFile pipe failed: {e}"));
                     }
@@ -891,96 +1310,50 @@ mod win32_pipe {
     fn read_frame_overlapped(
         pipe: HANDLE,
         io_event: &PipeEvent,
-        stop_event: &PipeEvent,
+        stop_event: Option<&PipeEvent>,
+        deadline: Instant,
     ) -> Result<Vec<u8>, String> {
         let mut len_buf = [0u8; 4];
-        read_exact_overlapped(pipe, io_event, stop_event, &mut len_buf)?;
+        read_exact_overlapped(pipe, io_event, stop_event, &mut len_buf, deadline)?;
         let len = u32::from_le_bytes(len_buf) as usize;
         if len == 0 || len > MAX_IPC_FRAME_BYTES {
-            return Err("IPC frame length out of bounds".into());
+            return Err(format!(
+                "IPC frame length {len} out of bounds (max {MAX_IPC_FRAME_BYTES} bytes)"
+            ));
         }
         let mut data = vec![0u8; len];
-        read_exact_overlapped(pipe, io_event, stop_event, &mut data)?;
+        read_exact_overlapped(pipe, io_event, stop_event, &mut data, deadline)?;
         Ok(data)
     }
 
     fn write_frame_overlapped(
         pipe: HANDLE,
         io_event: &PipeEvent,
-        stop_event: &PipeEvent,
+        stop_event: Option<&PipeEvent>,
         payload: &[u8],
+        deadline: Instant,
     ) -> Result<(), String> {
-        if payload.len() > MAX_IPC_FRAME_BYTES {
-            return Err("IPC frame exceeds 256 KiB".into());
+        if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
+            return Err(format!(
+                "IPC frame length {} exceeds safety bound ({MAX_IPC_FRAME_BYTES} bytes)",
+                payload.len()
+            ));
         }
         let len_prefix = (payload.len() as u32).to_le_bytes();
-        write_exact_overlapped(pipe, io_event, stop_event, &len_prefix)?;
-        write_exact_overlapped(pipe, io_event, stop_event, payload)?;
-        // Note: intentionally omit synchronous `FlushFileBuffers(pipe)` on the server loop so a
-        // stalled client that never reads the response cannot hang the pipe server past SERVER_IO_TIMEOUT_MS.
+        write_exact_overlapped(pipe, io_event, stop_event, &len_prefix, deadline)?;
+        write_exact_overlapped(pipe, io_event, stop_event, payload, deadline)?;
         Ok(())
     }
 
-    fn write_exact(handle: HANDLE, mut data: &[u8]) -> Result<(), String> {
-        while !data.is_empty() {
-            let mut written = 0u32;
-            // SAFETY: Valid handle and slice (WAIVER-006).
-            unsafe { WriteFile(handle, Some(data), Some(&mut written), None) }
-                .map_err(|e| format!("WriteFile pipe failed: {e}"))?;
-            if written == 0 {
-                return Err("pipe write returned 0 bytes".into());
-            }
-            data = &data[written as usize..];
-        }
-        Ok(())
-    }
-
-    fn read_exact(handle: HANDLE, buf: &mut [u8]) -> Result<(), String> {
-        let mut offset = 0usize;
-        while offset < buf.len() {
-            let mut read = 0u32;
-            // SAFETY: Valid handle and mutable slice (WAIVER-006).
-            unsafe { ReadFile(handle, Some(&mut buf[offset..]), Some(&mut read), None) }
-                .map_err(|e| format!("ReadFile pipe failed: {e}"))?;
-            if read == 0 {
-                return Err("pipe EOF before frame complete".into());
-            }
-            offset += read as usize;
-        }
-        Ok(())
-    }
-
-    fn write_frame(handle: HANDLE, payload: &[u8]) -> Result<(), String> {
-        if payload.len() > MAX_IPC_FRAME_BYTES {
-            return Err("IPC frame exceeds 256 KiB".into());
-        }
-        let len_prefix = (payload.len() as u32).to_le_bytes();
-        write_exact(handle, &len_prefix)?;
-        write_exact(handle, payload)?;
-        // SAFETY: Flushing named pipe write buffer (WAIVER-006).
-        let _ = unsafe { FlushFileBuffers(handle) };
-        Ok(())
-    }
-
-    fn read_frame(handle: HANDLE) -> Result<Vec<u8>, String> {
-        let mut len_buf = [0u8; 4];
-        read_exact(handle, &mut len_buf)?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_IPC_FRAME_BYTES {
-            return Err("IPC frame length out of bounds".into());
-        }
-        let mut data = vec![0u8; len];
-        read_exact(handle, &mut data)?;
-        Ok(data)
-    }
-
-    pub(crate) fn serve_pipe_loop<F>(
+    pub(crate) fn serve_pipe_loop<F, S>(
         pipe_guard: OwnedPipeHandle,
         stop_flag: Arc<AtomicBool>,
         stop_event: Arc<PipeEvent>,
         handler: F,
+        on_shutdown: S,
     ) where
-        F: Fn(IpcRequest) -> IpcResponse,
+        F: Fn(IpcRequest) -> (IpcResponse, IpcPostReplyAction),
+        S: Fn(),
     {
         let Ok(io_event) = PipeEvent::new_manual_reset() else {
             return;
@@ -1003,10 +1376,18 @@ mod win32_pipe {
                     if err == ERROR_PIPE_CONNECTED || e.code() == ERROR_PIPE_CONNECTED.to_hresult()
                     {
                         true
-                    } else if err == ERROR_IO_PENDING {
-                        wait_overlapped_or_stop(handle, &io_event, &stop_event, &mut ov, INFINITE)
-                            .is_ok()
+                    } else if err == ERROR_IO_PENDING || e.code() == ERROR_IO_PENDING.to_hresult() {
+                        wait_overlapped_bounded(
+                            handle,
+                            &io_event,
+                            Some(&stop_event),
+                            &mut ov,
+                            INFINITE,
+                        )
+                        .is_ok()
                     } else {
+                        // SEC-024: bounded backoff on unexpected `ConnectNamedPipe` failure to prevent 100% CPU spin.
+                        std::thread::sleep(Duration::from_millis(25));
                         false
                     }
                 }
@@ -1016,25 +1397,63 @@ mod win32_pipe {
                 let _ = unsafe { DisconnectNamedPipe(handle) };
                 break;
             }
+            let mut trigger_shutdown = false;
             if connected {
-                let resp =
-                    match read_frame_overlapped(handle, &io_event, &stop_event).and_then(|bytes| {
-                        serde_json::from_slice::<IpcRequest>(&bytes).map_err(|e| e.to_string())
-                    }) {
-                        Ok(req) => handler(req),
-                        Err(e) => IpcResponse::err(e),
-                    };
-                if let Ok(bytes) = serde_json::to_vec(&resp)
-                    && write_frame_overlapped(handle, &io_event, &stop_event, &bytes).is_ok()
+                let req_deadline = Instant::now() + SERVER_REQUEST_DEADLINE;
+                let (resp, post_action) = match read_frame_overlapped(
+                    handle,
+                    &io_event,
+                    Some(&stop_event),
+                    req_deadline,
+                )
+                .and_then(|bytes| {
+                    serde_json::from_slice::<IpcRequest>(&bytes).map_err(|e| e.to_string())
+                }) {
+                    Ok(req) => handler(req),
+                    Err(e) => (IpcResponse::err(e), IpcPostReplyAction::None),
+                };
+
+                // PROTO-026: if response exceeds `MAX_IPC_FRAME_BYTES`, emit a structured error frame
+                // rather than silently dropping the pipe with `ERROR_PIPE_NOT_CONNECTED`.
+                let mut wire_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| {
+                    br#"{"ok":false,"message":"IPC response serialization failed","data":null}"#
+                        .to_vec()
+                });
+                if wire_bytes.len() > MAX_IPC_FRAME_BYTES {
+                    let fallback = IpcResponse::err(format!(
+                        "IPC response payload ({} bytes) exceeds {} MiB limit",
+                        wire_bytes.len(),
+                        MAX_IPC_FRAME_BYTES / (1024 * 1024)
+                    ));
+                    wire_bytes = serde_json::to_vec(&fallback).unwrap_or_default();
+                }
+
+                let resp_deadline = Instant::now() + SERVER_RESPONSE_DEADLINE;
+                if write_frame_overlapped(
+                    handle,
+                    &io_event,
+                    Some(&stop_event),
+                    &wire_bytes,
+                    resp_deadline,
+                )
+                .is_ok()
                 {
-                    // Wait boundedly (<= 250ms) for the client to read & close the pipe before
-                    // DisconnectNamedPipe: avoids discarding unread bytes while preventing the
-                    // unbounded blocking hang of synchronous FlushFileBuffers on a stalled client.
-                    wait_client_close_bounded(handle, &io_event, &stop_event, 250);
+                    // Wait boundedly (<= 400ms) for the client to read & close its handle BEFORE
+                    // DisconnectNamedPipe or shutdown teardown (`CONCURRENCY-013`).
+                    wait_client_close_bounded(handle, &io_event, &stop_event, 400);
+                }
+                if post_action == IpcPostReplyAction::InitiateShutdown {
+                    trigger_shutdown = true;
                 }
             }
-            // SAFETY: Disconnecting client before accepting next connection on the same handle (WAIVER-006).
+            // SAFETY: Disconnecting client before accepting next connection or exiting (WAIVER-006).
             let _ = unsafe { DisconnectNamedPipe(handle) };
+
+            if trigger_shutdown {
+                stop_flag.store(true, Ordering::SeqCst);
+                on_shutdown();
+                break;
+            }
         }
     }
 
@@ -1050,13 +1469,14 @@ mod win32_pipe {
             hEvent: io_event.raw(),
             ..Default::default()
         };
-        let mut read = 0u32;
-        // SAFETY: `dummy` and `ov` stay pinned until `wait_overlapped_or_stop` completes/reaps (WAIVER-006).
-        let res = unsafe { ReadFile(pipe, Some(&mut dummy), Some(&mut read), Some(&mut ov)) };
-        if res.is_err() {
+        // SAFETY: `dummy` and `ov` stay pinned until `wait_overlapped_bounded` completes/reaps (WAIVER-006).
+        let res = unsafe { ReadFile(pipe, Some(&mut dummy), None, Some(&mut ov)) };
+        if let Err(e) = res {
             // SAFETY: Querying thread-local error immediately after overlapped ReadFile (WAIVER-006).
-            if unsafe { GetLastError() } == ERROR_IO_PENDING {
-                let _ = wait_overlapped_or_stop(pipe, io_event, stop_event, &mut ov, timeout_ms);
+            let last = unsafe { GetLastError() };
+            if last == ERROR_IO_PENDING || e.code() == ERROR_IO_PENDING.to_hresult() {
+                let _ =
+                    wait_overlapped_bounded(pipe, io_event, Some(stop_event), &mut ov, timeout_ms);
             }
         }
     }
@@ -1066,10 +1486,17 @@ mod win32_pipe {
         req: &IpcRequest,
         timeout: Duration,
     ) -> Result<IpcResponse, String> {
+        let expected_sid = query_current_user_sid().ok_or_else(|| {
+            "failed to query current-user SID for Named Pipe server verification".to_string()
+        })?;
+        let bounded_timeout = timeout.clamp(Duration::from_millis(50), Duration::from_secs(120));
+        let deadline = Instant::now() + bounded_timeout;
         let wide = HSTRING::from(pipe_path);
-        let deadline = Instant::now() + timeout;
-        let handle = loop {
-            // SAFETY: Connecting to local user-owned Named Pipe (WAIVER-006).
+
+        let pipe_guard = loop {
+            // SEC-024 & CONCURRENCY-013: connect with `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`
+            // so the server can NEVER impersonate our client token!
+            // SAFETY: Connecting to local Named Pipe with anonymous SQOS and overlapped flags (WAIVER-006).
             let res = unsafe {
                 CreateFileW(
                     &wide,
@@ -1077,33 +1504,36 @@ mod win32_pipe {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                     None,
                 )
             };
             match res {
-                Ok(h) if h != INVALID_HANDLE_VALUE => break h,
+                Ok(h) if h != INVALID_HANDLE_VALUE => break OwnedPipeHandle(h),
                 _ => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err(
                             "could not connect to running DS5SenseLink IPC pipe".to_string()
                         );
                     }
-                    // SAFETY: Wait briefly for pipe instance availability (WAIVER-006).
-                    let _ = unsafe { WaitNamedPipeW(&wide, 100) };
-                    std::thread::sleep(Duration::from_millis(20));
+                    let rem_ms = deadline
+                        .duration_since(now)
+                        .as_millis()
+                        .clamp(1, 100) as u32;
+                    // SAFETY: Waiting boundedly for pipe instance availability (WAIVER-006).
+                    let _ = unsafe { WaitNamedPipeW(&wide, rem_ms) };
+                    std::thread::sleep(Duration::from_millis(15));
                 }
             }
         };
 
-        let result = (|| -> Result<IpcResponse, String> {
-            let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-            write_frame(handle, &req_bytes)?;
-            let resp_bytes = read_frame(handle)?;
-            serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())
-        })();
-        // SAFETY: Closing client pipe handle (WAIVER-006).
-        let _ = unsafe { CloseHandle(handle) };
-        result
+        verify_client_pipe_handle_and_owner(pipe_guard.0, &expected_sid)?;
+
+        let io_event = PipeEvent::new_manual_reset()?;
+        let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+        write_frame_overlapped(pipe_guard.0, &io_event, None, &req_bytes, deadline)?;
+        let resp_bytes = read_frame_overlapped(pipe_guard.0, &io_event, None, deadline)?;
+        serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())
     }
 }
