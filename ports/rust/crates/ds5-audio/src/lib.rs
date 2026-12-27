@@ -18,7 +18,9 @@ pub use dsp_haptics::{
 pub use dsp_mic::{MicDspConfig, MicDspProcessor, MicDspTelemetry};
 pub use error::AudioError;
 pub use fft::SpectrumAnalyzer16;
-pub use live_worker::{BtHapticsSink, LiveHapticsStatus, LiveHapticsWorker, LiveSinkMode};
+pub use live_worker::{
+    BtHapticsSink, LiveHapticsStatus, LiveHapticsWorker, LiveSinkMode, LiveStreamFactory,
+};
 pub use resampler::StereoLinearResampler;
 pub use session_probe::{
     ActiveAudioSession, DeniedPidCache, ProcessLoopbackMode, list_active_audio_sessions,

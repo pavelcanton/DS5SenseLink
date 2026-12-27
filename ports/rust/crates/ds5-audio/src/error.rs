@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

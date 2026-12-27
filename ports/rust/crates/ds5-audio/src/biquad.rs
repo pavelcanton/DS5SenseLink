@@ -7,7 +7,8 @@ use std::f64::consts::{PI, SQRT_2};
 use crate::error::AudioError;
 
 const MAX_SAMPLE_RATE: u32 = 768_000;
-const DENORMAL_FLUSH: f64 = 1e-30;
+const MAX_PEAKING_Q: f64 = 64.0;
+const DENORMAL_FLUSH: f64 = 1e-20;
 const STATE_BOUND: f64 = 1e100;
 
 #[derive(Debug, Clone, Copy)]
@@ -72,12 +73,16 @@ impl BiquadFilter {
         let b1 = if highpass { -2.0 * b0 } else { 2.0 * b0 };
         let b2 = b0;
 
-        if !(b0 > 0.0
+        if !(b0.is_finite()
+            && a1.is_finite()
+            && a2.is_finite()
+            && b0 > 0.0
             && s * s >= 1e-11
             && c * c >= 1e-11
             && (1.0 + a1 + a2) > 0.0
             && (1.0 - a1 + a2) > 0.0
-            && a2.abs() < 1.0)
+            && a2.abs() < 1.0
+            && a1.abs() < 1.0 + a2)
         {
             return Err(AudioError::InvalidConfig(format!(
                 "singular Butterworth filter at {cutoff_hz} Hz / {sample_rate} Hz"
@@ -97,6 +102,8 @@ impl BiquadFilter {
     }
 
     /// Audio EQ Cookbook peaking EQ biquad for Studio DSP v2 3-band VCM shaping.
+    /// Validates `sample_rate`, `center_hz`, `q`, finiteness of `gain_db`, and Jury stability
+    /// (`|a2| < 1.0` and `|a1| < 1.0 + a2`) strictly BEFORE early unity bypass (`MATH-003`).
     pub fn peaking_eq(
         center_hz: f64,
         q: f64,
@@ -106,41 +113,75 @@ impl BiquadFilter {
         if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
             return Err(AudioError::InvalidConfig("invalid sample_rate".into()));
         }
-        if !gain_db.is_finite() || gain_db.abs() < 1e-3 {
-            return Ok(Self::bypass());
+        if !gain_db.is_finite() {
+            return Err(AudioError::InvalidConfig(
+                "non-finite peaking EQ gain_db".into(),
+            ));
         }
-        let clamped_db = gain_db.clamp(-12.0, 12.0);
         let sr = f64::from(sample_rate);
         if !center_hz.is_finite()
             || center_hz <= 5.0
             || center_hz >= sr * 0.48
             || !q.is_finite()
             || q <= 0.1
+            || q > MAX_PEAKING_Q
         {
             return Err(AudioError::InvalidConfig(
                 "invalid peaking EQ parameters".into(),
             ));
         }
+        let clamped_db = gain_db.clamp(-12.0, 12.0);
         let a = 10.0_f64.powf(clamped_db / 40.0);
         let w0 = 2.0 * PI * center_hz / sr;
         let cos_w0 = w0.cos();
         let alpha = w0.sin() / (2.0 * q);
         let a0 = 1.0 + alpha / a;
+        if !a0.is_finite() || a0 <= 0.0 {
+            return Err(AudioError::InvalidConfig(
+                "singular peaking EQ denominator".into(),
+            ));
+        }
         let b0 = (1.0 + alpha * a) / a0;
         let b1 = (-2.0 * cos_w0) / a0;
         let b2 = (1.0 - alpha * a) / a0;
         let a1 = (-2.0 * cos_w0) / a0;
         let a2 = (1.0 - alpha / a) / a0;
+        if !(b0.is_finite()
+            && b1.is_finite()
+            && b2.is_finite()
+            && a1.is_finite()
+            && a2.is_finite()
+            && a2.abs() < 1.0
+            && a1.abs() < 1.0 + a2)
+        {
+            return Err(AudioError::InvalidConfig(
+                "unstable peaking EQ poles failed Jury stability".into(),
+            ));
+        }
+        if gain_db.abs() < 1e-3 {
+            return Ok(Self::bypass());
+        }
         Ok(Self::from_coeffs(b0, b1, b2, a1, a2))
     }
 
     #[inline]
     pub fn process_sample(&mut self, input: f64) -> f64 {
-        let x = if input.is_finite() { input } else { 0.0 };
+        if !input.is_finite() || input.abs() > STATE_BOUND {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            return 0.0;
+        }
+        let x = input;
         let y = self.b0 * x + self.z1;
         let next_z1 = self.b1 * x - self.a1 * y + self.z2;
         let next_z2 = self.b2 * x - self.a2 * y;
-        if y.abs() > STATE_BOUND || next_z1.abs() > STATE_BOUND || next_z2.abs() > STATE_BOUND {
+        if !y.is_finite()
+            || !next_z1.is_finite()
+            || !next_z2.is_finite()
+            || y.abs() > STATE_BOUND
+            || next_z1.abs() > STATE_BOUND
+            || next_z2.abs() > STATE_BOUND
+        {
             self.z1 = 0.0;
             self.z2 = 0.0;
             return 0.0;

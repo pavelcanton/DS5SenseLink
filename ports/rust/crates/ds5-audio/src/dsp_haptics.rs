@@ -18,6 +18,11 @@ pub const BT_HAPTICS_TLV_BYTES: usize = 64;
 
 const TRANSIENT_FAST_TAU_S: f64 = 0.002;
 const TRANSIENT_SLOW_TAU_S: f64 = 0.045;
+const ENV_DENORMAL_FLUSH: f64 = 1e-15;
+const SUB_ZC_HYST: f64 = 1e-3;
+const MIN_SUB_HPF_HZ: f64 = 28.0;
+const MAX_SPEAKER_GAIN: f32 = 2.0;
+const MAX_RUMBLE_GAIN: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,6 +128,8 @@ impl Default for HapticsConfig {
 }
 
 impl HapticsConfig {
+    /// Strictly validates parameter ranges AND filter realizability so `validate()` and
+    /// `AudioToHapticsProcessor::new()` are guaranteed 1:1 aligned (`BUG-005`).
     pub fn validate(&self) -> Result<(), AudioError> {
         if !(321..=768_000).contains(&self.sample_rate) {
             return Err(AudioError::InvalidConfig("sample_rate out of range".into()));
@@ -155,7 +162,9 @@ impl HapticsConfig {
                 "speaker_passthrough_gain out of range".into(),
             ));
         }
-        if !self.rumble_vcm_gain.is_finite() || !(0.0..=2.0).contains(&self.rumble_vcm_gain) {
+        if !self.rumble_vcm_gain.is_finite()
+            || !(0.0..=MAX_RUMBLE_GAIN).contains(&self.rumble_vcm_gain)
+        {
             return Err(AudioError::InvalidConfig(
                 "rumble_vcm_gain out of range".into(),
             ));
@@ -186,6 +195,16 @@ impl HapticsConfig {
                 "sub_harmonic_mix out of range".into(),
             ));
         }
+
+        // Exact filter construction parity check (`BUG-005`)
+        let sr = self.sample_rate;
+        let _ = BiquadFilter::butterworth_coeffs(self.hpf_cutoff_hz, sr, true)?;
+        let _ = BiquadFilter::butterworth_coeffs(self.hpf_cutoff_hz.max(MIN_SUB_HPF_HZ), sr, true)?;
+        let _ = BiquadFilter::butterworth_coeffs(self.crossover_hz, sr, false)?;
+        let _ = BiquadFilter::butterworth_coeffs(75.0, sr, false)?;
+        let _ = BiquadFilter::peaking_eq(55.0, 1.0, self.eq_sub_db, sr)?;
+        let _ = BiquadFilter::peaking_eq(120.0, 1.1, self.eq_punch_db, sr)?;
+        let _ = BiquadFilter::peaking_eq(260.0, 1.2, self.eq_texture_db, sr)?;
         Ok(())
     }
 }
@@ -215,7 +234,8 @@ impl RumbleToVcmSynthesizer {
         self.phase_light = 0.0;
     }
 
-    /// Add 60 Hz heavy + 160 Hz light rumble oscillation directly into planar VCM output slices.
+    /// Add 60 Hz heavy + 160 Hz light rumble oscillation directly into planar VCM output slices,
+    /// sanitizing non-finite output elements and applying smooth `tanh` soft-limiting (`MATH-005`).
     pub fn synthesize_add(
         &mut self,
         left_motor: u8,
@@ -225,20 +245,42 @@ impl RumbleToVcmSynthesizer {
         out_r: &mut [f32],
     ) {
         let n = out_l.len().min(out_r.len());
-        if n == 0 || (left_motor == 0 && right_motor == 0) || !gain.is_finite() || gain <= 0.0 {
+        if n == 0 {
             return;
         }
-        let amp_h = (f64::from(left_motor) / 255.0) * gain;
-        let amp_l = (f64::from(right_motor) / 255.0) * gain;
+        if (left_motor == 0 && right_motor == 0) || !gain.is_finite() || gain <= 0.0 {
+            for i in 0..n {
+                if !out_l[i].is_finite() {
+                    out_l[i] = 0.0;
+                }
+                if !out_r[i].is_finite() {
+                    out_r[i] = 0.0;
+                }
+            }
+            return;
+        }
+        let safe_gain = gain.min(MAX_RUMBLE_GAIN);
+        let amp_h = (f64::from(left_motor) / 255.0) * safe_gain;
+        let amp_l = (f64::from(right_motor) / 255.0) * safe_gain;
         let sr = f64::from(self.sample_rate);
         let inc_h = TAU * HEAVY_RUMBLE_HZ / sr;
         let inc_l = TAU * LIGHT_RUMBLE_HZ / sr;
 
         for i in 0..n {
+            let base_l = if out_l[i].is_finite() {
+                f64::from(out_l[i])
+            } else {
+                0.0
+            };
+            let base_r = if out_r[i].is_finite() {
+                f64::from(out_r[i])
+            } else {
+                0.0
+            };
             let hv = self.phase_heavy.sin() * amp_h;
             let lt = self.phase_light.sin() * amp_l;
-            out_l[i] = (f64::from(out_l[i]) + hv * 0.9 + lt * 0.25).clamp(-1.0, 1.0) as f32;
-            out_r[i] = (f64::from(out_r[i]) + hv * 0.35 + lt * 0.9).clamp(-1.0, 1.0) as f32;
+            out_l[i] = (base_l + hv * 0.9 + lt * 0.25).tanh() as f32;
+            out_r[i] = (base_r + hv * 0.35 + lt * 0.9).tanh() as f32;
             self.phase_heavy = (self.phase_heavy + inc_h) % TAU;
             self.phase_light = (self.phase_light + inc_l) % TAU;
         }
@@ -258,8 +300,9 @@ pub struct AudioToHapticsProcessor {
     eq_punch_r: BiquadFilter,
     eq_tex_l: BiquadFilter,
     eq_tex_r: BiquadFilter,
-    // Sub-harmonic synthesizer (flip-flop zero-crossing octave divider + 75 Hz LPF)
+    // Sub-harmonic synthesizer (hysteresis zero-crossing octave divider + 75 Hz LPF + >=28 Hz subsonic HPF)
     sub_lpf: BiquadFilter,
+    sub_hpf: BiquadFilter,
     sub_prev_sign: bool,
     sub_flip: f64,
     sub_env: f64,
@@ -285,6 +328,8 @@ impl AudioToHapticsProcessor {
         let eq_tex_l = BiquadFilter::peaking_eq(260.0, 1.2, config.eq_texture_db, sr)?;
         let eq_tex_r = BiquadFilter::peaking_eq(260.0, 1.2, config.eq_texture_db, sr)?;
         let sub_lpf = BiquadFilter::butterworth_lowpass(75.0, sr)?;
+        let sub_hpf =
+            BiquadFilter::butterworth_highpass(config.hpf_cutoff_hz.max(MIN_SUB_HPF_HZ), sr)?;
 
         let dt = 1.0 / f64::from(sr);
         let alpha_fast = 1.0 - (-dt / TRANSIENT_FAST_TAU_S).exp();
@@ -303,6 +348,7 @@ impl AudioToHapticsProcessor {
             eq_tex_l,
             eq_tex_r,
             sub_lpf,
+            sub_hpf,
             sub_prev_sign: false,
             sub_flip: 1.0,
             sub_env: 0.0,
@@ -329,9 +375,12 @@ impl AudioToHapticsProcessor {
         self.eq_tex_l.reset();
         self.eq_tex_r.reset();
         self.sub_lpf.reset();
+        self.sub_hpf.reset();
+        self.sub_prev_sign = false;
+        self.sub_flip = 1.0;
+        self.sub_env = 0.0;
         self.env_fast = 0.0;
         self.env_slow = 0.0;
-        self.sub_env = 0.0;
     }
 
     /// Zero-allocation planar processing writing stereo VCM haptics into `out_l` / `out_r`.
@@ -386,6 +435,12 @@ impl AudioToHapticsProcessor {
                 let en = rl.abs().max(rr.abs());
                 self.env_fast += self.alpha_fast * (en - self.env_fast);
                 self.env_slow += self.alpha_slow * (en - self.env_slow);
+                if !self.env_fast.is_finite() || self.env_fast.abs() < ENV_DENORMAL_FLUSH {
+                    self.env_fast = 0.0;
+                }
+                if !self.env_slow.is_finite() || self.env_slow.abs() < ENV_DENORMAL_FLUSH {
+                    self.env_slow = 0.0;
+                }
                 let tr = ((self.env_fast - self.env_slow) * 4.0).clamp(0.0, 2.0);
                 if tr > 0.0 {
                     eff_gain = hgain * (1.0 + boost * tr);
@@ -394,11 +449,6 @@ impl AudioToHapticsProcessor {
 
             let mut vl = self.lpf_l.process_sample(rl) * eff_gain;
             let mut vr = self.lpf_r.process_sample(rr) * eff_gain;
-
-            if hpf_on {
-                vl = self.hpf_l.process_sample(vl);
-                vr = self.hpf_r.process_sample(vr);
-            }
 
             if eq_on {
                 vl = self.eq_tex_l.process_sample(
@@ -413,15 +463,40 @@ impl AudioToHapticsProcessor {
 
             if v2 && sub_mix > 0.0 {
                 let mono = 0.5 * (vl + vr);
-                let sign = mono >= 0.0;
-                if sign && !self.sub_prev_sign {
-                    self.sub_flip = -self.sub_flip;
+                let mag = mono.abs();
+                if mono > SUB_ZC_HYST {
+                    if !self.sub_prev_sign {
+                        self.sub_flip = -self.sub_flip;
+                        self.sub_prev_sign = true;
+                    }
+                } else if mono < -SUB_ZC_HYST {
+                    self.sub_prev_sign = false;
                 }
-                self.sub_prev_sign = sign;
-                self.sub_env += self.alpha_slow * (mono.abs() - self.sub_env);
-                let sub = self.sub_lpf.process_sample(self.sub_flip * self.sub_env) * sub_mix;
+
+                if mag >= SUB_ZC_HYST {
+                    self.sub_env += self.alpha_slow * (mag - self.sub_env);
+                } else {
+                    self.sub_env += self.alpha_fast * (0.0 - self.sub_env);
+                }
+                if !self.sub_env.is_finite() || self.sub_env.abs() < ENV_DENORMAL_FLUSH {
+                    self.sub_env = 0.0;
+                }
+
+                let drive = if self.sub_env >= SUB_ZC_HYST {
+                    self.sub_flip * self.sub_env
+                } else {
+                    0.0
+                };
+                let shaped = self.sub_lpf.process_sample(drive);
+                let sub = self.sub_hpf.process_sample(shaped) * sub_mix;
                 vl += sub;
                 vr += sub;
+            }
+
+            // Apply user subsonic HPF AFTER sub-harmonic mixing so 20 Hz subsonics cannot bypass HPF (`MATH-007`).
+            if hpf_on {
+                vl = self.hpf_l.process_sample(vl);
+                vr = self.hpf_r.process_sample(vr);
             }
 
             if limiter {
@@ -483,6 +558,7 @@ pub fn encode_bt_haptics_tlv(
 
 /// Zero-allocation packer writing 4-channel interleaved 16-bit PCM `[FL, FR, VCM_L, VCM_R]`
 /// (channel mask `0x0033`) into `out`, returning the number of `i16` samples written (`n * 4`).
+/// Supports `speaker_gain` up to `2.0` matching v0.8.3 parity (`MATH-004`).
 pub fn pack_4ch_usb_pcm16_into(
     spk_l: &[f32],
     spk_r: &[f32],
@@ -498,14 +574,16 @@ pub fn pack_4ch_usb_pcm16_into(
         .min(vcm_r.len())
         .min(out.len() / 4);
     let g = if speaker_gain.is_finite() && speaker_gain > 0.0 {
-        speaker_gain.min(1.0)
+        speaker_gain.min(MAX_SPEAKER_GAIN)
     } else {
         0.0
     };
     for i in 0..n {
         let base = i * 4;
-        out[base] = to_i16(spk_l[i] * g);
-        out[base + 1] = to_i16(spk_r[i] * g);
+        let sl = if spk_l[i].is_finite() { spk_l[i] } else { 0.0 };
+        let sr = if spk_r[i].is_finite() { spk_r[i] } else { 0.0 };
+        out[base] = to_i16(sl * g);
+        out[base + 1] = to_i16(sr * g);
         out[base + 2] = to_i16(vcm_l[i]);
         out[base + 3] = to_i16(vcm_r[i]);
     }
@@ -539,4 +617,37 @@ fn to_i16(v: f32) -> i16 {
     (v.clamp(-1.0, 1.0) * 32767.0)
         .round()
         .clamp(-32768.0, 32767.0) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_011_envelopes_flush_to_exact_zero_without_subnormal_trap() {
+        let Ok(mut proc) = AudioToHapticsProcessor::new(HapticsConfig {
+            dsp_v2_enabled: true,
+            sub_harmonic_mix: 0.8,
+            haptics_mode: HapticsMode::TransientCenterDuck,
+            ..Default::default()
+        }) else {
+            return;
+        };
+        let impulse = [0.8f32; 2048];
+        let mut out_l = [0.0f32; 2048];
+        let mut out_r = [0.0f32; 2048];
+        proc.process_block(&impulse, &impulse, &mut out_l, &mut out_r);
+        assert!(proc.env_fast > 0.0 && proc.env_slow > 0.0 && proc.sub_env > 0.0);
+
+        let silence = [0.0f32; 2048];
+        // Run 2 seconds of silence (48 blocks * 2048 = 98_304 samples > 35 * tau_slow)
+        for _ in 0..48 {
+            proc.process_block(&silence, &silence, &mut out_l, &mut out_r);
+        }
+        assert_eq!(proc.env_fast, 0.0);
+        assert_eq!(proc.env_slow, 0.0);
+        assert_eq!(proc.sub_env, 0.0);
+        assert_eq!(out_l[2047], 0.0);
+        assert_eq!(out_r[2047], 0.0);
+    }
 }

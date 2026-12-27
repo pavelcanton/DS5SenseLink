@@ -65,24 +65,46 @@ fn biquad_and_haptics_v083_parity_and_dsp_v2_bounds() -> TestResult {
         "expected strong 80Hz haptic output, got rms={rms}"
     );
 
-    // DSP v2 with 28 Hz subsonic HPF + 3-band EQ + Sub-Harmonic Synth + Limiter stays bounded <= 1.0
+    // DSP v2 with 28 Hz subsonic HPF + 3-band EQ + Sub-Harmonic Synth + Limiter on IN-PHASE
+    // stereo signal (fixing TEST-009 anti-phase mono==0 blind spot) stays bounded <= 1.0
+    // and genuinely synthesizes sub-harmonic energy vs sub_harmonic_mix == 0.0.
     let cfg_v2 = HapticsConfig {
         dsp_v2_enabled: true,
         hpf_subsonic_enabled: true,
         eq_sub_db: 6.0,
         eq_punch_db: 4.0,
         eq_texture_db: 3.0,
-        sub_harmonic_mix: 0.5,
+        sub_harmonic_mix: 0.6,
         vcm_limiter_enabled: true,
         haptics_mode: HapticsMode::TransientCenterDuck,
         ..HapticsConfig::default()
     };
+    let cfg_v2_no_sub = HapticsConfig {
+        sub_harmonic_mix: 0.0,
+        ..cfg_v2.clone()
+    };
     let mut proc_v2 = AudioToHapticsProcessor::new(cfg_v2)?;
-    left.fill(1.0);
-    right.fill(-1.0);
+    let mut proc_v2_no_sub = AudioToHapticsProcessor::new(cfg_v2_no_sub)?;
+    for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+        let s = (2.0 * std::f32::consts::PI * 90.0 * (i as f32) / 48_000.0).sin() * 0.7;
+        *l = s;
+        *r = s; // In-phase stereo so mono = 0.5 * (vl + vr) != 0.0!
+    }
+    let mut vcm_no_sub_l = vec![0.0f32; 512];
+    let mut vcm_no_sub_r = vec![0.0f32; 512];
     proc_v2.process_block(&left, &right, &mut vcm_l, &mut vcm_r);
+    proc_v2_no_sub.process_block(&left, &right, &mut vcm_no_sub_l, &mut vcm_no_sub_r);
     assert!(vcm_l.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
     assert!(vcm_r.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    let sub_diff: f32 = vcm_l
+        .iter()
+        .zip(vcm_no_sub_l.iter())
+        .map(|(a, b)| (a - b).abs())
+        .sum();
+    assert!(
+        sub_diff > 1.0,
+        "in-phase sub-harmonic synthesizer must alter VCM waveform, got diff={sub_diff}"
+    );
 
     let tlv = encode_bt_haptics_tlv(&vcm_l, &vcm_r)?;
     assert_eq!(tlv.len(), 64);
