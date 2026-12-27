@@ -1,30 +1,47 @@
+#![forbid(unsafe_code)]
+
 //! Strictly allowlisted guided repair actions (ZERO shell execution, ZERO `steam://` auto-launch).
 
-use ds5_audio::unmute_and_set_dualsense_haptics_volume;
 use ds5_safety::pii::scrub_pii;
 
 use crate::models::{DoctorActionId, DoctorActionResult};
-use crate::win32_probe::open_ms_settings_uri;
+use crate::win32_probe::{
+    DoctorActionBackend, Win32DoctorActionBackend, is_allowlisted_ms_settings_uri,
+};
+
+const RECOMMENDED_MIC_GAIN_SCALAR: f32 = 0.75; // 48 / 64
 
 pub fn run_doctor_action(
     action: DoctorActionId,
     steam_app_id: Option<u32>,
     dry_run: bool,
 ) -> DoctorActionResult {
+    run_doctor_action_with_backend(&Win32DoctorActionBackend, action, steam_app_id, dry_run)
+}
+
+pub fn run_doctor_action_with_backend(
+    backend: &dyn DoctorActionBackend,
+    action: DoctorActionId,
+    steam_app_id: Option<u32>,
+    dry_run: bool,
+) -> DoctorActionResult {
     match action {
         DoctorActionId::OpenWindowsSound => open_uri_action(
+            backend,
             action,
             "ms-settings:sound",
             "Opened Windows Sound Settings.",
             dry_run,
         ),
         DoctorActionId::OpenWindowsBluetooth => open_uri_action(
+            backend,
             action,
             "ms-settings:bluetooth",
             "Opened Windows Bluetooth & Devices Settings.",
             dry_run,
         ),
         DoctorActionId::OpenWindowsStartup => open_uri_action(
+            backend,
             action,
             "ms-settings:startupapps",
             "Opened Windows Startup Apps Settings.",
@@ -70,7 +87,7 @@ pub fn run_doctor_action(
                             .into(),
                 };
             }
-            match unmute_and_set_dualsense_haptics_volume(1.0) {
+            match backend.fix_dualsense_haptics_volume(1.0) {
                 Ok(name) => DoctorActionResult {
                     ok: true,
                     action,
@@ -87,32 +104,47 @@ pub fn run_doctor_action(
                 },
             }
         }
-        DoctorActionId::FixDualSenseMicGain => DoctorActionResult {
-            ok: true,
-            action,
-            changed: false,
-            message: "Use Hardware Deck Mic Gain slider (recommended 48/64) and verify DualSense mic in Windows Sound Settings.".into(),
-        },
+        DoctorActionId::FixDualSenseMicGain => {
+            if dry_run {
+                return DoctorActionResult {
+                    ok: true,
+                    action,
+                    changed: false,
+                    message:
+                        "Dry-run: would unmute and set the DualSense USB microphone capture gain to 75% (48/64)."
+                            .into(),
+                };
+            }
+            match backend.fix_dualsense_mic_gain(RECOMMENDED_MIC_GAIN_SCALAR) {
+                Ok(name) => DoctorActionResult {
+                    ok: true,
+                    action,
+                    changed: true,
+                    message: scrub_pii(&format!(
+                        "Unmuted DualSense microphone ({name}) and set capture gain to 75% (48/64)."
+                    )),
+                },
+                Err(e) => DoctorActionResult {
+                    ok: false,
+                    action,
+                    changed: false,
+                    message: scrub_pii(&format!(
+                        "DualSense microphone gain update failed: {e} (also check Hardware Deck Mic Gain 48/64)."
+                    )),
+                },
+            }
+        }
     }
 }
 
 fn open_uri_action(
+    backend: &dyn DoctorActionBackend,
     action: DoctorActionId,
     allowlisted_uri: &str,
     ok_msg: &str,
     dry_run: bool,
 ) -> DoctorActionResult {
-    if !matches!(
-        allowlisted_uri,
-        "ms-settings:sound" | "ms-settings:bluetooth" | "ms-settings:startupapps"
-    ) {
-        return DoctorActionResult {
-            ok: false,
-            action,
-            changed: false,
-            message: "Refused non-allowlisted URI.".into(),
-        };
-    }
+    debug_assert!(is_allowlisted_ms_settings_uri(allowlisted_uri));
     if dry_run {
         return DoctorActionResult {
             ok: true,
@@ -121,7 +153,7 @@ fn open_uri_action(
             message: format!("Dry-run: would open {allowlisted_uri}"),
         };
     }
-    match open_ms_settings_uri(allowlisted_uri) {
+    match backend.open_settings_uri(allowlisted_uri) {
         Ok(()) => DoctorActionResult {
             ok: true,
             action,

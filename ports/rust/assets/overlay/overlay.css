@@ -297,9 +297,9 @@ html[data-ov-layout="compact"] #ov-gyro-val { min-width: 0; max-width: 100%; tex
 /* OBS /overlay v2 CSP-Pure Layouts (minimal, bar/strip) */
 html[data-ov-layout="minimal"] .hud-shell { min-width: 0; max-width: min(380px, calc(100vw - 0.9rem)); padding: 0.4rem 0.62rem 0.5rem; gap: 0.32rem; }
 html[data-ov-layout="minimal"] #ov-trig-canvas,
-html[data-ov-layout="minimal"] #ov-sec-haptics,
-html[data-ov-layout="minimal"] #ov-sec-gyro,
-html[data-ov-layout="minimal"] #ov-trig-fb { display: none; }
+html[data-ov-layout="minimal"] #ov-trig-fb,
+html[data-ov-layout="minimal"]:not([data-ov-custom-show="1"]) #ov-sec-haptics,
+html[data-ov-layout="minimal"]:not([data-ov-custom-show="1"]) #ov-sec-gyro { display: none; }
 html[data-ov-layout="minimal"] .hud-section { padding: 0.32rem 0.48rem; }
 
 html[data-ov-layout="bar"] .hud-shell,
@@ -324,12 +324,14 @@ html[data-ov-layout="bar"] #ov-trig-canvas,
 html[data-ov-layout="strip"] #ov-trig-canvas,
 html[data-ov-layout="bar"] #ov-trig-fb,
 html[data-ov-layout="strip"] #ov-trig-fb,
-html[data-ov-layout="bar"] #ov-sec-gyro,
-html[data-ov-layout="strip"] #ov-sec-gyro { display: none; }
+html[data-ov-layout="bar"]:not([data-ov-custom-show="1"]) #ov-sec-gyro,
+html[data-ov-layout="strip"]:not([data-ov-custom-show="1"]) #ov-sec-gyro { display: none; }
+html[data-ov-layout="bar"] .ov-gyro-canvas,
+html[data-ov-layout="strip"] .ov-gyro-canvas { width: 54px; height: 54px; }
 html[data-ov-layout="bar"] .hud-section,
 html[data-ov-layout="strip"] .hud-section { min-width: 0; flex: 1 1 auto; padding: 0.28rem 0.44rem; overflow: hidden; }
-html[data-ov-layout="bar"] #ov-sec-pad,
-html[data-ov-layout="strip"] #ov-sec-pad { flex: 0 0 auto; min-width: max-content; overflow: hidden; }
+html[data-ov-layout="bar"] .hud-pad-sec,
+html[data-ov-layout="strip"] .hud-pad-sec { flex: 0 0 auto; min-width: max-content; overflow: hidden; }
 html[data-ov-layout="bar"] .sec-head,
 html[data-ov-layout="strip"] .sec-head { white-space: nowrap; gap: 0.25rem; }
 html[data-ov-layout="bar"] .hud-game,
@@ -467,7 +469,9 @@ html[data-ov-scale="125"] .hud-shell,
 html[data-ov-scale="150"] .hud-shell { transform: scale(var(--ov-scale)); transform-origin: top left; min-width: 0; max-width: calc((100vw - 1rem) / var(--ov-scale)); }
 html[data-ov-scale="150"] .hud-shell { margin: 0.35rem; flex-wrap: wrap; }
 html[data-ov-scale="150"] .hud-body { flex-wrap: wrap; }
+html[data-ov-scale="150"][data-ov-layout="bar"] .hud-section,
 html[data-ov-scale="150"][data-ov-layout="strip"] .hud-section { flex: 1 1 140px; min-width: 0; }
+html[data-ov-scale="150"][data-ov-layout="bar"] .hud-pad-sec,
 html[data-ov-scale="150"][data-ov-layout="strip"] .hud-pad-sec { flex: 0 1 104px; min-width: 0; }
 
 html[data-ov-hide-offline="1"][data-ov-offline="1"] #hud-root {

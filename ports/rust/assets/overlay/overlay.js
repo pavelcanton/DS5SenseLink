@@ -3,36 +3,42 @@
 
 (function () {
   const $ = (id) => document.getElementById(id);
+  const hasOwn = typeof Object.hasOwn === "function"
+    ? (obj, key) => Boolean(obj) && Object.hasOwn(obj, key)
+    : (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+  const nullDict = (entries) => Object.assign(Object.create(null), entries);
+  const dictGet = (map, key) => (hasOwn(map, key) ? map[key] : undefined);
+
   const VALID_SECTIONS = new Set(["triggers", "haptics", "gyro", "battery", "pad"]);
   const VALID_LAYOUTS = new Set(["full", "compact", "minimal", "bar", "strip"]);
   const VALID_THEMES = new Set(["dark", "light", "glass", "minimal", "esports", "chroma"]);
   const OPACITY_BUCKETS = [0, 25, 50, 75, 90, 100];
   const SCALE_BUCKETS = [75, 85, 100, 115, 125, 150];
-  const LABELS = {
-    en: {
+  const LABELS = nullDict({
+    en: nullDict({
       offline: "OFFLINE", reconnecting: "RECONNECTING", bat: "BAT", batErr: "BAT ERR",
       paused: "PAUSED", idle: "IDLE", yield: "YIELD", act: "ACT", defaultProfile: "DEFAULT",
       triggers: "TRIGGERS L2 / R2", haptics: "VCM HAPTICS", gyro: "GYRO / TILT", pad: "INPUT PAD",
-    },
-    ru: {
+    }),
+    ru: nullDict({
       offline: "ОЖИДАНИЕ", reconnecting: "ПОДКЛЮЧЕНИЕ", bat: "ЗАРЯД", batErr: "ЗАРЯД ОШ.",
       paused: "ПАУЗА", idle: "ПОКОЙ", yield: "УСТУПКА", act: "АКТ", defaultProfile: "По умолчанию",
       triggers: "КУРКИ L2 / R2", haptics: "VCM ХАПТИКА", gyro: "ГИРОСКОП", pad: "ГЕЙМПАД",
-    },
-  };
-  const ARIA_RU = {
+    }),
+  });
+  const ARIA_RU = nullDict({
     "hud-root": "Оверлей телеметрии DS5SenseLink", "ov-sec-triggers": "Адаптивные курки",
     "ov-l2-bar": "Ход левого курка L2", "ov-r2-bar": "Ход правого курка R2",
     "ov-trig-canvas": "Кривые сопротивления курков L2 и R2", "ov-sec-haptics": "VCM хаптика",
     "ov-vcm-l": "Уровень левого канала VCM", "ov-vcm-r": "Уровень правого канала VCM",
     "ov-sec-gyro": "Гироскоп и наклон", "ov-gyro-canvas": "Индикатор наклона гироскопа",
     "ov-sec-pad": "Силуэт ввода DualSense", "ov-pad-svg": "Силуэт кнопок и стиков DualSense",
-  };
-  const MOTOR_STATUS_RU = {
+  });
+  const MOTOR_STATUS_RU = nullDict({
     idle: "ожидание", standby: "готов", resisting: "упор", vibrating: "вибрация",
     weapon_ready: "взвод", weapon_wall: "барьер", weapon_fired: "выстрел", active: "активен",
-  };
-  const SOURCE_RU = {
+  });
+  const SOURCE_RU = nullDict({
     DEFAULT: "По умолчанию",
     GAME_PROFILE: "Профиль",
     PROFILE: "Профиль",
@@ -44,39 +50,51 @@
     AUTO_YIELD: "Авто-уступка",
     NATIVE_USB_YIELD: "Родной DualSense",
     DIRECT_HID_YIELD: "Прямой мод",
-  };
-  const EASY_PRESET_RU = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
-  const MODE_RU = { usb: "USB", bluetooth: "Bluetooth", mock: "Демо" };
-  const SINK_RU = { usb_4ch: "USB 4-кан.", bt_0x32: "BT 0x32", mock: "Демо", live: "Активна" };
+  });
+  const EASY_PRESET_RU = nullDict({ auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" });
+  const MODE_RU = nullDict({ usb: "USB", bluetooth: "Bluetooth", mock: "Демо" });
+  const SINK_RU = nullDict({ usb_4ch: "USB 4-кан.", bt_0x32: "BT 0x32", mock: "Демо", live: "Активна" });
 
   function localizeOverlaySource(src, lbl) {
+    const rawSrc = String(src ?? "");
+    const rawLbl = String(lbl ?? "");
     if (activeLang !== "ru") {
-      return !lbl || lbl.toLowerCase() === src.toLowerCase() ? src : `${src}: ${lbl}`;
+      return !rawLbl || rawLbl.toLowerCase() === rawSrc.toLowerCase() ? rawSrc : `${rawSrc}: ${rawLbl}`;
     }
-    const lowLbl = String(lbl || "").toLowerCase();
+    const lowLbl = rawLbl.toLowerCase();
     if (lowLbl.startsWith("easy:")) {
       const presetKey = lowLbl.slice(5);
-      return `Режим: ${EASY_PRESET_RU[presetKey] || presetKey}`;
+      return `Режим: ${dictGet(EASY_PRESET_RU, presetKey) || presetKey}`;
     }
-    const srcRu = SOURCE_RU[String(src || "").toUpperCase()] || src;
-    if (!lbl || lowLbl === String(src || "").toLowerCase()) return srcRu;
-    return `${srcRu}: ${lbl}`;
+    const srcRu = dictGet(SOURCE_RU, rawSrc.toUpperCase()) || rawSrc;
+    if (!rawLbl || lowLbl === rawSrc.toLowerCase()) return srcRu;
+    return `${srcRu}: ${rawLbl}`;
   }
+
   const WS_BASE_BACKOFF_MS = 500;
   const WS_MAX_BACKOFF_MS = 15000;
+  const WS_STALE_TIMEOUT_MS = 25000;
+  const WS_WATCHDOG_CHECK_MS = 5000;
+  const ANALOG_THROTTLE_MS = 32;
   const TRIG_W = 320;
   const TRIG_H = 72;
   const GYRO_SIZE = 110;
+  const nowTimeMs = () => (typeof Date.now === "function" ? Date.now() : 0);
   const hasMatchMedia = typeof window.matchMedia === "function";
   const mqForced = hasMatchMedia ? window.matchMedia("(forced-colors: active)") : null;
   const mqLight = hasMatchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
 
   let ws = null;
   let wsOpen = false;
+  let unloading = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let hasConnectedOnce = false;
   let wsTelemetryEpoch = 0;
+  let lastWsRxMs = 0;
+  let watchdogTimer = null;
+  let inFlightFetchCtrl = null;
+  let inFlightFetchTimer = null;
   let batteryHidden = false;
   let padVisible = false;
   let showRawExe = false;
@@ -84,13 +102,25 @@
   let activeTheme = "dark";
   let activeLayout = "full";
   let obsVisible = true;
+  let obsActive = true;
   let latestPausedSnap = null;
   let lastLightbarHex = "", lastTrigKey = "", lastGyroKey = "", lastTrigArgs = null, lastGyroArgs = null;
-  let lastDomSig = "", domSkipFrames = 0, domFlushTimer = null, pendingAnalog = null;
-  const DOM_FRAME_STRIDE = 6, DOM_IDLE_FLUSH_MS = 260;
+  let lastDomSig = "", lastAnalogSig = "", lastAnalogFlushMs = 0, domFlushTimer = null, pendingAnalog = null;
 
   function txt(key) {
-    return (LABELS[activeLang] || LABELS.en)[key] || LABELS.en[key] || "";
+    const langTable = dictGet(LABELS, activeLang) || LABELS.en;
+    return dictGet(langTable, key) || dictGet(LABELS.en, key) || "";
+  }
+
+  function safeNum(val, fb = 0) {
+    if (typeof val === "number") return Number.isFinite(val) ? val : fb;
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed === "") return fb;
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : fb;
+    }
+    return fb;
   }
 
   function snapBucket(raw, buckets, fallback) {
@@ -113,7 +143,7 @@
     const dot = $("ov-ws-dot"); if (!dot) return;
     setClass(dot, !wsOpen || yieldActive ? "ws-dot dot-warn" : (!connected ? "ws-dot dot-offline" : "ws-dot dot-ok"));
   }
-  const safeNum = (val, fb = 0) => (val === null || val === undefined || val === "" || typeof val === "boolean" ? fb : (Number.isFinite(Number(val)) ? Number(val) : fb));
+
   const setText = (el, val) => { if (!el) return; const next = String(val); if (el.textContent !== next) el.textContent = next; };
   const setClass = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
   const setAttr = (el, name, val) => { if (!el) return; const next = String(val); if (el.getAttribute(name) !== next) el.setAttribute(name, next); };
@@ -293,7 +323,11 @@
     setText($("ov-lbl-gyro"), txt("gyro")); setText($("ov-lbl-pad"), txt("pad"));
     setText($("ov-conn"), txt("offline")); setText($("ov-battery"), `${txt("bat")} —`); setText($("ov-profile"), txt("defaultProfile"));
     setText($("ov-hap-mode"), txt("idle")); setText($("ov-pad-act"), txt("idle"));
-    if (activeLang === "ru") Object.entries(ARIA_RU).forEach(([id, lbl]) => setAttr($(id), "aria-label", lbl));
+    if (activeLang === "ru") {
+      for (const id of Object.keys(ARIA_RU)) {
+        setAttr($(id), "aria-label", ARIA_RU[id]);
+      }
+    }
 
     const rawShow = params.get("show");
     if (rawShow !== null && rawShow.trim() !== "") {
@@ -301,17 +335,18 @@
         rawShow.split(",").map((s) => s.trim().toLowerCase()).filter((s) => VALID_SECTIONS.has(s)),
       );
       if (requested.size > 0) {
+        if (root) setAttr(root, "data-ov-custom-show", "1");
         batteryHidden = !requested.has("battery");
         padVisible = requested.has("pad");
         if (root && padVisible) setAttr(root, "data-ov-pad", "1");
-        const map = {
-          triggers: $("ov-sec-triggers"),
-          haptics: $("ov-sec-haptics"),
-          gyro: $("ov-sec-gyro"),
-          pad: $("ov-sec-pad"),
-          battery: $("ov-battery"),
-        };
-        Object.entries(map).forEach(([key, node]) => {
+        const map = [
+          ["triggers", $("ov-sec-triggers")],
+          ["haptics", $("ov-sec-haptics")],
+          ["gyro", $("ov-sec-gyro")],
+          ["pad", $("ov-sec-pad")],
+          ["battery", $("ov-battery")],
+        ];
+        map.forEach(([key, node]) => {
           const hidden = !requested.has(key);
           if (node) {
             node.classList.toggle("hidden", hidden);
@@ -367,11 +402,12 @@
     const rKey = rNorm ? rNorm.map((v) => Math.round(v * 100)).join(",") : "-";
     const trigKey = `${lKey}|${rKey}|${l2Safe}|${r2Safe}|${window.devicePixelRatio || 1}|${isCompact ? 1 : 0}|${forcedColors ? 1 : 0}|${activeTheme}`;
     if (trigKey === lastTrigKey) return;
-    lastTrigKey = trigKey;
 
     const logicalH = isCompact ? 52 : TRIG_H;
     const ctx = syncCanvasDpr(canvas, TRIG_W, logicalH);
     if (!ctx) return;
+    lastTrigKey = trigKey;
+
     const pal = getOverlayPalette(canvas);
     const padX = 10; const padY = isCompact ? 6 : 8;
     const pw = TRIG_W - padX * 2; const ph = logicalH - padY * 2;
@@ -446,10 +482,11 @@
     const forcedColors = Boolean(mqForced && mqForced.matches);
     const gyroKey = `${Math.round(g[0])},${Math.round(g[1])},${Math.round(g[2])}|${Math.round(a[0])},${Math.round(a[1])},${Math.round(a[2])}|${window.devicePixelRatio || 1}|${forcedColors ? 1 : 0}|${activeTheme}`;
     if (gyroKey === lastGyroKey) return;
-    lastGyroKey = gyroKey;
 
     const ctx = syncCanvasDpr(canvas, GYRO_SIZE, GYRO_SIZE);
     if (!ctx) return;
+    lastGyroKey = gyroKey;
+
     const pal = getOverlayPalette(canvas);
     const cx = GYRO_SIZE / 2; const cy = GYRO_SIZE / 2; const r = Math.min(cx, cy) - 8;
     ctx.clearRect(0, 0, GYRO_SIZE, GYRO_SIZE);
@@ -509,15 +546,16 @@
     const el = $("ov-battery");
     if (!el || batteryHidden) return;
     const batLbl = txt("bat");
-    if (!connected) {
+    if (!connected || !inp || typeof inp !== "object") {
       setText(el, `${batLbl} —`);
       setClass(el, "hud-pill pill-info");
       return;
     }
-    const pct = safeNum(inp.battery_percent, NaN);
-    const st = inp.battery_status || "discharging";
+    const rawPct = safeNum(inp.battery_percent, NaN);
+    const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : NaN;
+    const st = typeof inp.battery_status === "string" ? inp.battery_status.trim().toLowerCase() : "discharging";
     if (st === "charging") {
-      setText(el, Number.isFinite(pct) ? `${batLbl} ${Math.round(pct)}% ⚡` : `${batLbl} ⚡`);
+      setText(el, Number.isFinite(pct) ? `${batLbl} ${pct}% ⚡` : `${batLbl} ⚡`);
       setClass(el, "hud-pill pill-accent");
     } else if (st === "error") {
       setText(el, txt("batErr"));
@@ -526,14 +564,16 @@
       setText(el, `${batLbl} —`);
       setClass(el, "hud-pill pill-info");
     } else {
-      setText(el, `${batLbl} ${Math.round(pct)}%`);
+      setText(el, `${batLbl} ${pct}%`);
       setClass(el, pct <= 15 ? "hud-pill pill-warn" : "hud-pill pill-ok");
     }
   }
 
   function flushAnalogDom(a) {
     if (!a) return;
-    domSkipFrames = 0; pendingAnalog = null;
+    pendingAnalog = null;
+    lastAnalogSig = a.sig || "";
+    lastAnalogFlushMs = nowTimeMs();
     if (domFlushTimer !== null) { clearTimeout(domFlushTimer); domFlushTimer = null; }
     const l2Bar = $("ov-l2-bar"), r2Bar = $("ov-r2-bar");
     if (l2Bar && l2Bar.value !== a.l2) l2Bar.value = a.l2;
@@ -548,12 +588,87 @@
     setText($("ov-gyro-val"), a.gyroText);
     if (padVisible) renderMiniPad(a.inp, a.connected, a.lbHex, a.l2, a.r2);
   }
+
+  function abortInFlightFetch() {
+    if (inFlightFetchTimer !== null) {
+      clearTimeout(inFlightFetchTimer);
+      inFlightFetchTimer = null;
+    }
+    if (inFlightFetchCtrl) {
+      try { inFlightFetchCtrl.abort(); } catch (_err) {}
+      inFlightFetchCtrl = null;
+    }
+  }
+
+  function stopWatchdog() {
+    if (watchdogTimer !== null) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  function startWatchdog() {
+    stopWatchdog();
+    watchdogTimer = setInterval(() => {
+      if (!wsOpen || !ws || isOverlayPaused() || unloading) return;
+      if (nowTimeMs() - lastWsRxMs > WS_STALE_TIMEOUT_MS) {
+        const stale = ws;
+        ws = null;
+        wsOpen = false;
+        try { stale.close(); } catch (_err) {}
+        resetDisconnectedHudState();
+        scheduleReconnect();
+      }
+    }, WS_WATCHDOG_CHECK_MS);
+  }
+
+  function resetDisconnectedHudState() {
+    wsTelemetryEpoch += 1;
+    abortInFlightFetch();
+    stopWatchdog();
+    latestPausedSnap = null;
+    pendingAnalog = null;
+    if (domFlushTimer !== null) {
+      clearTimeout(domFlushTimer);
+      domFlushTimer = null;
+    }
+    lastDomSig = "";
+    lastAnalogSig = "";
+    lastAnalogFlushMs = 0;
+
+    if (document.documentElement) setAttr(document.documentElement, "data-ov-offline", "1");
+    setClass($("ov-ws-dot"), "ws-dot dot-warn");
+    setAttr($("ov-conn"), "data-conn", "offline");
+    setText($("ov-conn"), txt("reconnecting"));
+    setClass($("ov-conn"), "hud-pill pill-warn");
+    renderBattery(null, false);
+    setText($("ov-hap-mode"), txt("idle"));
+    flushAnalogDom({
+      l2: 0,
+      r2: 0,
+      trigFb: "L2 0x00 · R2 0x00",
+      vcmL: 0,
+      vcmR: 0,
+      gyroText: "0, 0, 0",
+      inp: {},
+      connected: false,
+      lbHex: "#334155",
+      sig: "disconnected",
+    });
+    lastAnalogFlushMs = 0;
+    drawTriggerCurves(null, null, 0, 0);
+    drawGyroDot([0, 0, 0], [0, 0, 0]);
+  }
+
   function renderSnapshot(snap) {
-    if (!snap) return;
+    if (!snap || typeof snap !== "object") return;
     if (isOverlayPaused()) { latestPausedSnap = snap; return; }
     latestPausedSnap = null;
-    const inp = snap.input || {}, out = snap.output || {}, arb = snap.arbitration || {};
-    const audio = snap.audio || {}, live = audio.live_haptics || {};
+    const inp = snap.input && typeof snap.input === "object" ? snap.input : {};
+    const out = snap.output && typeof snap.output === "object" ? snap.output : {};
+    const arb = snap.arbitration && typeof snap.arbitration === "object" ? snap.arbitration : {};
+    const audio = snap.audio && typeof snap.audio === "object" ? snap.audio : {};
+    const live = audio.live_haptics && typeof audio.live_haptics === "object" ? audio.live_haptics : {};
     const standbyMock = Boolean(snap.is_mock && snap.explicit_mock === false);
     const connected = snap.connected !== false && !standbyMock;
     const rawMode = String(arb.connection_mode || (snap.device && snap.device.connection_mode) || "offline").toLowerCase();
@@ -561,7 +676,10 @@
     const connTag = !connected ? "offline" : arb.yield_active ? "yield" : rawMode === "usb" ? "usb" : rawMode === "bluetooth" ? "bluetooth" : "mock";
     const lbHex = connected ? rgbToHex(out.lightbar_rgb) : "#334155";
     const src = String(arb.active_source || "DEFAULT").trim() || "DEFAULT", lbl = String(arb.label || "").trim();
-    const gameTxt = arb.active_game || arb.active_game_title || (showRawExe ? arb.foreground_exe : "") || "DS5SenseLink";
+    const fgExe = typeof arb.foreground_exe === "string" ? arb.foreground_exe.trim() : "";
+    const gameTxt = (showRawExe && fgExe)
+      ? fgExe
+      : (arb.active_game || arb.active_game_title || (showRawExe ? fgExe : "") || "DS5SenseLink");
     const sig = `${wsOpen ? 1 : 0}|${connected ? 1 : 0}|${connTag}|${rawMode}|${lbHex}|${gameTxt}|${src}|${lbl}|${inp.battery_percent}|${inp.battery_status}|${live.running ? 1 : 0}|${live.paused ? 1 : 0}|${live.sink_mode || ""}|${inp.buttons_0 || 0}|${inp.buttons_1 || 0}|${inp.buttons_2 || 0}|${inp.dpad ?? 8}`;
     const stateChanged = sig !== lastDomSig;
     if (stateChanged) {
@@ -572,22 +690,24 @@
       setText($("ov-game"), gameTxt);
       setText($("ov-profile"), localizeOverlaySource(src, lbl));
       const connEl = $("ov-conn"); setAttr(connEl, "data-conn", connTag);
-      const dispMode = activeLang === "ru" ? (MODE_RU[rawMode] || mode) : mode;
+      const dispMode = activeLang === "ru" ? (dictGet(MODE_RU, rawMode) || mode) : mode;
       setText(connEl, connected ? (arb.yield_active ? `${txt("yield")} (${dispMode})` : dispMode) : txt("offline"));
       setClass(connEl, connTag === "offline" || connTag === "yield" ? "hud-pill pill-warn" : connTag === "mock" ? "hud-pill pill-accent" : "hud-pill pill-ok");
       renderBattery(inp, connected);
       const rawSink = String(live.sink_mode || "live").toLowerCase();
-      const dispSink = activeLang === "ru" ? (SINK_RU[rawSink] || rawSink.toUpperCase()) : rawSink.toUpperCase();
+      const dispSink = activeLang === "ru" ? (dictGet(SINK_RU, rawSink) || rawSink.toUpperCase()) : rawSink.toUpperCase();
       setText($("ov-hap-mode"), !connected ? txt("idle") : (live.running ? (live.paused ? txt("paused") : dispSink) : txt("idle")));
     }
 
     const l2 = connected ? clampByte(inp.l2) : 0, r2 = connected ? clampByte(inp.r2) : 0;
-    const tf = connected ? snap.trigger_feedback : null;
+    const tf = connected && snap.trigger_feedback && typeof snap.trigger_feedback === "object" ? snap.trigger_feedback : null;
     const fmtFb = (side, raw) => {
-      const s = tf && typeof tf === "object" ? tf[side] : null;
-      if (s && typeof s === "object" && Number.isFinite(Number(s.stop_location))) {
-        const rawSt = String(s.motor_status || "idle");
-        return `S${Math.max(0, Math.min(9, Math.round(Number(s.stop_location))))} ${activeLang === "ru" ? (MOTOR_STATUS_RU[rawSt] || rawSt) : rawSt}`;
+      const s = tf && hasOwn(tf, side) ? tf[side] : null;
+      const stopNum = s && typeof s === "object" ? safeNum(s.stop_location, NaN) : NaN;
+      if (Number.isFinite(stopNum)) {
+        const rawSt = typeof s.motor_status === "string" && s.motor_status.trim() ? s.motor_status.trim() : "idle";
+        const locSt = activeLang === "ru" ? (dictGet(MOTOR_STATUS_RU, rawSt) || rawSt) : rawSt;
+        return `S${Math.max(0, Math.min(9, Math.round(stopNum)))} ${locSt}`;
       }
       return fmtByte(raw);
     };
@@ -597,15 +717,28 @@
     const vcmL = liveActive ? Math.max(0, Math.min(1, safeNum(live.rms_left, 0))) : 0;
     const vcmR = liveActive ? Math.max(0, Math.min(1, safeNum(live.rms_right, 0))) : 0;
     const gyro = connected && Array.isArray(inp.gyro) ? inp.gyro.slice(0, 3).map((n) => Math.round(safeNum(n, 0))) : [0, 0, 0];
+    while (gyro.length < 3) gyro.push(0);
     drawGyroDot(gyro, connected ? inp.accel : [0, 0, 0]);
-    const analog = { l2, r2, trigFb, vcmL, vcmR, gyroText: gyro.join(", "), inp, connected, lbHex };
-    domSkipFrames += 1;
-    if (stateChanged || domSkipFrames >= DOM_FRAME_STRIDE) {
+
+    const gyroText = gyro.join(", ");
+    const padSig = padVisible ? `${inp.lx ?? 128},${inp.ly ?? 128},${inp.rx ?? 128},${inp.ry ?? 128},${inp.buttons_0 ?? 0},${inp.buttons_1 ?? 0},${inp.buttons_2 ?? 0},${inp.dpad ?? 8}` : "";
+    const analogSig = `${l2}|${r2}|${trigFb}|${vcmL.toFixed(2)}|${vcmR.toFixed(2)}|${gyroText}|${padSig}`;
+    const analog = { l2, r2, trigFb, vcmL, vcmR, gyroText, inp, connected, lbHex, sig: analogSig };
+
+    // BUG-026: Leading + trailing non-starvable throttle (never clearTimeout on an active throttle timer).
+    const now = nowTimeMs();
+    const elapsed = now - lastAnalogFlushMs;
+    if (stateChanged || lastAnalogFlushMs === 0 || elapsed >= ANALOG_THROTTLE_MS) {
       flushAnalogDom(analog);
-    } else {
+    } else if (analogSig !== lastAnalogSig) {
       pendingAnalog = analog;
-      if (domFlushTimer !== null) clearTimeout(domFlushTimer);
-      domFlushTimer = setTimeout(() => { domFlushTimer = null; if (pendingAnalog) flushAnalogDom(pendingAnalog); }, DOM_IDLE_FLUSH_MS);
+      if (domFlushTimer === null) {
+        const waitMs = Math.max(1, ANALOG_THROTTLE_MS - elapsed);
+        domFlushTimer = setTimeout(() => {
+          domFlushTimer = null;
+          if (pendingAnalog) flushAnalogDom(pendingAnalog);
+        }, waitMs);
+      }
     }
   }
 
@@ -629,18 +762,26 @@
   }
 
   function fetchInitialState() {
+    abortInFlightFetch();
     const reqEpoch = wsTelemetryEpoch;
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+    inFlightFetchCtrl = ctrl;
+    inFlightFetchTimer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
     fetch("/api/state", ctrl ? { signal: ctrl.signal } : undefined)
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r && r.ok ? r.json() : null))
       .then((payload) => {
-        if (wsTelemetryEpoch !== reqEpoch) return;
+        if (unloading || wsTelemetryEpoch !== reqEpoch) return;
         if (payload && payload.ok && payload.data) renderSnapshot(payload.data);
       })
       .catch(() => {})
       .finally(() => {
-        if (timer !== null) clearTimeout(timer);
+        if (inFlightFetchCtrl === ctrl) {
+          inFlightFetchCtrl = null;
+          if (inFlightFetchTimer !== null) {
+            clearTimeout(inFlightFetchTimer);
+            inFlightFetchTimer = null;
+          }
+        }
       });
   }
 
@@ -653,6 +794,7 @@
   function scheduleReconnect() {
     wsOpen = false;
     lastDomSig = "";
+    if (unloading) return;
     if (isOverlayPaused()) {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
@@ -670,11 +812,12 @@
     setClass($("ov-conn"), "hud-pill pill-warn");
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      if (!isOverlayPaused()) connectWs();
+      if (!unloading && !isOverlayPaused()) connectWs();
     }, delay);
   }
 
   function connectWs() {
+    if (unloading) return;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -691,31 +834,41 @@
     }
     ws = sock;
     const onOpen = () => {
-      if (ws !== sock) return;
+      if (ws !== sock || unloading) return;
       const isReconnect = hasConnectedOnce;
       hasConnectedOnce = true;
       wsOpen = true;
+      lastWsRxMs = nowTimeMs();
       lastDomSig = "";
       reconnectAttempt = 0;
       setClass($("ov-ws-dot"), "ws-dot dot-offline");
+      startWatchdog();
       if (isReconnect) fetchInitialState();
     };
     const onMsg = (evt) => {
-      if (ws !== sock) return;
+      if (ws !== sock || unloading) return;
+      lastWsRxMs = nowTimeMs();
       try {
         const msg = JSON.parse(evt.data);
         if (msg && msg.type === "telemetry" && msg.data) {
           wsTelemetryEpoch += 1;
+          abortInFlightFetch();
           renderSnapshot(msg.data);
         }
       } catch (_err) {
-        // ignore ping/pong text
+        // ignore non-JSON text frames
       }
     };
     const onClose = () => {
       if (ws !== sock) return;
       ws = null;
       wsOpen = false;
+      if (unloading) {
+        stopWatchdog();
+        abortInFlightFetch();
+        return;
+      }
+      resetDisconnectedHudState();
       scheduleReconnect();
     };
     if (typeof sock.addEventListener === "function") {
@@ -729,8 +882,31 @@
     }
   }
 
+  function shutdownOnUnload() {
+    unloading = true;
+    abortInFlightFetch();
+    stopWatchdog();
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (domFlushTimer !== null) {
+      clearTimeout(domFlushTimer);
+      domFlushTimer = null;
+    }
+    pendingAnalog = null;
+    latestPausedSnap = null;
+    if (ws) {
+      const active = ws;
+      ws = null;
+      wsOpen = false;
+      try { active.close(1000, "unload"); } catch (_err) {}
+    }
+  }
+
   function bindVisibilityAndObsEvents() {
     const syncPauseState = () => {
+      if (unloading) return;
       if (isOverlayPaused()) {
         if (reconnectTimer !== null) {
           clearTimeout(reconnectTimer);
@@ -738,6 +914,7 @@
         }
         return;
       }
+      lastWsRxMs = nowTimeMs();
       if (latestPausedSnap) {
         const next = latestPausedSnap;
         latestPausedSnap = null;
@@ -752,26 +929,67 @@
       document.addEventListener("visibilitychange", syncPauseState);
     }
     if (typeof window.addEventListener === "function") {
-      const onObsToggle = (evt) => {
+      // BUG-026: Track obsVisible and obsActive independently so OBS Studio Mode preview
+      // (visible=true, active=false) continues rendering live DualSense telemetry.
+      window.addEventListener("obsSourceVisibleChanged", (evt) => {
         if (evt && evt.detail && typeof evt.detail.visible === "boolean") {
           obsVisible = evt.detail.visible;
-        } else if (evt && evt.detail && typeof evt.detail.active === "boolean") {
-          obsVisible = evt.detail.active;
+          syncPauseState();
         }
-        syncPauseState();
-      };
-      window.addEventListener("obsSourceVisibleChanged", onObsToggle);
-      window.addEventListener("obsSourceActiveChanged", onObsToggle);
+      });
+      window.addEventListener("obsSourceActiveChanged", (evt) => {
+        if (evt && evt.detail && typeof evt.detail.active === "boolean") {
+          obsActive = evt.detail.active;
+          if (document.documentElement) {
+            setAttr(document.documentElement, "data-ov-obs-active", obsActive ? "1" : "0");
+          }
+        }
+      });
+      window.addEventListener("pagehide", shutdownOnUnload);
+      window.addEventListener("beforeunload", shutdownOnUnload);
     }
   }
 
   const bootOverlay = () => {
+    unloading = false;
     applyQueryParams();
     bindOverlayThemeMedia();
     bindVisibilityAndObsEvents();
     fetchInitialState();
     connectWs();
   };
+
+  if (globalThis.__DS5_OVERLAY_TEST_HOOK__ === true) {
+    globalThis.__DS5_OVERLAY_API__ = {
+      bootOverlay,
+      applyQueryParams,
+      renderSnapshot,
+      localizeOverlaySource,
+      safeNum,
+      rgbToHex,
+      snapBucket,
+      computeBackoffMs,
+      drawTriggerCurves,
+      drawGyroDot,
+      renderBattery,
+      fetchInitialState,
+      connectWs,
+      scheduleReconnect,
+      isOverlayPaused,
+      shutdownOnUnload,
+      getState: () => ({
+        wsOpen,
+        obsVisible,
+        obsActive,
+        activeLang,
+        activeTheme,
+        activeLayout,
+        showRawExe,
+        wsTelemetryEpoch,
+      }),
+    };
+  }
+
   if (document.readyState === "interactive" || document.readyState === "complete") {
     bootOverlay();
   } else {
