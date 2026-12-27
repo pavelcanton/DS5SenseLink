@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -13,6 +14,29 @@ impl Drop for ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -81,9 +105,17 @@ fn cli_oracle_batch_evaluates_protocol_and_pii_deterministically() -> TestResult
 fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult {
     let exe = env!("CARGO_BIN_EXE_DS5SenseLink");
     let unique_pipe = format!("test_ipc_{}", std::process::id());
+    let sandbox = TempDirGuard::new("ds5_ipc_test")?;
+    let data_dir = sandbox.path();
+
+    let cmd_in_sandbox = || {
+        let mut c = Command::new(exe);
+        c.env("DUALSENSE_DATA_DIR", data_dir);
+        c
+    };
 
     // 1. Legacy v0.8.3 port 3240 rejection check
-    let bad_port = Command::new(exe)
+    let bad_port = cmd_in_sandbox()
         .args([
             "serve",
             "--headless",
@@ -98,8 +130,8 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
         return Err("port 3240 must be hard-rejected".into());
     }
 
-    // 2. Launch real DS5SenseLink.exe in headless mock mode with isolated Named Pipe
-    let child = Command::new(exe)
+    // 2. Launch real DS5SenseLink.exe in headless mock mode with isolated Named Pipe & DUALSENSE_DATA_DIR
+    let child = cmd_in_sandbox()
         .args(["serve", "--headless", "--mock", "--pipe-name", &unique_pipe])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -107,7 +139,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     let mut guard = ChildGuard(Some(child));
 
     // 3. Wait ready via Named Pipe IPC
-    let ready = Command::new(exe)
+    let ready = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -119,15 +151,29 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
         ])
         .output()?;
     if !ready.status.success() {
+        let child_diag = if let Some(mut c) = guard.0.take() {
+            let _ = c.kill();
+            match c.wait_with_output() {
+                Ok(out) => format!(
+                    " | serve exit={:?} stdout={} stderr={}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Err(e) => format!(" | serve wait_with_output error: {e}"),
+            }
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "wait-ready failed: {}",
+            "wait-ready failed: {}{child_diag}",
             String::from_utf8_lossy(&ready.stderr)
         )
         .into());
     }
 
     // 4. Query status JSON (OBS overlay OFF by default = 0 sockets)
-    let st = Command::new(exe)
+    let st = cmd_in_sandbox()
         .args(["ctl", "--pipe-name", &unique_pipe, "--json", "status"])
         .output()?;
     if !st.status.success() {
@@ -140,7 +186,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
 
     // 4b. BUG-031: ctl overlay-url allowlists valid sections (`triggers,pad` + `show_exe=1`)
     //     and strictly rejects unknown/injected section names (`bogus_section`).
-    let ov_url = Command::new(exe)
+    let ov_url = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -164,7 +210,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     if !url_str.contains("show=triggers,pad") || !url_str.contains("show_exe=1") {
         return Err(format!("BUG-031 ctl overlay-url validation failed: {url_str}").into());
     }
-    let bad_ov_url = Command::new(exe)
+    let bad_ov_url = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -180,7 +226,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     }
 
     // 4c. BUG-017: ctl doctor over IPC
-    let doc = Command::new(exe)
+    let doc = cmd_in_sandbox()
         .args(["ctl", "--pipe-name", &unique_pipe, "--json", "doctor"])
         .output()?;
     if !doc.status.success() {
@@ -188,7 +234,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     }
 
     // 5. Hot-start OBS overlay on ephemeral port 0, then hot-stop
-    let ov_on = Command::new(exe)
+    let ov_on = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -211,7 +257,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
         return Err(format!("invalid bound overlay port: {ov_port}").into());
     }
 
-    let ov_off = Command::new(exe)
+    let ov_off = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -226,7 +272,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     }
 
     // 5b. W4 regression: `ctl backup export` + `ctl backup import <json>` works without clap --json collision!
-    let bk_exp = Command::new(exe)
+    let bk_exp = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -247,7 +293,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     let payload_str = bk_exp_json["data"]["backup"]
         .as_str()
         .ok_or("missing backup export json payload")?;
-    let bk_imp = Command::new(exe)
+    let bk_imp = cmd_in_sandbox()
         .args([
             "ctl",
             "--pipe-name",
@@ -268,7 +314,7 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
     }
 
     // 6. Clean remote shutdown via Named Pipe `ctl stop`
-    let stop = Command::new(exe)
+    let stop = cmd_in_sandbox()
         .args(["ctl", "--pipe-name", &unique_pipe, "stop"])
         .output()?;
     if !stop.status.success() {
