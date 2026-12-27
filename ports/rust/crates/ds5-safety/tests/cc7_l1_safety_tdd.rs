@@ -233,8 +233,10 @@ fn tdd_sec_001_harden_dacl_current_user_sid_ancestor_junction_and_fail_closed() 
         "SEC-001: resolve_user_data_dir must never swallow harden_directory_owner_only_acl errors"
     );
     let main_rs = fs::read_to_string(workspace_root().join("crates/ds5-app/src/main.rs"))?;
+    let app_lib_rs = fs::read_to_string(workspace_root().join("crates/ds5-app/src/lib.rs"))?;
     assert!(
-        !main_rs.contains("resolve_user_data_dir(true).ok()"),
+        !main_rs.contains("resolve_user_data_dir(true).ok()")
+            && !app_lib_rs.contains("resolve_user_data_dir(true).ok()"),
         "SEC-001: run_serve must propagate resolve_user_data_dir(true) fail-closed instead of .ok()"
     );
     Ok(())
@@ -977,7 +979,16 @@ fn tdd_perf_002_cached_env_identity_rules_and_wiretap_outside_mutex() -> TestRes
         .nth(1)
         .and_then(|s| s.split("pub fn snapshot(").next())
         .ok_or("missing WiretapBuffer::push")?;
-    let scrub_pos = push_body.find("scrub_pii(").ok_or("missing scrub_pii in push")?;
+    let scrub_pos = push_body
+        .find("scrub_pii(")
+        .or_else(|| {
+            assert!(
+                pnp_src.contains("fn scrub_and_cap(") && pnp_src.contains("scrub_pii("),
+                "PERF-002: scrub_and_cap helper must invoke scrub_pii()"
+            );
+            push_body.find("scrub_and_cap(")
+        })
+        .ok_or("missing scrub_pii/scrub_and_cap in push")?;
     let lock_pos = push_body.find(".lock()").ok_or("missing .lock() in push")?;
     assert!(
         scrub_pos < lock_pos,

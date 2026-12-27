@@ -380,6 +380,20 @@ html[data-ov-theme="light"] .ov-canvas,
 html[data-ov-theme="light"] .ov-gyro-canvas { background: #f8fafd; border-color: #94a3b8; }
 html[data-ov-theme="light"] progress,
 html[data-ov-theme="light"] progress::-webkit-progress-bar { background: #dce5f2; border-color: #64748b; }
+html[data-ov-theme="light"] progress.bar-l2::-webkit-progress-value { background: linear-gradient(90deg, #004bb5, #0369a1); }
+html[data-ov-theme="light"] progress.bar-r2::-webkit-progress-value { background: linear-gradient(90deg, #9f1239, #be123c); }
+html[data-ov-theme="light"] progress.bar-vcm::-webkit-progress-value {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 7px, rgba(15, 23, 42, 0.28) 7px 9px),
+    linear-gradient(90deg, #004bb5, #0369a1, #047857, #b45309);
+}
+html[data-ov-theme="light"] progress.bar-l2::-moz-progress-bar { background: #0369a1; }
+html[data-ov-theme="light"] progress.bar-r2::-moz-progress-bar { background: #be123c; }
+html[data-ov-theme="light"] progress.bar-vcm::-moz-progress-bar {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 7px, rgba(15, 23, 42, 0.28) 7px 9px),
+    linear-gradient(90deg, #004bb5, #0369a1, #047857, #b45309);
+}
 html[data-ov-theme="light"] .dot-offline { background: #64748b; border-color: #334155; }
 
 html[data-ov-theme="glass"] {
@@ -412,6 +426,7 @@ html[data-ov-theme="esports"] .hud-section { border-color: #38bdf8; border-radiu
 html[data-ov-theme="chroma"] {
   --ov-bg: #091020;
   --ov-panel: #0f172a;
+  --ov-ok: #38bdf8;
 }
 html[data-ov-theme="chroma"],
 html[data-ov-theme="chroma"] body { background: #00b140; }
@@ -420,6 +435,21 @@ html[data-ov-theme="chroma"] .hud-shell {
   box-shadow: none;
 }
 html[data-ov-theme="chroma"]:not([data-ov-blur="1"]) .hud-shell { backdrop-filter: none; }
+html[data-ov-theme="chroma"] .dot-ok {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.8);
+}
+html[data-ov-theme="chroma"] .pill-ok,
+html[data-ov-theme="chroma"] #ov-conn[data-conn="usb"] {
+  border-color: rgba(56, 189, 248, 0.85);
+  color: #bae6fd;
+}
+html[data-ov-theme="chroma"] progress.bar-vcm::-webkit-progress-value,
+html[data-ov-theme="chroma"] progress.bar-vcm::-moz-progress-bar {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 7px, rgba(5, 8, 17, 0.36) 7px 9px),
+    linear-gradient(90deg, #0060d6, #38bdf8, #a78bfa, #f59e0b);
+}
 
 /* CSP-Pure Blur, Opacity, Scale & Hide-Offline Buckets (OBS CEF 103+ Baseline) */
 html[data-ov-blur="1"] .hud-shell { backdrop-filter: blur(10px); }

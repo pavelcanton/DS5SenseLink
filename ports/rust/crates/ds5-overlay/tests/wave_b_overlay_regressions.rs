@@ -499,3 +499,60 @@ fn proto_025_and_math_022_trigger_feedback_all_modes_and_nan_inf_sanitization() 
     rt.stop();
     Ok(())
 }
+
+fn srgb_luminance(hex: &str) -> f64 {
+    let raw = hex.trim_start_matches('#');
+    assert_eq!(raw.len(), 6, "expected 6-digit hex color, got {hex}");
+    let chan = |i: usize| -> f64 {
+        let v = u8::from_str_radix(&raw[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
+}
+
+fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let la = srgb_luminance(a);
+    let lb = srgb_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn qw_ui_01_overlay_css_light_progress_contrast_and_chroma_key_safety() {
+    let css = include_str!("../../../assets/overlay/overlay.css");
+
+    // 1. Light theme progress bar overrides present for both Chromium/OBS CEF and Firefox
+    for rule in [
+        "html[data-ov-theme=\"light\"] progress.bar-l2::-webkit-progress-value",
+        "html[data-ov-theme=\"light\"] progress.bar-r2::-webkit-progress-value",
+        "html[data-ov-theme=\"light\"] progress.bar-vcm::-webkit-progress-value",
+        "html[data-ov-theme=\"light\"] progress.bar-l2::-moz-progress-bar",
+        "html[data-ov-theme=\"light\"] progress.bar-r2::-moz-progress-bar",
+        "html[data-ov-theme=\"light\"] progress.bar-vcm::-moz-progress-bar",
+    ] {
+        assert!(css.contains(rule), "missing QW-UI-01 CSS rule: {rule}");
+    }
+
+    // WCAG 2.2 SC 1.4.11 >= 3.0:1 non-text contrast for every Light progress fill stop against #dce5f2 track
+    for stop in ["#004bb5", "#0369a1", "#9f1239", "#be123c", "#047857", "#b45309"] {
+        let ratio = contrast_ratio(stop, "#dce5f2");
+        assert!(
+            ratio >= 3.0,
+            "Light progress fill {stop} on #dce5f2 must meet WCAG 2.2 SC 1.4.11 >= 3.0:1 (got {ratio:.2}:1)"
+        );
+    }
+
+    // 2. Bar/strip lightbar vertical geometry preserved
+    assert!(css.contains("html[data-ov-layout=\"bar\"] .ov-lb-bar"));
+    assert!(css.contains("width: 7px; height: 32px;"));
+
+    // 3. Chroma theme replaces green status/VCM accents to prevent #00b140 chroma-key bleed
+    assert!(css.contains("html[data-ov-theme=\"chroma\"] .dot-ok"));
+    assert!(css.contains("html[data-ov-theme=\"chroma\"] #ov-conn[data-conn=\"usb\"]"));
+    assert!(css.contains("html[data-ov-theme=\"chroma\"] progress.bar-vcm::-webkit-progress-value"));
+    assert!(css.contains("--ov-ok: #38bdf8;"));
+}

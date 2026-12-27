@@ -249,9 +249,10 @@ fn receivers_shm_pause_dedup_stale_timeout_and_udp_flood_coalescing() -> TestRes
     wait_len(2);
     assert!(!lock_frames()[1].is_race_on);
 
-    // Resume live graphics + pkt_id=2 -> active frame, then freeze clock + advance past 500ms stale timeout!
-    shm.set(AC_GRAPHICS_SHM_NAME, make_ac_gfx(2));
+    // Stage pkt_id=2 while graphics is still paused (status=1), then resume live graphics (status=2)
+    // so the poller cannot observe an extra intermediate (live, pkt_id=1) frame before pkt_id=2.
     shm.set(AC_SHM_NAME, make_ac(2, 6200));
+    shm.set(AC_GRAPHICS_SHM_NAME, make_ac_gfx(2));
     wait_len(3);
     assert!(lock_frames()[2].is_race_on);
 

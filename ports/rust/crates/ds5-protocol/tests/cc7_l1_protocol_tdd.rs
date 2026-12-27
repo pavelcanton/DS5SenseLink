@@ -60,17 +60,20 @@ fn tdd_bug_011_desk_tare_50dps_cap_timeout_and_measured_ahrs_dt() -> TestResult 
     let root = workspace_root();
     let tare_rs = fs::read_to_string(root.join("crates/ds5-core/src/engine/gyro_tare.rs"))?;
     let actor_rs = fs::read_to_string(root.join("crates/ds5-core/src/engine/actor.rs"))?;
+    let device_link_rs =
+        fs::read_to_string(root.join("crates/ds5-core/src/engine/device_link.rs"))?;
+    let engine_loop_rs = format!("{actor_rs}\n{device_link_rs}");
     assert!(
         tare_rs.contains("fn poll_timeout("),
         "BUG-011: GyroTareCollector must define time-only poll_timeout(now_s)"
     );
     assert!(
-        actor_rs.contains("gyro_tare.poll_timeout("),
-        "BUG-011: EngineActor::tick must poll gyro_tare.poll_timeout(now) even when HID input stops"
+        engine_loop_rs.contains("gyro_tare.poll_timeout("),
+        "BUG-011: EngineActor/DeviceLink tick must poll gyro_tare.poll_timeout(now) even when HID input stops"
     );
     assert!(
-        !actor_rs.contains(".update(cal.accel_g, tared_gyro, TICK_INTERVAL.as_secs_f64())"),
-        "BUG-011: EngineActor must pass measured elapsed dt (not hardcoded TICK_INTERVAL) to MahonyAhrs::update"
+        !engine_loop_rs.contains(".update(cal.accel_g, tared_gyro, TICK_INTERVAL.as_secs_f64())"),
+        "BUG-011: EngineActor/DeviceLink must pass measured elapsed dt (not hardcoded TICK_INTERVAL) to MahonyAhrs::update"
     );
     Ok(())
 }

@@ -182,8 +182,11 @@ fn tdd_legal_001_mandatory_mit_runtime_copyrights_and_no_dev_mpl2() -> TestResul
         "ds5-gui must embed THIRD_PARTY_LICENSES.txt verbatim"
     );
     let app_main = read_workspace_text("crates/ds5-app/src/main.rs")?;
+    let app_lib = read_workspace_text("crates/ds5-app/src/lib.rs")?;
     assert!(
-        app_main.contains("BUNDLED_THIRD_PARTY_LICENSES"),
+        app_main.contains("BUNDLED_THIRD_PARTY_LICENSES")
+            || (app_main.contains("ds5_app::run_main()")
+                && app_lib.contains("BUNDLED_THIRD_PARTY_LICENSES")),
         "ds5-app --licenses must print BUNDLED_THIRD_PARTY_LICENSES"
     );
     Ok(())

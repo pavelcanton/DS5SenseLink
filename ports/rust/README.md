@@ -32,4 +32,43 @@ powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 .\target\release\DS5SenseLink.exe
 .\target\release\DS5SenseLink.exe --mock
 ```
+
+## CLI, Headless & Stream Deck / Playnite Automation (`QW-FEAT-02`)
+`DS5SenseLink.exe ctl` talks to the running daemon over a current-user SID-DACL Windows Named Pipe (zero open TCP sockets). All `ctl --json` responses — both success and error — emit a single deterministic JSON envelope on `stdout` (`{"schema_version":1,"ok":...,"error_code":...,"message":...,"data":...}`) with semantic exit codes:
+- `0` — Success (or `--soft-fail` when daemon is not running)
+- `1` — Runtime / engine failure (or `doctor` with `fail_count > 0`)
+- `2` — CLI parse error, invalid argument, or forbidden port `3240`
+- `3` — Running daemon unreachable or IPC `--timeout-ms` expired
+
+```powershell
+# Headless tray/background daemon (real hardware or --mock):
+DS5SenseLink.exe serve --tray --minimized
+DS5SenseLink.exe serve --headless --mock
+
+# Stream Deck / hotkey one-liners (use --soft-fail so closed daemon exits 0):
+DS5SenseLink.exe ctl --json --soft-fail status
+DS5SenseLink.exe ctl --json --soft-fail easy preset fps
+DS5SenseLink.exe ctl --json --soft-fail trigger apply --preset heavy_rifle --side right
+DS5SenseLink.exe ctl --json --soft-fail trigger disarm
+DS5SenseLink.exe ctl --json --soft-fail toggle-pause
+DS5SenseLink.exe ctl --json --soft-fail haptics toggle
+
+# Playnite pre-launch / post-exit scripts (Wait-ready + profile switch + restore):
+DS5SenseLink.exe ctl --timeout-ms 3000 --soft-fail profile select fps_shooter
+DS5SenseLink.exe ctl --timeout-ms 3000 --soft-fail profile select default
+
+# Opt-in OBS overlay / DSU / DSX (unified --port; port 3240 always blocked):
+DS5SenseLink.exe ctl overlay on --port 8765
+DS5SenseLink.exe ctl overlay-url --theme dark --layout bar --lang en
+DS5SenseLink.exe ctl dsu start --port 26760
+DS5SenseLink.exe ctl dsx start --port 6969
+
+# Zero-PII backups via file or stdin (bypasses Windows 32 KiB CLI limit):
+DS5SenseLink.exe ctl backup export --file ds5_backup.json
+DS5SenseLink.exe ctl backup import --file ds5_backup.json --mode merge
+
+# Read-only System Doctor & login autostart:
+DS5SenseLink.exe doctor --json
+DS5SenseLink.exe autostart on --overlay --port 8765
+```
 See `../../HANDOFF.md` for current development status, branch overview, and next steps.
