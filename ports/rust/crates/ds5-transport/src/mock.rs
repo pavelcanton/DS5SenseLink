@@ -1,10 +1,14 @@
+#![forbid(unsafe_code)]
+
 //! Deterministic interactive Mock DualSense transport for testing and hardware-free Studio.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use ds5_protocol::calibration::{CalibrationBuildParams, build_feature_calibration_report};
-use ds5_protocol::constants::{DUALSENSE_PID, SONY_VID};
+use ds5_protocol::constants::{
+    AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS, AUDIO_CONTROL2_DEFAULT, DUALSENSE_PID, SONY_VID,
+};
 use ds5_protocol::reports::{
     BatteryStatus, BtOutputOptions, InputState, OutputCommand, build_bt_haptics_report,
     build_bt_output_report, build_usb_output_report,
@@ -16,6 +20,28 @@ use crate::types::{ConnectionMode, ControllerTransport, DeviceInfo, SentReportRe
 
 const DEFAULT_HISTORY_LIMIT: usize = 64;
 
+/// Builds the mandatory 142-byte Bluetooth `0x32` state-TLV (`0x90 0x3F`) setup packet
+/// required to unlock and route DualSense Bluetooth audio haptics (`PROTO-005`).
+pub(crate) fn build_bt_haptics_prime_report(seq: u8) -> Result<Vec<u8>, TransportError> {
+    let mut prime_cmd = OutputCommand::new();
+    prime_cmd.speaker_volume = Some(0);
+    prime_cmd.headphone_volume = Some(0x7F);
+    prime_cmd.audio_control = Some(AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS);
+    prime_cmd.audio_control2 = Some(AUDIO_CONTROL2_DEFAULT);
+    prime_cmd.motor_power_reduction = Some(0);
+    prime_cmd.haptic_lpf = Some(true);
+    let raw = build_bt_output_report(
+        &prime_cmd,
+        BtOutputOptions {
+            seq: seq & 0x0F,
+            report_id: 0x32,
+            include_state: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(raw)
+}
+
 struct MockInner {
     wire_mode: ConnectionMode,
     info: DeviceInfo,
@@ -23,6 +49,8 @@ struct MockInner {
     seq: u8,
     bt_seq: u8,
     bt_audio_pkt: u8,
+    bt_primed: bool,
+    bt_prime_count: u64,
     bt_haptics_count: u64,
     next_record_seq: u64,
     state: InputState,
@@ -82,6 +110,8 @@ impl MockTransport {
                 seq: 0,
                 bt_seq: if is_usb { 0 } else { 1 },
                 bt_audio_pkt: 0,
+                bt_primed: false,
+                bt_prime_count: 0,
                 bt_haptics_count: 0,
                 next_record_seq: 0,
                 state,
@@ -118,6 +148,7 @@ impl MockTransport {
         g.wire_mode = effective;
         g.bt_seq = if is_usb { 0 } else { 1 };
         g.bt_audio_pkt = 0;
+        g.bt_primed = false;
         g.info.path = format!("mock://dualsense/{}", effective.as_str());
         g.state.battery_status = if is_usb {
             BatteryStatus::Charging
@@ -182,6 +213,19 @@ impl MockTransport {
     pub fn bt_haptics_count(&self) -> u64 {
         self.lock_inner().bt_haptics_count
     }
+
+    pub fn bt_prime_count(&self) -> u64 {
+        self.lock_inner().bt_prime_count
+    }
+
+    pub fn is_bt_primed(&self) -> bool {
+        self.lock_inner().bt_primed
+    }
+
+    pub fn bt_sequence(&self) -> (u8, u8) {
+        let g = self.lock_inner();
+        (g.bt_seq, g.bt_audio_pkt)
+    }
 }
 
 impl ControllerTransport for MockTransport {
@@ -199,6 +243,9 @@ impl ControllerTransport for MockTransport {
 
     fn open(&self) -> Result<(), TransportError> {
         let mut g = self.lock_inner();
+        if g.connected {
+            return Ok(());
+        }
         g.connected = true;
         g.bt_seq = if g.wire_mode == ConnectionMode::Bluetooth {
             1
@@ -206,12 +253,14 @@ impl ControllerTransport for MockTransport {
             0
         };
         g.bt_audio_pkt = 0;
+        g.bt_primed = false;
         Ok(())
     }
 
     fn close(&self) -> Result<(), TransportError> {
         let mut g = self.lock_inner();
         g.connected = false;
+        g.bt_primed = false;
         Ok(())
     }
 
@@ -234,14 +283,15 @@ impl ControllerTransport for MockTransport {
         let raw = match g.wire_mode {
             ConnectionMode::Bluetooth => {
                 let seq = g.bt_seq & 0x0F;
-                g.bt_seq = (g.bt_seq + 1) & 0x0F;
-                build_bt_output_report(
+                let pkt = build_bt_output_report(
                     cmd,
                     BtOutputOptions {
                         seq,
                         ..Default::default()
                     },
-                )?
+                )?;
+                g.bt_seq = (seq + 1) & 0x0F;
+                pkt
             }
             ConnectionMode::Usb | ConnectionMode::Mock => build_usb_output_report(cmd)?.to_vec(),
         };
@@ -260,16 +310,44 @@ impl ControllerTransport for MockTransport {
         Ok(raw)
     }
 
+    fn prime_bt_audio(&self) -> Result<Vec<u8>, TransportError> {
+        let mut g = self.lock_inner();
+        if !g.connected {
+            return Err(TransportError::NotConnected);
+        }
+        if g.wire_mode != ConnectionMode::Bluetooth {
+            return Err(TransportError::UnsupportedMode);
+        }
+        let seq = g.bt_seq & 0x0F;
+        let raw = build_bt_haptics_prime_report(seq)?;
+        g.bt_seq = (seq + 1) & 0x0F;
+        g.bt_audio_pkt = 0;
+        g.bt_primed = true;
+        g.bt_prime_count = g.bt_prime_count.saturating_add(1);
+        Ok(raw)
+    }
+
     fn send_bt_haptics(&self, tlv_64b: &[u8; 64]) -> Result<Vec<u8>, TransportError> {
         let mut g = self.lock_inner();
         if !g.connected {
             return Err(TransportError::NotConnected);
         }
+        if g.wire_mode != ConnectionMode::Bluetooth {
+            return Err(TransportError::UnsupportedMode);
+        }
+        if !g.bt_primed {
+            let prime_seq = g.bt_seq & 0x0F;
+            let _ = build_bt_haptics_prime_report(prime_seq)?;
+            g.bt_seq = (prime_seq + 1) & 0x0F;
+            g.bt_audio_pkt = 0;
+            g.bt_primed = true;
+            g.bt_prime_count = g.bt_prime_count.saturating_add(1);
+        }
         let seq = g.bt_seq & 0x0F;
-        g.bt_seq = (g.bt_seq + 1) & 0x0F;
         let pkt = g.bt_audio_pkt;
-        g.bt_audio_pkt = g.bt_audio_pkt.wrapping_add(1);
         let raw = build_bt_haptics_report(seq, pkt, tlv_64b)?.to_vec();
+        g.bt_seq = (seq + 1) & 0x0F;
+        g.bt_audio_pkt = pkt.wrapping_add(1);
         g.bt_haptics_count += 1;
         Ok(raw)
     }

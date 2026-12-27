@@ -1,9 +1,9 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! Verified binary parsers for Forza, F1 23/24/25/26+, Assetto Corsa / ACC / EVO,
 //! BeamNG.drive OutGauge, Codemasters UDP (DiRT/WRC), and SCS Truck Sim SHM (ETS2/ATS).
 
-use crate::models::{TelemetryFrame, TelemetrySource, clamp_unit, finite_float};
+use crate::models::{TelemetryFrame, TelemetrySource, canonical_zero, clamp_unit, finite_float};
 
 pub const FORZA_SLED_LEN: usize = 232;
 pub const FORZA_FM7_LEN: usize = 311;
@@ -25,6 +25,15 @@ const F1_SLIP_STALE_FRAME_GAP: u32 = 5;
 
 pub const AC_PHYSICS_MIN_LEN: usize = 256;
 pub const AC_PHYSICS_FULL_LEN: usize = 800;
+const AC_OFFSET_END_MAX_RPM: usize = 592;
+const AC_OFFSET_END_SLIP_RATIO: usize = 656;
+const AC_OFFSET_END_TC_IN_ACTION: usize = 676;
+const AC_OFFSET_END_ABS_IN_ACTION: usize = 680;
+const AC_OFFSET_END_BRAKE_PRESSURE: usize = 732;
+const AC_OFFSET_END_KERB_VIB: usize = 788;
+const AC_OFFSET_END_SLIP_VIB: usize = 792;
+const AC_OFFSET_END_G_VIB: usize = 796;
+const AC_OFFSET_END_ABS_VIB: usize = 800;
 
 pub const BEAMNG_OUTGAUGE_LEN_92: usize = 92;
 pub const BEAMNG_OUTGAUGE_LEN_96: usize = 96;
@@ -40,6 +49,8 @@ pub const SCS_SHM_MIN_LEN: usize = 1640;
 pub const SCS_SHM_READ_LEN: usize = 2000;
 const SCS_GAME_ETS2: u32 = 1;
 const SCS_GAME_ATS: u32 = 2;
+
+const MAX_F32_NARROW_SAFE: f64 = f32::MAX as f64;
 
 #[inline]
 fn read_i32_le(data: &[u8], off: usize) -> i32 {
@@ -70,17 +81,53 @@ fn read_u16_le(data: &[u8], off: usize) -> u16 {
 fn read_f32_le(data: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
 }
+
+/// Ensures an `f64` computed from raw UDP/SHM `f32` scalars remains finite even when narrowed
+/// back to `f32` by downstream UI/JSON consumers (`MATH-009`), and normalizes `-0.0` (`MATH-017`).
+#[inline]
+fn finite_f32_safe(v: f64, default: f64) -> f64 {
+    if v.is_finite() && v.abs() <= MAX_F32_NARROW_SAFE && (v as f32).is_finite() {
+        canonical_zero(v)
+    } else if default.is_finite() {
+        canonical_zero(default)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn hypot3_f32(a: f32, b: f32, c: f32) -> f64 {
+    let x = finite_float(a, 0.0);
+    let y = finite_float(b, 0.0);
+    let z = finite_float(c, 0.0);
+    x.hypot(y).hypot(z)
+}
+
 #[inline]
 fn avg_abs_pair(a: f32, b: f32) -> f64 {
     (finite_float(a, 0.0).abs() + finite_float(b, 0.0).abs()) * 0.5
 }
+
 #[inline]
 fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    let clean = finite_f32_safe(v, 0.0);
+    let scaled = clean * 10.0;
+    if scaled.is_finite() {
+        finite_f32_safe(scaled.round() / 10.0, clean)
+    } else {
+        clean
+    }
 }
+
 #[inline]
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    let clean = finite_f32_safe(v, 0.0);
+    let scaled = clean * 100.0;
+    if scaled.is_finite() {
+        finite_f32_safe(scaled.round() / 100.0, clean)
+    } else {
+        clean
+    }
 }
 
 /// Parse Forza Sled (232B), FM7 (311B), FH4/5/6 (324B), or FM2023 (331B) UDP packet.
@@ -106,7 +153,6 @@ pub fn parse_forza_packet(data: &[u8]) -> Option<TelemetryFrame> {
     let vy = read_f32_le(data, 36);
     let vz = read_f32_le(data, 40);
 
-    // Slip ratios at offset 84 (4f), suspension normalized/rumble at 148 (4f), combined slip at 180 (4f)
     let slip_fl = read_f32_le(data, 84);
     let slip_fr = read_f32_le(data, 88);
     let slip_rl = read_f32_le(data, 92);
@@ -123,11 +169,8 @@ pub fn parse_forza_packet(data: &[u8]) -> Option<TelemetryFrame> {
     let comb_rr = read_f32_le(data, 192);
 
     let (speed_kmh, throttle, brake, handbrake, gear) = if data.len() < FORZA_FM7_LEN {
-        let v_ms = (finite_float(vx, 0.0).powi(2)
-            + finite_float(vy, 0.0).powi(2)
-            + finite_float(vz, 0.0).powi(2))
-        .sqrt();
-        (v_ms * 3.6, 0.0, 0.0, false, 1)
+        let v_ms = hypot3_f32(vx, vy, vz);
+        (finite_f32_safe(v_ms * 3.6, 0.0), 0.0, 0.0, false, 1)
     } else {
         let base = if data.len() == FORZA_FH456_LEN {
             244
@@ -147,7 +190,7 @@ pub fn parse_forza_packet(data: &[u8]) -> Option<TelemetryFrame> {
             i32::from(gear_b)
         };
         (
-            speed_ms * 3.6,
+            finite_f32_safe(speed_ms * 3.6, 0.0),
             f64::from(accel_b) / 255.0,
             f64::from(brake_b) / 255.0,
             hb_b > 20,
@@ -155,17 +198,13 @@ pub fn parse_forza_packet(data: &[u8]) -> Option<TelemetryFrame> {
         )
     };
 
-    let rpm = finite_float(cur_rpm, 0.0).max(0.0);
-    let raw_max = finite_float(max_rpm, 8000.0);
+    let rpm = finite_f32_safe(finite_float(cur_rpm, 0.0).max(0.0), 0.0);
+    let raw_max = finite_f32_safe(finite_float(max_rpm, 8000.0), 8000.0);
     let safe_max_rpm = if raw_max > 100.0 { raw_max } else { 8000.0 };
     let slip_f = clamp_unit(avg_abs_pair(slip_fl, slip_fr).max(avg_abs_pair(comb_fl, comb_fr)));
     let slip_r = clamp_unit(avg_abs_pair(slip_rl, slip_rr).max(avg_abs_pair(comb_rl, comb_rr)));
     let kerb_vib = clamp_unit(avg_abs_pair(sr_fl, sr_fr).max(avg_abs_pair(sr_rl, sr_rr)));
-    let impact_g = (finite_float(ax, 0.0).powi(2)
-        + finite_float(ay, 0.0).powi(2)
-        + finite_float(az, 0.0).powi(2))
-    .sqrt()
-        / 9.81;
+    let impact_g = hypot3_f32(ax, ay, az) / 9.81;
 
     Some(TelemetryFrame {
         source: TelemetrySource::Forza,
@@ -256,6 +295,10 @@ impl Default for F1TelemetryAssembler {
 }
 
 impl F1TelemetryAssembler {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn reset_volatile(&mut self, reset_max_rpm: bool) {
         self.slip_front = 0.0;
         self.slip_rear = 0.0;
@@ -435,6 +478,8 @@ impl F1TelemetryAssembler {
 }
 
 /// Parse Assetto Corsa / ACC (`Local\acpmf_physics`) or AC EVO (`Local\acevo_pmf_physics`).
+/// Guards each extended field by its own end offset so 592–799 B AC1/pre-ACC-1.8 buffers retain
+/// `max_rpm`, `slipRatio`, `tcInAction`, `absInAction`, and `brakePressure` (`PROTO-011`).
 pub fn parse_ac_physics(data: &[u8], source: TelemetrySource) -> Option<TelemetryFrame> {
     if data.len() < AC_PHYSICS_MIN_LEN {
         return None;
@@ -444,7 +489,7 @@ pub fn parse_ac_physics(data: &[u8], source: TelemetrySource) -> Option<Telemetr
     let brake = finite_float(read_f32_le(data, 8), 0.0);
     let gear_raw = read_i32_le(data, 16);
     let rpms = read_i32_le(data, 20);
-    let speed_kmh = finite_float(read_f32_le(data, 28), 0.0).max(0.0);
+    let speed_kmh = finite_f32_safe(finite_float(read_f32_le(data, 28), 0.0).max(0.0), 0.0);
     let ws_fl = read_f32_le(data, 56);
     let ws_fr = read_f32_le(data, 60);
     let ws_rl = read_f32_le(data, 64);
@@ -462,11 +507,13 @@ pub fn parse_ac_physics(data: &[u8], source: TelemetrySource) -> Option<Telemetr
     let mut tc_act = false;
     let mut abs_act = false;
 
-    if data.len() >= AC_PHYSICS_FULL_LEN {
+    if data.len() >= AC_OFFSET_END_MAX_RPM {
         let raw_max = read_i32_le(data, 588);
         if raw_max > 100 {
             max_rpm = f64::from(raw_max);
         }
+    }
+    if data.len() >= AC_OFFSET_END_SLIP_RATIO {
         slip_f = slip_f.max(clamp_unit(avg_abs_pair(
             read_f32_le(data, 640),
             read_f32_le(data, 644),
@@ -475,8 +522,14 @@ pub fn parse_ac_physics(data: &[u8], source: TelemetrySource) -> Option<Telemetr
             read_f32_le(data, 648),
             read_f32_le(data, 652),
         )));
+    }
+    if data.len() >= AC_OFFSET_END_TC_IN_ACTION {
         tc_act = read_i32_le(data, 672) > 0;
+    }
+    if data.len() >= AC_OFFSET_END_ABS_IN_ACTION {
         abs_act = read_i32_le(data, 676) > 0;
+    }
+    if data.len() >= AC_OFFSET_END_BRAKE_PRESSURE {
         let max_bp = [716, 720, 724, 728]
             .into_iter()
             .map(|o| finite_float(read_f32_le(data, o), 0.0))
@@ -484,11 +537,19 @@ pub fn parse_ac_physics(data: &[u8], source: TelemetrySource) -> Option<Telemetr
         if max_bp > 0.0 {
             brake_pressure = clamp_unit(max_bp);
         }
+    }
+    if data.len() >= AC_OFFSET_END_KERB_VIB {
         kerb_vib = clamp_unit(finite_float(read_f32_le(data, 784), 0.0));
+    }
+    if data.len() >= AC_OFFSET_END_SLIP_VIB {
         let slip_vib = clamp_unit(finite_float(read_f32_le(data, 788), 0.0));
-        impact_g = clamp_unit(finite_float(read_f32_le(data, 792), 0.0)) * 3.0;
-        abs_vib = clamp_unit(finite_float(read_f32_le(data, 796), 0.0));
         slip_r = slip_r.max(slip_vib);
+    }
+    if data.len() >= AC_OFFSET_END_G_VIB {
+        impact_g = clamp_unit(finite_float(read_f32_le(data, 792), 0.0)) * 3.0;
+    }
+    if data.len() >= AC_OFFSET_END_ABS_VIB {
+        abs_vib = clamp_unit(finite_float(read_f32_le(data, 796), 0.0));
     }
 
     let rpm = f64::from(rpms.max(0));
@@ -526,7 +587,7 @@ pub fn parse_beamng_outgauge(data: &[u8]) -> Option<TelemetryFrame> {
     }
     let gear = i32::from(data[10]) - 1;
     let speed_ms = finite_float(read_f32_le(data, 12), 0.0).max(0.0);
-    let rpm = finite_float(read_f32_le(data, 16), 0.0).max(0.0);
+    let rpm = finite_f32_safe(finite_float(read_f32_le(data, 16), 0.0).max(0.0), 0.0);
     let show_lights = read_u32_le(data, 44);
     let throttle = clamp_unit(finite_float(read_f32_le(data, 48), 0.0));
     let brake = clamp_unit(finite_float(read_f32_le(data, 52), 0.0));
@@ -536,7 +597,7 @@ pub fn parse_beamng_outgauge(data: &[u8]) -> Option<TelemetryFrame> {
     Some(TelemetryFrame {
         source: TelemetrySource::Beamng,
         is_race_on: true,
-        speed_kmh: round1(speed_ms * 3.6),
+        speed_kmh: round1(finite_f32_safe(speed_ms * 3.6, 0.0)),
         rpm,
         max_rpm: 7500.0,
         gear,
@@ -558,10 +619,14 @@ pub fn parse_beamng_outgauge(data: &[u8]) -> Option<TelemetryFrame> {
 
 fn compute_wheel_slip(wheel_speed: f64, car_speed: f64) -> f64 {
     let peak = car_speed.max(wheel_speed);
-    if peak <= 0.5 {
+    if !peak.is_finite() || peak <= 0.5 {
         return 0.0;
     }
-    clamp_unit((wheel_speed - car_speed).abs() / peak.max(1.0))
+    let diff = (wheel_speed - car_speed).abs();
+    if !diff.is_finite() {
+        return 0.0;
+    }
+    clamp_unit(diff / peak.max(1.0))
 }
 
 /// Parse Codemasters UDP packet (DiRT Rally 2.0 / EA WRC / DiRT 4, 264..=1024B).
@@ -592,15 +657,19 @@ pub fn parse_codemasters_udp(data: &[u8]) -> Option<TelemetryFrame> {
     };
     let g_lat = finite_float(read_f32_le(data, 136), 0.0);
     let g_lon = finite_float(read_f32_le(data, 140), 0.0);
-    let impact_g = round2(g_lat.hypot(g_lon));
-    let rpm = (finite_float(read_f32_le(data, 148), 0.0) * 10.0).max(0.0);
-    let raw_max = finite_float(read_f32_le(data, 252), 0.0) * 10.0;
+    let impact_g = round2(finite_f32_safe(g_lat.hypot(g_lon), 0.0));
+    let rpm = finite_f32_safe(
+        (finite_float(read_f32_le(data, 148), 0.0) * 10.0).max(0.0),
+        0.0,
+    );
+    let raw_max = finite_f32_safe(finite_float(read_f32_le(data, 252), 0.0) * 10.0, 0.0);
     let max_rpm = if raw_max > 100.0 { raw_max } else { 8000.0 };
+    let speed_kmh = round1(finite_f32_safe(speed_ms * 3.6, 0.0));
 
     Some(TelemetryFrame {
         source: TelemetrySource::Codemasters,
-        is_race_on: speed_ms > 0.05 || rpm > 100.0 || throttle > 0.01 || brake > 0.01,
-        speed_kmh: round1(speed_ms * 3.6),
+        is_race_on: speed_kmh > 0.18 || rpm > 100.0 || throttle > 0.01 || brake > 0.01,
+        speed_kmh,
         rpm,
         max_rpm,
         gear,
@@ -638,9 +707,9 @@ pub fn parse_scs_telemetry(data: &[u8]) -> Option<TelemetryFrame> {
     let retarder_steps = read_u32_le(data, 76);
     let retarder_brake = read_u32_le(data, 108);
     let gear = read_i32_le(data, 504);
-    let raw_max_rpm = finite_float(read_f32_le(data, 740), 0.0);
+    let raw_max_rpm = finite_f32_safe(finite_float(read_f32_le(data, 740), 0.0), 0.0);
     let speed_ms = finite_float(read_f32_le(data, 948), 0.0);
-    let raw_rpm = finite_float(read_f32_le(data, 952), 0.0).max(0.0);
+    let raw_rpm = finite_f32_safe(finite_float(read_f32_le(data, 952), 0.0).max(0.0), 0.0);
     let user_throttle = clamp_unit(finite_float(read_f32_le(data, 960), 0.0));
     let user_brake = clamp_unit(finite_float(read_f32_le(data, 964), 0.0));
     let game_throttle = clamp_unit(finite_float(read_f32_le(data, 976), 0.0));
@@ -672,10 +741,10 @@ pub fn parse_scs_telemetry(data: &[u8]) -> Option<TelemetryFrame> {
         2500.0
     };
     let impact_g = if data.len() >= 1904 {
-        let ax = finite_float(read_f32_le(data, 1892), 0.0);
-        let ay = finite_float(read_f32_le(data, 1896), 0.0);
-        let az = finite_float(read_f32_le(data, 1900), 0.0);
-        round2((ax * ax + ay * ay + az * az).sqrt() / 9.81)
+        let ax = read_f32_le(data, 1892);
+        let ay = read_f32_le(data, 1896);
+        let az = read_f32_le(data, 1900);
+        round2(hypot3_f32(ax, ay, az) / 9.81)
     } else {
         0.0
     };
@@ -683,7 +752,7 @@ pub fn parse_scs_telemetry(data: &[u8]) -> Option<TelemetryFrame> {
     Some(TelemetryFrame {
         source: TelemetrySource::Scs,
         is_race_on: true,
-        speed_kmh: round1(speed_ms.abs() * 3.6),
+        speed_kmh: round1(finite_f32_safe(speed_ms.abs() * 3.6, 0.0)),
         rpm: raw_rpm,
         max_rpm,
         gear,

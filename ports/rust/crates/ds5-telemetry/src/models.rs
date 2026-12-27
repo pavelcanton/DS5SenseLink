@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! Unified racing telemetry model, DualSense trigger/rumble mapper, and DSU emulator catalog.
 
@@ -118,20 +118,42 @@ impl TelemetryFrame {
 }
 
 #[inline]
+pub fn canonical_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
 pub fn finite_float(v: f32, default: f64) -> f64 {
-    if v.is_finite() { f64::from(v) } else { default }
+    let raw = if v.is_finite() {
+        f64::from(v)
+    } else if default.is_finite() {
+        default
+    } else {
+        0.0
+    };
+    canonical_zero(raw)
 }
 
 #[inline]
 pub fn clamp_unit(v: f64) -> f64 {
     if v.is_finite() {
-        v.clamp(0.0, 1.0)
+        canonical_zero(v.clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_bounded(v: f64, min: f64, max: f64) -> f64 {
+    if v.is_finite() {
+        canonical_zero(v.clamp(min, max))
     } else {
         0.0
     }
 }
 
 /// Convert a live racing `TelemetryFrame` into safe official DualSense triggers + rumble.
+/// Every float field is sanitized for finiteness and unit/physical bounds (`MATH-009`).
 pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
     let mut cmd = OutputCommand::new();
     cmd.preserve_audio_haptics = Some(true);
@@ -144,9 +166,21 @@ pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
         return cmd;
     }
 
+    let _speed_kmh = sanitize_bounded(frame.speed_kmh, 0.0, 2_000.0);
+    let _throttle = clamp_unit(frame.throttle);
+    let brake = clamp_unit(frame.brake);
+    let brake_pressure = clamp_unit(frame.brake_pressure);
+    let wheel_slip_front = clamp_unit(frame.wheel_slip_front);
+    let wheel_slip_rear = clamp_unit(frame.wheel_slip_rear);
+    let kerb_vibration = clamp_unit(frame.kerb_vibration);
+    let abs_vibration = clamp_unit(frame.abs_vibration);
+    let rpm = sanitize_bounded(frame.rpm, 0.0, 200_000.0);
+    let max_rpm = sanitize_bounded(frame.max_rpm, 0.0, 200_000.0);
+    let impact_g = sanitize_bounded(frame.impact_g, 0.0, 100.0);
+
     // L2 Brake pedal: ABS pulsing vibration on front lockup, otherwise hydraulic pressure curve.
-    let l2 = if frame.abs_active || frame.abs_vibration > 0.15 {
-        let strength = ((4.0 + frame.wheel_slip_front * 4.0).round() as u8).clamp(3, 8);
+    let l2 = if frame.abs_active || abs_vibration > 0.15 {
+        let strength = ((4.0 + wheel_slip_front * 4.0).round() as u8).clamp(3, 8);
         TriggerEffect {
             mode: TriggerMode::Vibration,
             position: 2,
@@ -155,7 +189,7 @@ pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
             ..TriggerEffect::off()
         }
     } else {
-        let pressure = frame.brake_pressure.max(frame.brake);
+        let pressure = brake_pressure.max(brake);
         let s = ((2.0 + pressure * 6.0).round() as u8).clamp(1, 8);
         TriggerEffect {
             mode: TriggerMode::Feedback,
@@ -166,8 +200,8 @@ pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
     };
 
     // R2 Throttle pedal: traction-control / rear slip vibration or progressive engine resistance.
-    let r2 = if frame.tc_active || frame.wheel_slip_rear > 0.65 {
-        let strength = ((3.0 + frame.wheel_slip_rear * 4.0).round() as u8).clamp(3, 7);
+    let r2 = if frame.tc_active || wheel_slip_rear > 0.65 {
+        let strength = ((3.0 + wheel_slip_rear * 4.0).round() as u8).clamp(3, 7);
         TriggerEffect {
             mode: TriggerMode::Vibration,
             position: 3,
@@ -176,8 +210,8 @@ pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
             ..TriggerEffect::off()
         }
     } else {
-        let rpm_ratio = if frame.max_rpm > 100.0 {
-            (frame.rpm / frame.max_rpm).clamp(0.0, 1.0)
+        let rpm_ratio = if max_rpm > 100.0 {
+            clamp_unit(rpm / max_rpm)
         } else {
             0.0
         };
@@ -190,13 +224,13 @@ pub fn telemetry_to_output_command(frame: &TelemetryFrame) -> OutputCommand {
         }
     };
 
-    let kerb = (frame.kerb_vibration * 180.0).clamp(0.0, 220.0) as u8;
-    let impact = ((frame.impact_g - 1.5).max(0.0) * 60.0).clamp(0.0, 255.0) as u8;
+    let kerb = (kerb_vibration * 180.0).clamp(0.0, 220.0) as u8;
+    let impact = ((impact_g - 1.5).max(0.0) * 60.0).clamp(0.0, 255.0) as u8;
     let motor_l = kerb.max(impact);
     let motor_r = if frame.shift_light {
         96
     } else {
-        (frame.wheel_slip_rear * 120.0).clamp(0.0, 180.0) as u8
+        (wheel_slip_rear * 120.0).clamp(0.0, 180.0) as u8
     };
 
     cmd.left_trigger = Some(l2);

@@ -1,9 +1,17 @@
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
 use ds5_protocol::hardware::Ds5DongleSnapshot;
 use ds5_protocol::reports::{InputState, OutputCommand};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::error::TransportError;
 use crate::jitter::JitterSnapshot;
+
+const MAX_HID_DEVICE_PATH_LEN: usize = 1024;
+const WIN32_HID_PATH_PREFIX: &str = r"\\?\hid#";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,7 +32,22 @@ impl ConnectionMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Strictly validates a Win32 HID device interface path before passing it to `CreateFileW` (`SEC-012`).
+pub fn validate_hid_device_path(path: &str) -> Result<(), TransportError> {
+    if path.is_empty()
+        || path.len() > MAX_HID_DEVICE_PATH_LEN
+        || path.contains('\0')
+        || path.contains("..")
+        || !path.to_ascii_lowercase().starts_with(WIN32_HID_PATH_PREFIX)
+    {
+        return Err(TransportError::Unsupported(
+            "rejected non-HID device interface path".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct DeviceInfo {
     pub path: String,
     pub vid: u16,
@@ -38,6 +61,68 @@ pub struct DeviceInfo {
     pub update_version: Option<String>,
     pub hardware_info: Option<String>,
     pub build_date: Option<String>,
+}
+
+impl DeviceInfo {
+    fn redacted_path(&self) -> &str {
+        if self.path.is_empty() {
+            ""
+        } else if self.connection_mode == ConnectionMode::Mock && self.path.starts_with("mock://")
+        {
+            &self.path
+        } else {
+            "<redacted>"
+        }
+    }
+
+    fn redacted_serial(&self) -> &str {
+        if self.serial.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        }
+    }
+}
+
+impl fmt::Debug for DeviceInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceInfo")
+            .field("path", &self.redacted_path())
+            .field("vid", &self.vid)
+            .field("pid", &self.pid)
+            .field("product_name", &self.product_name)
+            .field("connection_mode", &self.connection_mode)
+            .field("serial", &self.redacted_serial())
+            .field("is_edge", &self.is_edge)
+            .field("is_ds5_dongle", &self.is_ds5_dongle)
+            .field("firmware_version", &self.firmware_version)
+            .field("update_version", &self.update_version)
+            .field("hardware_info", &self.hardware_info)
+            .field("build_date", &self.build_date)
+            .finish()
+    }
+}
+
+impl Serialize for DeviceInfo {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut st = serializer.serialize_struct("DeviceInfo", 12)?;
+        st.serialize_field("path", self.redacted_path())?;
+        st.serialize_field("vid", &self.vid)?;
+        st.serialize_field("pid", &self.pid)?;
+        st.serialize_field("product_name", &self.product_name)?;
+        st.serialize_field("connection_mode", &self.connection_mode)?;
+        st.serialize_field("serial", self.redacted_serial())?;
+        st.serialize_field("is_edge", &self.is_edge)?;
+        st.serialize_field("is_ds5_dongle", &self.is_ds5_dongle)?;
+        st.serialize_field("firmware_version", &self.firmware_version)?;
+        st.serialize_field("update_version", &self.update_version)?;
+        st.serialize_field("hardware_info", &self.hardware_info)?;
+        st.serialize_field("build_date", &self.build_date)?;
+        st.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +161,12 @@ pub trait ControllerTransport: Send + Sync {
     fn send_output(&self, cmd: &OutputCommand) -> Result<Vec<u8>, TransportError>;
     fn send_bt_haptics(&self, tlv_64b: &[u8; 64]) -> Result<Vec<u8>, TransportError>;
     fn raw_imu_calibration(&self) -> Option<Vec<u8>>;
+
+    /// Transmits the initial 142-byte Bluetooth `0x32` state-TLV (`0x90 0x3F`) haptics setup
+    /// packet (`PROTO-005`) before streaming `0x91 0x07 + 0x92 0x40` PCM audio frames.
+    fn prime_bt_audio(&self) -> Result<Vec<u8>, TransportError> {
+        Err(TransportError::UnsupportedMode)
+    }
 
     fn ds5_dongle_snapshot(&self) -> Ds5DongleSnapshot {
         Ds5DongleSnapshot::default()

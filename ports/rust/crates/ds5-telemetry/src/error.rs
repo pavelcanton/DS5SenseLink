@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Errors for telemetry receivers, shared memory, and DSU motion server.
 
 use thiserror::Error;

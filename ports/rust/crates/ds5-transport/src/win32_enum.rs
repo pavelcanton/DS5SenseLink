@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::TransportError;
 use crate::types::{ConnectionMode, DeviceInfo};
 
+pub const HID_USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
+pub const HID_USAGE_GAMEPAD: u16 = 0x05;
+/// Generous upper bound protecting against infinite enumeration loops on broken drivers (`BUG-003`).
+pub const MAX_ENUMERATED_INTERFACES: u32 = 65_536;
+/// Upper bound on HID feature capability descriptors protecting against malformed firmware (`PROTO-031`).
+pub const MAX_HID_FEATURE_CAPS: u16 = 16_384;
+
 const BT_PATH_MARKERS: &[&str] = &[
     "00001124-0000-1000-8000-00805f9b34fb",
     "bthenum",
@@ -42,6 +49,36 @@ pub struct DongleProbeStatus {
     pub pico_usb_detected: bool,
 }
 
+/// Decoded HID device attributes, usage, report byte lengths, and feature report IDs (`SEC-012` / `PROTO-031`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HidProbeRecord {
+    pub vid: u16,
+    pub pid: u16,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub input_report_len: usize,
+    pub output_report_len: usize,
+    pub feature_report_len: usize,
+    pub product_string: Option<String>,
+    pub serial_string: Option<String>,
+    pub feature_report_ids: Vec<u8>,
+}
+
+/// Step outcome for `SetupDiEnumDeviceInterfaces` iteration (`BUG-003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterfaceEnumStep {
+    Item(Option<String>),
+    EndOfList,
+    OsError { index: u32, code: u32, msg: String },
+}
+
+/// Injectable SetupAPI / HID enumeration backend seam for deterministic hardware-free testing (`TEST-008`).
+pub trait SetupApiBackend: Send + Sync {
+    fn list_interface_paths(&self, usb_device_class: bool) -> Result<Vec<String>, TransportError>;
+    fn probe_hid_device(&self, path: &str) -> Option<HidProbeRecord>;
+    fn removable_volume_labels(&self) -> Vec<String>;
+}
+
 pub fn infer_connection_mode(device_path: &str, input_report_len: usize) -> ConnectionMode {
     if input_report_len >= BT_INPUT_REPORT_SIZE {
         return ConnectionMode::Bluetooth;
@@ -54,8 +91,8 @@ pub fn infer_connection_mode(device_path: &str, input_report_len: usize) -> Conn
     }
 }
 
-/// Strictly allow ONLY read-only DS5Dongle vendor feature report IDs (0xF7, 0xF8, 0xF9).
-/// Flash write IDs (0xF6, 0xFA, 0xFB) are ALWAYS rejected.
+/// Strictly allow ONLY read-only DS5Dongle vendor feature report IDs (`0xF7`, `0xF8`, `0xF9`).
+/// Flash write IDs (`0xF6`, `0xFA`, `0xFB`) are ALWAYS rejected.
 pub fn is_allowed_dongle_ro_feature_id(report_id: u8) -> bool {
     matches!(
         report_id,
@@ -63,6 +100,103 @@ pub fn is_allowed_dongle_ro_feature_id(report_id: u8) -> bool {
             | FEATURE_REPORT_DS5_DONGLE_VERSION_ID
             | FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID
     )
+}
+
+pub fn has_any_dongle_ro_feature(feature_ids: &[u8]) -> bool {
+    feature_ids
+        .iter()
+        .copied()
+        .any(is_allowed_dongle_ro_feature_id)
+}
+
+pub fn is_non_sony_path(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    (low.contains("vid_") || low.contains("vid&")) && !low.contains("054c")
+}
+
+pub fn clean_utf16_buf(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Unpacks `SP_DEVICE_INTERFACE_DETAIL_DATA_W` 32-bit aligned words (skipping 4-byte `cbSize`) into a clean UTF-16 path.
+pub fn decode_interface_detail_words(aligned_words: &[u32]) -> Option<String> {
+    if aligned_words.len() <= 1 {
+        return None;
+    }
+    let mut u16_slice = Vec::with_capacity((aligned_words.len() - 1) * 2);
+    for &word in &aligned_words[1..] {
+        u16_slice.push((word & 0xFFFF) as u16);
+        u16_slice.push((word >> 16) as u16);
+    }
+    let path = clean_utf16_buf(&u16_slice);
+    if path.is_empty() { None } else { Some(path) }
+}
+
+/// Iterates device interfaces up to `max_items` (`65_536`), terminating cleanly on `EndOfList`
+/// (`ERROR_NO_MORE_ITEMS`) while propagating unexpected SetupAPI errors (`BUG-003`).
+pub fn collect_enumerated_interface_paths<F>(
+    max_items: u32,
+    mut step_fn: F,
+) -> Result<Vec<String>, TransportError>
+where
+    F: FnMut(u32) -> InterfaceEnumStep,
+{
+    let mut paths = Vec::new();
+    for idx in 0..max_items {
+        match step_fn(idx) {
+            InterfaceEnumStep::Item(Some(path)) => paths.push(path),
+            InterfaceEnumStep::Item(None) => {}
+            InterfaceEnumStep::EndOfList => break,
+            InterfaceEnumStep::OsError { index, code, msg } => {
+                return Err(TransportError::Io(format!(
+                    "SetupDiEnumDeviceInterfaces failed at index {index} (Win32 {code}): {msg}"
+                )));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Collects and deduplicates Feature Report IDs across both `HidP_GetValueCaps` and `HidP_GetButtonCaps`,
+/// allocating exact `NumberFeatureValueCaps` / `NumberFeatureButtonCaps` bounded by `MAX_HID_FEATURE_CAPS` (`PROTO-031`).
+pub fn collect_feature_ids_with_caps<FV, FB>(
+    num_value_caps: u16,
+    num_button_caps: u16,
+    fetch_value_ids: FV,
+    fetch_button_ids: FB,
+) -> Vec<u8>
+where
+    FV: FnOnce(u16) -> Option<Vec<u8>>,
+    FB: FnOnce(u16) -> Option<Vec<u8>>,
+{
+    let mut ids = Vec::new();
+    if num_value_caps > 0
+        && num_value_caps <= MAX_HID_FEATURE_CAPS
+        && let Some(v_ids) = fetch_value_ids(num_value_caps)
+    {
+        for id in v_ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if num_button_caps > 0
+        && num_button_caps <= MAX_HID_FEATURE_CAPS
+        && let Some(b_ids) = fetch_button_ids(num_button_caps)
+    {
+        for id in b_ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
 }
 
 pub fn classify_dongle_probe(
@@ -105,10 +239,88 @@ pub fn classify_dongle_probe(
     }
 }
 
+pub fn enumerate_dualsense_with_backend(
+    backend: &dyn SetupApiBackend,
+) -> Result<Vec<DeviceInfo>, TransportError> {
+    let paths = backend.list_interface_paths(false)?;
+    let mut found = Vec::new();
+    for path in paths {
+        if is_non_sony_path(&path) {
+            continue;
+        }
+        let Some(rec) = backend.probe_hid_device(&path) else {
+            continue;
+        };
+        if rec.vid != SONY_VID || (rec.pid != DUALSENSE_PID && rec.pid != DUALSENSE_EDGE_PID) {
+            continue;
+        }
+        if rec.usage_page != HID_USAGE_PAGE_GENERIC_DESKTOP || rec.usage != HID_USAGE_GAMEPAD {
+            continue;
+        }
+        let default_name = if rec.pid == DUALSENSE_EDGE_PID {
+            "DualSense Edge Wireless Controller"
+        } else {
+            "DualSense Wireless Controller"
+        };
+        let name = rec
+            .product_string
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_name.to_string());
+        let serial = rec.serial_string.unwrap_or_default();
+        // PROTO-031: detect DS5Dongle on ANY of 0xF7 / 0xF8 / 0xF9 consistently with win32_hid.rs.
+        let is_ds5_dongle = has_any_dongle_ro_feature(&rec.feature_report_ids);
+
+        found.push(DeviceInfo {
+            connection_mode: infer_connection_mode(&path, rec.input_report_len),
+            path,
+            vid: rec.vid,
+            pid: rec.pid,
+            product_name: name,
+            serial,
+            is_edge: rec.pid == DUALSENSE_EDGE_PID,
+            is_ds5_dongle,
+            firmware_version: None,
+            update_version: None,
+            hardware_info: None,
+            build_date: None,
+        });
+    }
+
+    found.sort_by(|a, b| {
+        let ord_a = u8::from(a.connection_mode != ConnectionMode::Usb);
+        let ord_b = u8::from(b.connection_mode != ConnectionMode::Usb);
+        ord_a.cmp(&ord_b).then_with(|| {
+            a.path
+                .to_ascii_lowercase()
+                .cmp(&b.path.to_ascii_lowercase())
+        })
+    });
+    Ok(found)
+}
+
+pub fn probe_ds5_dongle_status_with_backend(backend: &dyn SetupApiBackend) -> DongleProbeStatus {
+    let devices = enumerate_dualsense_with_backend(backend).unwrap_or_default();
+    let usb_paths = backend.list_interface_paths(true).unwrap_or_default();
+    let markers: Vec<String> = usb_paths
+        .into_iter()
+        .map(|p| p.to_ascii_lowercase())
+        .filter(|low| {
+            low.contains(PICO_VID_MARKER) || PICO_BOOTSEL_MARKERS.iter().any(|bm| low.contains(bm))
+        })
+        .collect();
+    let refs: Vec<&str> = markers.iter().map(String::as_str).collect();
+    let bootsel = backend.removable_volume_labels().into_iter().any(|lbl| {
+        let up = lbl.trim().to_ascii_uppercase();
+        up == "RPI-RP2" || up == "RP2350"
+    });
+    classify_dongle_probe(&devices, &refs, bootsel)
+}
+
 pub fn enumerate_dualsense_devices() -> Result<Vec<DeviceInfo>, TransportError> {
     #[cfg(windows)]
     {
-        win32_impl::enumerate_dualsense_win32()
+        enumerate_dualsense_with_backend(&Win32SetupApiBackend)
     }
     #[cfg(not(windows))]
     {
@@ -117,33 +329,29 @@ pub fn enumerate_dualsense_devices() -> Result<Vec<DeviceInfo>, TransportError> 
 }
 
 pub fn probe_ds5_dongle_status() -> DongleProbeStatus {
-    let devices = enumerate_dualsense_devices().unwrap_or_default();
     #[cfg(windows)]
     {
-        let markers = win32_impl::scan_usb_pico_markers();
-        let refs: Vec<&str> = markers.iter().map(String::as_str).collect();
-        let bootsel = win32_impl::detect_pico_bootsel_volume();
-        classify_dongle_probe(&devices, &refs, bootsel)
+        probe_ds5_dongle_status_with_backend(&Win32SetupApiBackend)
     }
     #[cfg(not(windows))]
     {
-        classify_dongle_probe(&devices, &[], false)
+        classify_dongle_probe(&[], &[], false)
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn supports_feature_report_id(
+pub use win32_impl::Win32SetupApiBackend;
+
+#[cfg(windows)]
+pub(crate) fn query_hid_caps_and_usage(
     handle: windows::Win32::Foundation::HANDLE,
-    report_id: u8,
-) -> bool {
-    win32_impl::supports_feature_report_id_win32(handle, report_id)
+) -> Option<(u16, u16, usize, usize, usize)> {
+    win32_impl::query_hid_caps_win32(handle)
 }
 
 #[cfg(windows)]
-pub(crate) fn query_hid_caps(
-    handle: windows::Win32::Foundation::HANDLE,
-) -> Option<(usize, usize, usize)> {
-    win32_impl::query_hid_caps_win32(handle)
+pub(crate) fn collect_feature_report_ids(handle: windows::Win32::Foundation::HANDLE) -> Vec<u8> {
+    win32_impl::collect_feature_report_ids_win32(handle)
 }
 
 #[cfg(windows)]
@@ -152,17 +360,17 @@ mod win32_impl {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
-        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
         SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
     use windows::Win32::Devices::HumanInterfaceDevice::{
-        HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS, HidD_FreePreparsedData,
-        HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData, HidD_GetProductString,
-        HidD_GetSerialNumberString, HidP_Feature, HidP_GetCaps, HidP_GetValueCaps,
-        PHIDP_PREPARSED_DATA,
+        HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS,
+        HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
+        HidD_GetProductString, HidD_GetSerialNumberString, HidP_Feature, HidP_GetButtonCaps,
+        HidP_GetCaps, HidP_GetValueCaps, PHIDP_PREPARSED_DATA,
     };
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GetLastError, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
         GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
@@ -174,10 +382,28 @@ mod win32_impl {
 
     use super::*;
 
-    const HID_USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
-    const HID_USAGE_GAMEPAD: u16 = 0x05;
     const DRIVE_REMOVABLE: u32 = 2;
     const GUID_USB_DEVICE: GUID = GUID::from_u128(0xA5DCBF10_6530_11D2_901F_00C04FB951ED);
+
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: [WAIVER-002] `self.0` was returned by `SetupDiGetClassDevsW` and is destroyed once.
+                let _ = unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+            }
+        }
+    }
+
+    struct PreparsedGuard(PHIDP_PREPARSED_DATA);
+    impl Drop for PreparsedGuard {
+        fn drop(&mut self) {
+            if self.0.0 != 0 {
+                // SAFETY: [WAIVER-002] `self.0` was allocated by `HidD_GetPreparsedData` and is freed once.
+                let _ = unsafe { HidD_FreePreparsedData(self.0) };
+            }
+        }
+    }
 
     fn wide_nul(s: &str) -> Vec<u16> {
         let mut v: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
@@ -185,74 +411,74 @@ mod win32_impl {
         v
     }
 
-    fn clean_utf16_buf(buf: &[u16]) -> String {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end])
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .trim()
-            .to_string()
-    }
-
-    pub(crate) fn query_hid_caps_win32(handle: HANDLE) -> Option<(usize, usize, usize)> {
+    pub(crate) fn query_hid_caps_win32(handle: HANDLE) -> Option<(u16, u16, usize, usize, usize)> {
         let mut preparsed = PHIDP_PREPARSED_DATA::default();
-        // SAFETY: `handle` is an open HID device handle and `preparsed` is a valid out pointer. (WAIVER-002)
+        // SAFETY: [WAIVER-002] `handle` is an open HID handle and `preparsed` is writable stack storage.
         if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == 0 || preparsed.0 == 0 {
             return None;
         }
+        let _guard = PreparsedGuard(preparsed);
         let mut caps = HIDP_CAPS::default();
-        // SAFETY: `preparsed` was returned by HidD_GetPreparsedData; freed unconditionally below. (WAIVER-002)
-        let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
-        // SAFETY: Matching free for successful HidD_GetPreparsedData. (WAIVER-002)
-        let _ = unsafe { HidD_FreePreparsedData(preparsed) };
-        if status == HIDP_STATUS_SUCCESS {
-            Some((
-                usize::from(caps.InputReportByteLength),
-                usize::from(caps.OutputReportByteLength),
-                usize::from(caps.FeatureReportByteLength),
-            ))
-        } else {
-            None
+        // SAFETY: [WAIVER-002] `preparsed` is valid while `_guard` is alive and `caps` is writable.
+        if unsafe { HidP_GetCaps(preparsed, &mut caps) } != HIDP_STATUS_SUCCESS {
+            return None;
         }
+        Some((
+            caps.UsagePage,
+            caps.Usage,
+            usize::from(caps.InputReportByteLength),
+            usize::from(caps.OutputReportByteLength),
+            usize::from(caps.FeatureReportByteLength),
+        ))
     }
 
-    /// Zero-transfer check via `HidP_GetValueCaps` verifying a Feature Report ID is declared in
-    /// the HID descriptor before issuing any `IOCTL_HID_GET_FEATURE`.
-    pub(crate) fn supports_feature_report_id_win32(handle: HANDLE, report_id: u8) -> bool {
+    pub(crate) fn collect_feature_report_ids_win32(handle: HANDLE) -> Vec<u8> {
         let mut preparsed = PHIDP_PREPARSED_DATA::default();
-        // SAFETY: `handle` is an open HID handle. (WAIVER-002)
+        // SAFETY: [WAIVER-002] `handle` is an open HID handle and `preparsed` is writable stack storage.
         if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == 0 || preparsed.0 == 0 {
-            return false;
+            return Vec::new();
         }
+        let _guard = PreparsedGuard(preparsed);
         let mut caps = HIDP_CAPS::default();
-        // SAFETY: `preparsed` is valid until HidD_FreePreparsedData below. (WAIVER-002)
-        let ok = unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS;
-        let mut found = false;
-        if ok && caps.NumberFeatureValueCaps > 0 {
-            let count = usize::from(caps.NumberFeatureValueCaps).min(1024);
-            let mut len = count as u16;
-            let mut val_caps = vec![HIDP_VALUE_CAPS::default(); count];
-            // SAFETY: `val_caps` has capacity `len` elements and `preparsed` is valid. (WAIVER-002)
-            let st = unsafe {
-                HidP_GetValueCaps(HidP_Feature, val_caps.as_mut_ptr(), &mut len, preparsed)
-            };
-            if st == HIDP_STATUS_SUCCESS {
-                let actual = usize::from(len).min(val_caps.len());
-                found = val_caps[..actual].iter().any(|vc| vc.ReportID == report_id);
-            }
+        // SAFETY: [WAIVER-002] `preparsed` is valid while `_guard` is alive.
+        if unsafe { HidP_GetCaps(preparsed, &mut caps) } != HIDP_STATUS_SUCCESS {
+            return Vec::new();
         }
-        // SAFETY: Matching free for successful HidD_GetPreparsedData. (WAIVER-002)
-        let _ = unsafe { HidD_FreePreparsedData(preparsed) };
-        found
+        collect_feature_ids_with_caps(
+            caps.NumberFeatureValueCaps,
+            caps.NumberFeatureButtonCaps,
+            |mut len| {
+                let mut val_caps = vec![HIDP_VALUE_CAPS::default(); usize::from(len)];
+                // SAFETY: [WAIVER-002] `val_caps` has exact capacity `len` and `preparsed` is live.
+                let st = unsafe {
+                    HidP_GetValueCaps(HidP_Feature, val_caps.as_mut_ptr(), &mut len, preparsed)
+                };
+                (st == HIDP_STATUS_SUCCESS).then(|| {
+                    val_caps[..usize::from(len).min(val_caps.len())]
+                        .iter()
+                        .map(|vc| vc.ReportID)
+                        .collect()
+                })
+            },
+            |mut len| {
+                let mut btn_caps = vec![HIDP_BUTTON_CAPS::default(); usize::from(len)];
+                // SAFETY: [WAIVER-002] `btn_caps` has exact capacity `len` and `preparsed` is live.
+                let st = unsafe {
+                    HidP_GetButtonCaps(HidP_Feature, btn_caps.as_mut_ptr(), &mut len, preparsed)
+                };
+                (st == HIDP_STATUS_SUCCESS).then(|| {
+                    btn_caps[..usize::from(len).min(btn_caps.len())]
+                        .iter()
+                        .map(|bc| bc.ReportID)
+                        .collect()
+                })
+            },
+        )
     }
 
-    fn extract_interface_path(
-        dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
-        iface: &SP_DEVICE_INTERFACE_DATA,
-    ) -> Option<String> {
+    fn extract_interface_path(dev_info: HDEVINFO, iface: &SP_DEVICE_INTERFACE_DATA) -> Option<String> {
         let mut needed: u32 = 0;
-        // SAFETY: Standard 2-call SetupDiGetDeviceInterfaceDetailW size probe. (WAIVER-002)
+        // SAFETY: [WAIVER-002] Standard 2-call SetupDiGetDeviceInterfaceDetailW required-size probe.
         let _ = unsafe {
             SetupDiGetDeviceInterfaceDetailW(dev_info, iface, None, 0, Some(&mut needed), None)
         };
@@ -260,303 +486,167 @@ mod win32_impl {
         if (needed as usize) < header_size || (needed as usize) > 4096 {
             return None;
         }
-        // Allocate u32-aligned storage so casting to SP_DEVICE_INTERFACE_DETAIL_DATA_W is aligned.
-        let word_count = (needed as usize).div_ceil(std::mem::size_of::<u32>());
-        let mut aligned_buf = vec![0u32; word_count];
-        // cbSize must equal sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) (8 on x64, 6 on x86).
+        let mut aligned_buf = vec![0u32; (needed as usize).div_ceil(std::mem::size_of::<u32>())];
         aligned_buf[0] = header_size as u32;
-
-        // SAFETY: `aligned_buf` is 4-byte aligned, >= `needed` bytes, with valid `cbSize` prefix. (WAIVER-002)
+        // SAFETY: [WAIVER-002] `aligned_buf` is 4-byte aligned, `>= needed` bytes, with valid `cbSize` prefix.
         let ok = unsafe {
             SetupDiGetDeviceInterfaceDetailW(
                 dev_info,
                 iface,
-                Some(
-                    aligned_buf
-                        .as_mut_ptr()
-                        .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>(),
-                ),
+                Some(aligned_buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()),
                 needed,
                 None,
                 None,
             )
         };
-        if ok.is_err() {
-            return None;
-        }
-        let mut u16_slice = Vec::with_capacity(aligned_buf.len().saturating_sub(1) * 2);
-        for &word in &aligned_buf[1..] {
-            u16_slice.push((word & 0xFFFF) as u16);
-            u16_slice.push((word >> 16) as u16);
-        }
-        let path = clean_utf16_buf(&u16_slice);
-        if path.is_empty() { None } else { Some(path) }
+        ok.ok().and_then(|()| decode_interface_detail_words(&aligned_buf))
     }
 
-    fn is_non_sony_path(path: &str) -> bool {
-        let low = path.to_ascii_lowercase();
-        (low.contains("vid_") || low.contains("vid&")) && !low.contains("054c")
-    }
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Win32SetupApiBackend;
 
-    fn probe_single_hid_path(path: &str) -> Option<DeviceInfo> {
-        if is_non_sony_path(path) {
-            return None;
-        }
-        let wide = wide_nul(path);
-        // Zero desired access (`0`) probes metadata/caps without opening exclusive read/write.
-        // SAFETY: `wide` is NUL-terminated UTF-16. (WAIVER-002)
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            )
-        }
-        .ok()?;
-
-        let result = (|| {
-            let mut attrs = HIDD_ATTRIBUTES {
-                Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: `handle` is open and `attrs.Size` is initialized. (WAIVER-002)
-            if unsafe { HidD_GetAttributes(handle, &mut attrs) } == 0 {
-                return None;
-            }
-            if attrs.VendorID != SONY_VID
-                || (attrs.ProductID != DUALSENSE_PID && attrs.ProductID != DUALSENSE_EDGE_PID)
-            {
-                return None;
-            }
-            let mut preparsed = PHIDP_PREPARSED_DATA::default();
-            // SAFETY: `handle` is open. (WAIVER-002)
-            if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == 0 || preparsed.0 == 0 {
-                return None;
-            }
-            let mut caps = HIDP_CAPS::default();
-            // SAFETY: `preparsed` valid until freed right below. (WAIVER-002)
-            let st = unsafe { HidP_GetCaps(preparsed, &mut caps) };
-            // SAFETY: Free preparsed data. (WAIVER-002)
-            let _ = unsafe { HidD_FreePreparsedData(preparsed) };
-            if st != HIDP_STATUS_SUCCESS
-                || caps.UsagePage != HID_USAGE_PAGE_GENERIC_DESKTOP
-                || caps.Usage != HID_USAGE_GAMEPAD
-            {
-                return None;
-            }
-
-            let mut prod_buf = [0u16; 128];
-            // SAFETY: `prod_buf` is valid writable UTF-16 buffer. (WAIVER-002)
-            let prod_ok = unsafe {
-                HidD_GetProductString(
-                    handle,
-                    prod_buf.as_mut_ptr().cast::<c_void>(),
-                    (prod_buf.len() * 2) as u32,
-                )
-            };
-            let default_name = if attrs.ProductID == DUALSENSE_EDGE_PID {
-                "DualSense Edge Wireless Controller"
+    impl SetupApiBackend for Win32SetupApiBackend {
+        fn list_interface_paths(&self, usb_device_class: bool) -> Result<Vec<String>, TransportError> {
+            let class_guid = if usb_device_class {
+                GUID_USB_DEVICE
             } else {
-                "DualSense Wireless Controller"
+                // SAFETY: [WAIVER-002] Returns the static Windows HID device interface class GUID.
+                unsafe { HidD_GetHidGuid() }
             };
-            let name = if prod_ok != 0 {
-                let s = clean_utf16_buf(&prod_buf);
-                if s.is_empty() {
-                    default_name.to_string()
-                } else {
-                    s
+            // SAFETY: [WAIVER-002] Valid GUID pointer; returned handle is wrapped immediately in `DevInfoGuard`.
+            let dev_info = unsafe {
+                SetupDiGetClassDevsW(
+                    Some(&class_guid),
+                    None,
+                    None,
+                    DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+                )
+            }
+            .map_err(|e| TransportError::Io(format!("SetupDiGetClassDevsW failed: {e}")))?;
+            if dev_info.is_invalid() {
+                return Err(TransportError::Io("SetupDiGetClassDevsW invalid handle".into()));
+            }
+            let _guard = DevInfoGuard(dev_info);
+            collect_enumerated_interface_paths(MAX_ENUMERATED_INTERFACES, |idx| {
+                let mut iface = SP_DEVICE_INTERFACE_DATA {
+                    cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: [WAIVER-002] `dev_info` is live inside `_guard` and `iface.cbSize` is initialized.
+                match unsafe { SetupDiEnumDeviceInterfaces(dev_info, None, &class_guid, idx, &mut iface) } {
+                    Ok(()) => InterfaceEnumStep::Item(extract_interface_path(dev_info, &iface)),
+                    Err(e) => {
+                        // SAFETY: [WAIVER-002] Reading immediate thread-local Win32 error after SetupDiEnumDeviceInterfaces.
+                        let last_err = unsafe { GetLastError() };
+                        if last_err == ERROR_NO_MORE_ITEMS {
+                            InterfaceEnumStep::EndOfList
+                        } else {
+                            InterfaceEnumStep::OsError {
+                                index: idx,
+                                code: last_err.0,
+                                msg: e.to_string(),
+                            }
+                        }
+                    }
                 }
-            } else {
-                default_name.to_string()
-            };
-
-            let mut serial_buf = [0u16; 128];
-            // SAFETY: `serial_buf` is valid writable UTF-16 buffer. (WAIVER-002)
-            let ser_ok = unsafe {
-                HidD_GetSerialNumberString(
-                    handle,
-                    serial_buf.as_mut_ptr().cast::<c_void>(),
-                    (serial_buf.len() * 2) as u32,
-                )
-            };
-            let serial = if ser_ok != 0 {
-                clean_utf16_buf(&serial_buf)
-            } else {
-                String::new()
-            };
-            let is_ds5_dongle =
-                supports_feature_report_id_win32(handle, FEATURE_REPORT_DS5_DONGLE_VERSION_ID);
-
-            Some(DeviceInfo {
-                path: path.to_string(),
-                vid: attrs.VendorID,
-                pid: attrs.ProductID,
-                product_name: name,
-                connection_mode: infer_connection_mode(
-                    path,
-                    usize::from(caps.InputReportByteLength),
-                ),
-                serial,
-                is_edge: attrs.ProductID == DUALSENSE_EDGE_PID,
-                is_ds5_dongle,
-                firmware_version: None,
-                update_version: None,
-                hardware_info: None,
-                build_date: None,
             })
-        })();
-
-        // SAFETY: `handle` was opened by CreateFileW above and is closed exactly once. (WAIVER-002)
-        let _ = unsafe { CloseHandle(handle) };
-        result
-    }
-
-    pub(crate) fn enumerate_dualsense_win32() -> Result<Vec<DeviceInfo>, TransportError> {
-        // SAFETY: Returns the static Windows HID interface class GUID. (WAIVER-002)
-        let hid_guid = unsafe { HidD_GetHidGuid() };
-        // SAFETY: Valid GUID pointer; destroyed via SetupDiDestroyDeviceInfoList below. (WAIVER-002)
-        let Ok(dev_info) = (unsafe {
-            SetupDiGetClassDevsW(
-                Some(&hid_guid),
-                None,
-                None,
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            )
-        }) else {
-            return Ok(Vec::new());
-        };
-
-        let mut found = Vec::new();
-        let mut idx = 0u32;
-        while idx < 512 {
-            let mut iface = SP_DEVICE_INTERFACE_DATA {
-                cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: `dev_info` is live and `iface.cbSize` is set. (WAIVER-002)
-            let res =
-                unsafe { SetupDiEnumDeviceInterfaces(dev_info, None, &hid_guid, idx, &mut iface) };
-            if res.is_err() {
-                break;
-            }
-            idx += 1;
-            if let Some(path) = extract_interface_path(dev_info, &iface)
-                && let Some(info) = probe_single_hid_path(&path)
-            {
-                found.push(info);
-            }
         }
-        // SAFETY: `dev_info` was created by SetupDiGetClassDevsW above. (WAIVER-002)
-        let _ = unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
 
-        found.sort_by(|a, b| {
-            let ord_a = u8::from(a.connection_mode != ConnectionMode::Usb);
-            let ord_b = u8::from(b.connection_mode != ConnectionMode::Usb);
-            ord_a.cmp(&ord_b).then_with(|| {
-                a.path
-                    .to_ascii_lowercase()
-                    .cmp(&b.path.to_ascii_lowercase())
-            })
-        });
-        Ok(found)
-    }
-
-    pub(crate) fn scan_usb_pico_markers() -> Vec<String> {
-        // SAFETY: Read-only SetupAPI enumeration of present USB device interfaces. (WAIVER-002)
-        let Ok(dev_info) = (unsafe {
-            SetupDiGetClassDevsW(
-                Some(&GUID_USB_DEVICE),
-                None,
-                None,
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            )
-        }) else {
-            return Vec::new();
-        };
-        let mut markers = Vec::new();
-        let mut idx = 0u32;
-        while idx < 512 {
-            let mut iface = SP_DEVICE_INTERFACE_DATA {
-                cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: `dev_info` is live. (WAIVER-002)
-            if unsafe {
-                SetupDiEnumDeviceInterfaces(dev_info, None, &GUID_USB_DEVICE, idx, &mut iface)
+        fn probe_hid_device(&self, path: &str) -> Option<HidProbeRecord> {
+            if path.contains('\0') {
+                return None;
             }
-            .is_err()
-            {
-                break;
-            }
-            idx += 1;
-            if let Some(path) = extract_interface_path(dev_info, &iface) {
-                let low = path.to_ascii_lowercase();
-                if low.contains(PICO_VID_MARKER)
-                    || PICO_BOOTSEL_MARKERS.iter().any(|bm| low.contains(bm))
-                {
-                    markers.push(low);
-                }
-            }
-        }
-        // SAFETY: Matching cleanup for SetupDiGetClassDevsW. (WAIVER-002)
-        let _ = unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
-        markers
-    }
-
-    pub(crate) fn detect_pico_bootsel_volume() -> bool {
-        let mut prev_mode = THREAD_ERROR_MODE(0);
-        // Suppress Windows "insert disk" popups while scanning removable volumes.
-        // SAFETY: Thread-local error mode restored unconditionally before return. (WAIVER-002)
-        let mode_set = unsafe {
-            SetThreadErrorMode(
-                SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
-                Some(&mut prev_mode),
-            )
-            .is_ok()
-        };
-
-        let mut detected = false;
-        // SAFETY: Read-only bitmask of mounted logical drives. (WAIVER-002)
-        let mask = unsafe { GetLogicalDrives() };
-        for idx in 0..26u32 {
-            if (mask & (1u32 << idx)) == 0 {
-                continue;
-            }
-            let letter = char::from(b'A' + idx as u8);
-            let root = wide_nul(&format!("{letter}:\\"));
-            // SAFETY: `root` is NUL-terminated UTF-16. (WAIVER-002)
-            if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_REMOVABLE {
-                continue;
-            }
-            let mut vol_name = [0u16; 64];
-            // SAFETY: `root` is NUL-terminated and `vol_name` is writable. (WAIVER-002)
-            let ok = unsafe {
-                GetVolumeInformationW(
-                    PCWSTR(root.as_ptr()),
-                    Some(&mut vol_name),
+            let wide = wide_nul(path);
+            // SAFETY: [WAIVER-002] `wide` is NUL-terminated UTF-16; `dwDesiredAccess = 0` queries metadata only.
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
                     None,
-                    None,
-                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
                     None,
                 )
-            };
-            if ok.is_ok() {
-                let label = clean_utf16_buf(&vol_name).to_ascii_uppercase();
-                if label == "RPI-RP2" || label == "RP2350" {
-                    detected = true;
-                    break;
-                }
             }
+            .ok()?;
+
+            let record = (|| {
+                let mut attrs = HIDD_ATTRIBUTES {
+                    Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: [WAIVER-002] `handle` is open and `attrs.Size` is initialized.
+                if unsafe { HidD_GetAttributes(handle, &mut attrs) } == 0 {
+                    return None;
+                }
+                let (usage_page, usage, in_len, out_len, feat_len) = query_hid_caps_win32(handle)?;
+                let mut str_buf = [0u16; 128];
+                // SAFETY: [WAIVER-002] `str_buf` is writable 256-byte UTF-16 stack buffer.
+                let prod_ok = unsafe {
+                    HidD_GetProductString(handle, str_buf.as_mut_ptr().cast::<c_void>(), 256)
+                };
+                let product_string = (prod_ok != 0).then(|| clean_utf16_buf(&str_buf));
+                str_buf.fill(0);
+                // SAFETY: [WAIVER-002] `str_buf` is writable 256-byte UTF-16 stack buffer.
+                let ser_ok = unsafe {
+                    HidD_GetSerialNumberString(handle, str_buf.as_mut_ptr().cast::<c_void>(), 256)
+                };
+                let serial_string = (ser_ok != 0).then(|| clean_utf16_buf(&str_buf));
+                Some(HidProbeRecord {
+                    vid: attrs.VendorID,
+                    pid: attrs.ProductID,
+                    usage_page,
+                    usage,
+                    input_report_len: in_len,
+                    output_report_len: out_len,
+                    feature_report_len: feat_len,
+                    product_string,
+                    serial_string,
+                    feature_report_ids: collect_feature_report_ids_win32(handle),
+                })
+            })();
+            // SAFETY: [WAIVER-002] `handle` was opened by `CreateFileW` above and is closed once.
+            let _ = unsafe { CloseHandle(handle) };
+            record
         }
 
-        if mode_set {
-            // SAFETY: Restoring previous thread error mode saved above. (WAIVER-002)
-            let _ = unsafe { SetThreadErrorMode(prev_mode, None) };
+        fn removable_volume_labels(&self) -> Vec<String> {
+            let mut prev_mode = THREAD_ERROR_MODE(0);
+            // SAFETY: [WAIVER-002] Temporarily suppresses removable-drive popups; restored before return.
+            let mode_set = unsafe {
+                SetThreadErrorMode(
+                    SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+                    Some(&mut prev_mode),
+                )
+                .is_ok()
+            };
+            let mut labels = Vec::new();
+            // SAFETY: [WAIVER-002] Read-only bitmask query of mounted logical drives.
+            let mask = unsafe { GetLogicalDrives() };
+            for idx in 0..26u32 {
+                if (mask & (1u32 << idx)) == 0 {
+                    continue;
+                }
+                let root = wide_nul(&format!("{}:\\", char::from(b'A' + idx as u8)));
+                // SAFETY: [WAIVER-002] `root` is NUL-terminated UTF-16 drive root.
+                if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_REMOVABLE {
+                    let mut vol_name = [0u16; 64];
+                    // SAFETY: [WAIVER-002] `root` is NUL-terminated and `vol_name` is writable UTF-16 buffer.
+                    if unsafe {
+                        GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut vol_name), None, None, None, None)
+                    }
+                    .is_ok()
+                    {
+                        labels.push(clean_utf16_buf(&vol_name));
+                    }
+                }
+            }
+            if mode_set {
+                // SAFETY: [WAIVER-002] Restores previous thread error mode saved above.
+                let _ = unsafe { SetThreadErrorMode(prev_mode, None) };
+            }
+            labels
         }
-        detected
     }
 }

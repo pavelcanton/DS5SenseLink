@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! IMU Sensor Fusion: Mahony AHRS quaternion orientation (for 3D DualSense tilt view),
 //! automatic stationary gyro drift estimator, and opt-in low-latency 1-Euro filter for DSU.
@@ -6,6 +6,11 @@
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
+
+use crate::models::canonical_zero;
+
+pub const MAX_GYRO_DEADZONE_DPS: f64 = 25.0;
+const MAX_TARE_BIAS_ABS_DPS: f64 = 1_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Quaternion {
@@ -47,9 +52,9 @@ impl Quaternion {
         let yaw = siny_cosp.atan2(cosy_cosp);
 
         EulerAngles {
-            roll_deg: roll.to_degrees(),
-            pitch_deg: pitch.to_degrees(),
-            yaw_deg: yaw.to_degrees(),
+            roll_deg: canonical_zero(roll.to_degrees()),
+            pitch_deg: canonical_zero(pitch.to_degrees()),
+            yaw_deg: canonical_zero(yaw.to_degrees()),
         }
     }
 }
@@ -89,43 +94,51 @@ impl MahonyAhrs {
     }
 
     /// Update orientation with accelerometer in `g` and gyroscope in `deg/s` over `dt_s`.
+    /// Rejects non-finite `gyro_dps` or invalid `dt_s` BEFORE mutating `integral_fb` (`MATH-010`).
     pub fn update(&mut self, accel_g: [f64; 3], gyro_dps: [f64; 3], dt_s: f64) -> Quaternion {
-        if !dt_s.is_finite() || dt_s <= 0.0 || dt_s > 0.5 {
+        if !dt_s.is_finite()
+            || dt_s <= 0.0
+            || dt_s > 0.5
+            || !gyro_dps.iter().all(|g| g.is_finite())
+        {
             return self.q;
         }
         let mut gx = gyro_dps[0].to_radians();
         let mut gy = gyro_dps[1].to_radians();
         let mut gz = gyro_dps[2].to_radians();
 
-        let [ax, ay, az] = accel_g;
-        let a_norm = (ax * ax + ay * ay + az * az).sqrt();
-        if a_norm.is_finite() && a_norm > 0.1 {
-            let ax = ax / a_norm;
-            let ay = ay / a_norm;
-            let az = az / a_norm;
+        if accel_g.iter().all(|a| a.is_finite()) {
+            let [ax, ay, az] = accel_g;
+            let a_norm = ax.hypot(ay).hypot(az);
+            if a_norm.is_finite() && a_norm > 0.1 {
+                let ax = ax / a_norm;
+                let ay = ay / a_norm;
+                let az = az / a_norm;
 
-            // Estimated gravity vector from current quaternion
-            let vx = 2.0 * (self.q.x * self.q.z - self.q.w * self.q.y);
-            let vy = 2.0 * (self.q.w * self.q.x + self.q.y * self.q.z);
-            let vz = self.q.w * self.q.w - self.q.x * self.q.x - self.q.y * self.q.y
-                + self.q.z * self.q.z;
+                let vx = 2.0 * (self.q.x * self.q.z - self.q.w * self.q.y);
+                let vy = 2.0 * (self.q.w * self.q.x + self.q.y * self.q.z);
+                let vz = self.q.w * self.q.w - self.q.x * self.q.x - self.q.y * self.q.y
+                    + self.q.z * self.q.z;
 
-            // Error is cross product between measured and estimated gravity direction
-            let ex = ay * vz - az * vy;
-            let ey = az * vx - ax * vz;
-            let ez = ax * vy - ay * vx;
+                let ex = ay * vz - az * vy;
+                let ey = az * vx - ax * vz;
+                let ez = ax * vy - ay * vx;
 
-            if self.ki > 0.0 {
-                self.integral_fb[0] += self.ki * ex * dt_s;
-                self.integral_fb[1] += self.ki * ey * dt_s;
-                self.integral_fb[2] += self.ki * ez * dt_s;
-                gx += self.integral_fb[0];
-                gy += self.integral_fb[1];
-                gz += self.integral_fb[2];
+                if self.ki > 0.0 {
+                    let next_i0 = self.integral_fb[0] + self.ki * ex * dt_s;
+                    let next_i1 = self.integral_fb[1] + self.ki * ey * dt_s;
+                    let next_i2 = self.integral_fb[2] + self.ki * ez * dt_s;
+                    if next_i0.is_finite() && next_i1.is_finite() && next_i2.is_finite() {
+                        self.integral_fb = [next_i0, next_i1, next_i2];
+                    }
+                    gx += self.integral_fb[0];
+                    gy += self.integral_fb[1];
+                    gz += self.integral_fb[2];
+                }
+                gx += self.kp * ex;
+                gy += self.kp * ey;
+                gz += self.kp * ez;
             }
-            gx += self.kp * ex;
-            gy += self.kp * ey;
-            gz += self.kp * ez;
         }
 
         let half_dt = 0.5 * dt_s;
@@ -139,13 +152,13 @@ impl MahonyAhrs {
         let ny = qy + (qw * gy - qx * gz + qz * gx) * half_dt;
         let nz = qz + (qw * gz + qx * gy - qy * gx) * half_dt;
 
-        let norm = (nw * nw + nx * nx + ny * ny + nz * nz).sqrt();
+        let norm = nw.hypot(nx).hypot(ny).hypot(nz);
         if norm.is_finite() && norm > 1e-12 {
             self.q = Quaternion {
-                w: nw / norm,
-                x: nx / norm,
-                y: ny / norm,
-                z: nz / norm,
+                w: canonical_zero(nw / norm),
+                x: canonical_zero(nx / norm),
+                y: canonical_zero(ny / norm),
+                z: canonical_zero(nz / norm),
             };
         }
         self.q
@@ -170,22 +183,37 @@ impl StationaryGyroDriftEstimator {
     }
 
     pub fn update_and_correct(&mut self, accel_g: [f64; 3], gyro_dps: [f64; 3]) -> [f64; 3] {
-        let g_mag = (gyro_dps[0].powi(2) + gyro_dps[1].powi(2) + gyro_dps[2].powi(2)).sqrt();
-        let a_mag = (accel_g[0].powi(2) + accel_g[1].powi(2) + accel_g[2].powi(2)).sqrt();
+        if !gyro_dps.iter().all(|g| g.is_finite()) {
+            return [0.0; 3];
+        }
+        let g_mag = gyro_dps[0].hypot(gyro_dps[1]).hypot(gyro_dps[2]);
+        let a_mag = if accel_g.iter().all(|a| a.is_finite()) {
+            accel_g[0].hypot(accel_g[1]).hypot(accel_g[2])
+        } else {
+            f64::NAN
+        };
         let is_still =
             g_mag.is_finite() && a_mag.is_finite() && g_mag < 2.0 && (a_mag - 1.0).abs() < 0.12;
         if is_still {
             self.still_samples = self.still_samples.saturating_add(1);
             let alpha = if self.still_samples < 50 { 0.05 } else { 0.004 };
             for i in 0..3 {
-                self.bias_dps[i] += alpha * (gyro_dps[i] - self.bias_dps[i]);
+                let next_bias = self.bias_dps[i] + alpha * (gyro_dps[i] - self.bias_dps[i]);
+                if next_bias.is_finite() {
+                    self.bias_dps[i] = canonical_zero(next_bias);
+                }
             }
         }
-        [
-            gyro_dps[0] - self.bias_dps[0],
-            gyro_dps[1] - self.bias_dps[1],
-            gyro_dps[2] - self.bias_dps[2],
-        ]
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            let diff = gyro_dps[i] - self.bias_dps[i];
+            out[i] = if diff.is_finite() {
+                canonical_zero(diff)
+            } else {
+                0.0
+            };
+        }
+        out
     }
 }
 
@@ -209,28 +237,44 @@ impl OneEuro1D {
         }
     }
 
+    fn reset(&mut self) {
+        self.x_prev = None;
+        self.dx_prev = 0.0;
+    }
+
     fn alpha(cutoff: f64, dt_s: f64) -> f64 {
         let tau = 1.0 / (2.0 * PI * cutoff.max(1e-4));
         1.0 / (1.0 + tau / dt_s.max(1e-5))
     }
 
     fn filter(&mut self, x: f64, dt_s: f64) -> f64 {
-        if !x.is_finite() {
+        if !x.is_finite() || !dt_s.is_finite() || dt_s <= 0.0 {
             return self.x_prev.unwrap_or(0.0);
         }
+        let clean_x = canonical_zero(x);
         let Some(prev) = self.x_prev else {
-            self.x_prev = Some(x);
-            return x;
+            self.x_prev = Some(clean_x);
+            self.dx_prev = 0.0;
+            return clean_x;
         };
-        let dx = (x - prev) / dt_s.max(1e-5);
-        let a_d = Self::alpha(self.d_cutoff, dt_s);
+        let dt_eff = dt_s.clamp(1e-5, 1.0);
+        let diff = clean_x - prev;
+        let dx = diff / dt_eff;
+        if !diff.is_finite() || !dx.is_finite() {
+            return prev;
+        }
+        let a_d = Self::alpha(self.d_cutoff, dt_eff);
         let dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev;
         let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
-        let a_x = Self::alpha(cutoff, dt_s);
-        let x_hat = a_x * x + (1.0 - a_x) * prev;
-        self.x_prev = Some(x_hat);
-        self.dx_prev = dx_hat;
-        x_hat
+        let a_x = Self::alpha(cutoff, dt_eff);
+        let x_hat = a_x * clean_x + (1.0 - a_x) * prev;
+        if !dx_hat.is_finite() || !cutoff.is_finite() || !x_hat.is_finite() {
+            return prev;
+        }
+        let out = canonical_zero(x_hat);
+        self.x_prev = Some(out);
+        self.dx_prev = canonical_zero(dx_hat);
+        out
     }
 }
 
@@ -253,6 +297,12 @@ impl Default for OneEuroFilter3 {
 }
 
 impl OneEuroFilter3 {
+    pub fn reset(&mut self) {
+        for axis in &mut self.axes {
+            axis.reset();
+        }
+    }
+
     pub fn filter(&mut self, v: [f64; 3], dt_s: f64) -> [f64; 3] {
         [
             self.axes[0].filter(v[0], dt_s),
@@ -262,7 +312,7 @@ impl OneEuroFilter3 {
     }
 }
 
-/// Per-profile gyro activation gate mode (QW-FEAT-03, Zero-NVS).
+/// Per-profile gyro activation gate mode (`QW-FEAT-03`, Zero-NVS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GyroActivationGate {
@@ -289,33 +339,56 @@ pub struct ImuFilterConfig {
     pub gyro_tare_bias_dps: [f64; 3],
 }
 
-/// Apply software-only desk tare subtraction, activation gate, and spherical deadzone (QW-FEAT-03).
+impl ImuFilterConfig {
+    /// Clamps and sanitizes non-finite deadzone and tare bias values (`BUG-010`).
+    pub fn sanitized(mut self) -> Self {
+        self.gyro_deadzone_dps = if self.gyro_deadzone_dps.is_finite() {
+            canonical_zero(self.gyro_deadzone_dps.clamp(0.0, MAX_GYRO_DEADZONE_DPS))
+        } else {
+            0.0
+        };
+        for b in &mut self.gyro_tare_bias_dps {
+            *b = if b.is_finite() {
+                canonical_zero(b.clamp(-MAX_TARE_BIAS_ABS_DPS, MAX_TARE_BIAS_ABS_DPS))
+            } else {
+                0.0
+            };
+        }
+        self
+    }
+}
+
+/// Apply software-only desk tare subtraction, activation gate, and spherical deadzone (`QW-FEAT-03` / `MATH-010`).
 pub fn apply_gyro_gate_and_deadzone(
     mut gyro_dps: [f64; 3],
     gate_active: bool,
     cfg: &ImuFilterConfig,
 ) -> [f64; 3] {
-    for i in 0..3 {
-        let bias = cfg.gyro_tare_bias_dps[i];
-        if gyro_dps[i].is_finite() && bias.is_finite() {
-            gyro_dps[i] -= bias;
-        } else if !gyro_dps[i].is_finite() {
-            gyro_dps[i] = 0.0;
+    for (g, &bias) in gyro_dps.iter_mut().zip(cfg.gyro_tare_bias_dps.iter()) {
+        if !g.is_finite() {
+            *g = 0.0;
+        } else if bias.is_finite() {
+            let diff = *g - bias;
+            *g = if diff.is_finite() {
+                canonical_zero(diff)
+            } else {
+                0.0
+            };
+        } else {
+            *g = canonical_zero(*g);
         }
     }
     if !gate_active {
         return [0.0; 3];
     }
     let dz = if cfg.gyro_deadzone_dps.is_finite() {
-        cfg.gyro_deadzone_dps.clamp(0.0, 25.0)
+        cfg.gyro_deadzone_dps.clamp(0.0, MAX_GYRO_DEADZONE_DPS)
     } else {
         0.0
     };
     if dz > 0.0 {
-        let mag =
-            (gyro_dps[0] * gyro_dps[0] + gyro_dps[1] * gyro_dps[1] + gyro_dps[2] * gyro_dps[2])
-                .sqrt();
-        if mag < dz {
+        let mag = gyro_dps[0].hypot(gyro_dps[1]).hypot(gyro_dps[2]);
+        if !mag.is_finite() || mag < dz {
             return [0.0; 3];
         }
     }

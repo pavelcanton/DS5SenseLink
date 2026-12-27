@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use ds5_protocol::ProtocolError;
 use thiserror::Error;
 
@@ -17,4 +19,7 @@ pub enum TransportError {
 
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+
+    #[error("operation unsupported in current connection mode")]
+    UnsupportedMode,
 }
