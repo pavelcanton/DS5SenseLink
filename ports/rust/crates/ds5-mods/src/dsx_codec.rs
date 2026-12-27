@@ -73,11 +73,18 @@ pub struct DsxDecodedPacket {
     pub errors: Vec<String>,
 }
 
+fn value_as_i64_saturating_u64(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    v.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX))
+}
+
 fn param_i64(params: &[Value], idx: usize, default: i64) -> Result<i64, ModsError> {
     let Some(v) = params.get(idx) else {
         return Ok(default);
     };
-    if let Some(i) = v.as_i64() {
+    if let Some(i) = value_as_i64_saturating_u64(v) {
         return Ok(i);
     }
     Err(ModsError::InvalidDsxPacket(format!(
@@ -95,6 +102,9 @@ fn param_bool(params: &[Value], idx: usize, default: bool) -> Result<bool, ModsE
     if let Some(i) = v.as_i64() {
         return Ok(i != 0);
     }
+    if let Some(u) = v.as_u64() {
+        return Ok(u != 0);
+    }
     Err(ModsError::InvalidDsxPacket(format!(
         "parameter[{idx}] must be bool or int"
     )))
@@ -106,6 +116,9 @@ fn param_machine_period(params: &[Value], idx: usize, default: u8) -> Result<u8,
     };
     if let Some(i) = v.as_i64() {
         return Ok(i.clamp(0, 255) as u8);
+    }
+    if let Some(u) = v.as_u64() {
+        return Ok(u.min(255) as u8);
     }
     if let Some(f) = v.as_f64() {
         if !f.is_finite() || f < 0.0 {
@@ -335,7 +348,7 @@ fn translate_custom_trigger(extra: &[Value]) -> Result<TriggerEffect, ModsError>
     if extra.is_empty() {
         return Ok(TriggerEffect::off());
     }
-    let Some(raw_op) = extra[0].as_i64() else {
+    let Some(raw_op) = value_as_i64_saturating_u64(&extra[0]) else {
         return Err(ModsError::Protocol(
             ds5_protocol::ProtocolError::UnsafeTriggerOpcode {
                 opcode: 0xFF,
@@ -343,29 +356,30 @@ fn translate_custom_trigger(extra: &[Value]) -> Result<TriggerEffect, ModsError>
             },
         ));
     };
-    if !(0..=255).contains(&raw_op) {
+    let Ok(op) = u8::try_from(raw_op) else {
         return Err(ModsError::Protocol(
             ds5_protocol::ProtocolError::UnsafeTriggerOpcode {
                 opcode: 0xFF,
                 reason: "custom trigger opcode out of byte range",
             },
         ));
-    }
-    let op = raw_op as u8;
+    };
     let args = &extra[1..];
     if op <= 16 {
         return translate_paliverse_custom_mode(op, args);
     }
-    // CRITICAL: Enforce Trigger Opcode Firewall (blocks 0xFC..=0xFE and deprecated legacy opcodes).
+    // CRITICAL: Enforce Trigger Opcode Firewall (blocks 0xFC..=0xFE, deprecated legacy opcodes,
+    // and any opcode outside {0x05, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27}).
     validate_trigger_opcode(op, true)?;
     match op {
-        0x05 => Ok(TriggerEffect::off()),
         0x21 => Ok(TriggerEffect {
             mode: TriggerMode::Feedback,
             position: clamp_u8(param_i64(args, 0, 1)?, 0, 9),
             strength: clamp_u8(param_i64(args, 1, 5)?, 0, 8),
             ..TriggerEffect::off()
         }),
+        0x22 => translate_dsx_trigger(14, args),
+        0x23 => translate_dsx_trigger(15, args),
         0x25 => translate_dsx_trigger(16, args),
         0x26 => Ok(TriggerEffect {
             mode: TriggerMode::Vibration,
@@ -374,15 +388,7 @@ fn translate_custom_trigger(extra: &[Value]) -> Result<TriggerEffect, ModsError>
             frequency: clamp_u8(param_i64(args, 2, 25)?, 0, 255),
             ..TriggerEffect::off()
         }),
-        0x22 => translate_dsx_trigger(14, args),
-        0x23 => translate_dsx_trigger(15, args),
-        0x27 => translate_dsx_trigger(18, args),
-        _ => Err(ModsError::Protocol(
-            ds5_protocol::ProtocolError::UnsafeTriggerOpcode {
-                opcode: op,
-                reason: "unhandled custom trigger opcode",
-            },
-        )),
+        _ => translate_dsx_trigger(18, args),
     }
 }
 
@@ -417,7 +423,6 @@ pub fn prevalidate_base64_wav(b64: &str) -> Result<Vec<u8>, ModsError> {
             "base64 WAV payload empty after stripping whitespace".into(),
         ));
     }
-    // Match Python base64.b64decode(..., validate=True): standard alphabet with non-canonical trailing bits tolerated.
     const PY_COMPAT_B64: GeneralPurpose = GeneralPurpose::new(
         &STANDARD_ALPHABET,
         GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
@@ -425,7 +430,6 @@ pub fn prevalidate_base64_wav(b64: &str) -> Result<Vec<u8>, ModsError> {
     let raw = PY_COMPAT_B64
         .decode(&compact)
         .map_err(|_| ModsError::InvalidDsxPacket("invalid base64 WAV data".into()))?;
-    // Match legacy Python `_dsx_wav.py`: non-RIFF payloads are raw PCM buffers (pass through).
     if !raw.starts_with(b"RIFF") {
         return Ok(raw);
     }
@@ -434,26 +438,33 @@ pub fn prevalidate_base64_wav(b64: &str) -> Result<Vec<u8>, ModsError> {
             "Invalid WAV audio payload: malformed RIFF/WAVE header".into(),
         ));
     }
-    let mut off = 12usize;
+    let raw_len_u64 = raw.len() as u64;
+    let mut off: u64 = 12;
     let mut fmt_chunk: Option<&[u8]> = None;
     let mut data_len: Option<usize> = None;
-    while off + 8 <= raw.len() {
-        let id = &raw[off..off + 4];
-        let size =
-            u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]) as usize;
+    while off + 8 <= raw_len_u64 {
+        let idx = off as usize;
+        let id = &raw[idx..idx + 4];
+        let size = u64::from(u32::from_le_bytes([
+            raw[idx + 4],
+            raw[idx + 5],
+            raw[idx + 6],
+            raw[idx + 7],
+        ]));
         let body_start = off + 8;
-        let body_end = body_start.saturating_add(size);
+        let body_end = body_start + size;
         if id == b"data" {
-            data_len = Some(raw.len().min(body_end).saturating_sub(body_start));
-        } else if body_end > raw.len() {
+            let capped_end = raw_len_u64.min(body_end);
+            data_len = Some((capped_end - body_start) as usize);
+        } else if body_end > raw_len_u64 {
             break;
         } else if id == b"fmt " {
-            fmt_chunk = Some(&raw[body_start..body_end]);
+            fmt_chunk = Some(&raw[body_start as usize..body_end as usize]);
         }
         if fmt_chunk.is_some() && data_len.is_some() {
             break;
         }
-        off = body_end.saturating_add(size & 1);
+        off = body_end + (size & 1);
     }
     let (Some(fmt), Some(dlen)) = (fmt_chunk, data_len) else {
         return Err(ModsError::InvalidDsxPacket(
@@ -542,10 +553,7 @@ pub fn prevalidate_base64_wav(b64: &str) -> Result<Vec<u8>, ModsError> {
         )));
     }
     let num_frames = (dlen / usize::from(block_align)) as u128;
-    // SEC-007: strict 1:1 parity with Python `MAX_DSX_WAV_RESAMPLED_FRAMES = 48_000` (1 s @ 48 kHz).
-    if num_frames.saturating_mul(48_000)
-        > MAX_DSX_WAV_RESAMPLED_FRAMES.saturating_mul(u128::from(sr))
-    {
+    if num_frames * 48_000 > MAX_DSX_WAV_RESAMPLED_FRAMES * u128::from(sr) {
         return Err(ModsError::InvalidDsxPacket(
             "WAV audio payload exceeds 48000 resampled 48kHz frame cap".into(),
         ));
@@ -553,7 +561,6 @@ pub fn prevalidate_base64_wav(b64: &str) -> Result<Vec<u8>, ModsError> {
     Ok(raw)
 }
 
-/// Iterative JSON depth validator starting at root depth 1 (BUG-019: matches Python `_prevalidate_dsx_json_text`).
 fn check_json_depth(root: &Value, max_depth: usize) -> Result<(), ModsError> {
     let mut stack: Vec<(&Value, usize)> = vec![(root, 1)];
     while let Some((node, depth)) = stack.pop() {
@@ -597,7 +604,6 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
     let obj = val
         .as_object()
         .ok_or_else(|| ModsError::InvalidDsxPacket("DSX root must be JSON object".into()))?;
-    // Match Pydantic DsxPacketModel: missing or null `instructions` defaults to empty list; non-array fails.
     let instrs: &[Value] = match obj
         .get("instructions")
         .filter(|v| !v.is_null())
@@ -616,10 +622,6 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
         ));
     }
 
-    // Whole-packet schema validation matching Pydantic DsxPacketModel / DsxInstructionModel:
-    // if ANY instruction has non-object shape, missing/invalid/out-of-range type (not strict int 0..=11),
-    // non-array/non-null parameters, parameters.len() > 32, or non-scalar nested objects/arrays inside parameters,
-    // reject the entire packet cleanly (`instruction_count: None, error_count: 1`).
     let mut validated: Vec<(DsxInstructionType, &[Value])> = Vec::with_capacity(instrs.len());
     for entry in instrs {
         let map = entry
@@ -677,6 +679,8 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
     let mut cmd = OutputCommand::new();
     cmd.preserve_audio_haptics = Some(true);
     let mut has_cmd = false;
+    let mut has_trigger_update_left = false;
+    let mut has_trigger_update_right = false;
     let mut reset_to_user = false;
     let mut status_requested = false;
     let mut wav_audio = None;
@@ -688,7 +692,6 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
 
     for (ty, params) in validated {
         if !matches!(ty, DsxInstructionType::Invalid) {
-            // Only GetControllerStatus (type 11) allows missing controllerIndex; ResetToUserSettings (type 7) requires 0.
             let allow_missing = matches!(ty, DsxInstructionType::GetControllerStatus);
             if params.is_empty() {
                 if !allow_missing {
@@ -732,12 +735,11 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                 let extra = if params.len() > 3 { &params[3..] } else { &[] };
                 match translate_dsx_trigger(mode_id, extra) {
                     Ok(eff) => {
-                        if eff.mode.is_unofficial() {
-                            cmd.allow_unofficial_triggers = true;
-                        }
                         if side_id == 1 {
+                            has_trigger_update_left = true;
                             cmd.left_trigger = Some(eff);
                         } else {
+                            has_trigger_update_right = true;
                             cmd.right_trigger = Some(eff);
                         }
                         has_cmd = true;
@@ -753,7 +755,6 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                 }
             }
             DsxInstructionType::RgbUpdate => {
-                // PROTO-006: support optional 5th brightness parameter p[4] (0..=255, default 255).
                 if let (Ok(r), Ok(g), Ok(b), Ok(brightness)) = (
                     param_i64(params, 1, 0),
                     param_i64(params, 2, 0),
@@ -794,7 +795,6 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                 applied_count += 1;
             }
             DsxInstructionType::TriggerThreshold => {
-                // PROTO-002: validate and translate TriggerThreshold to real trigger effect + threshold state.
                 let side = match param_i64(params, 1, 2) {
                     Ok(1) => TriggerSide::Left,
                     Ok(2) => TriggerSide::Right,
@@ -816,7 +816,7 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                         continue;
                     }
                 };
-                let eff = if thresh == 0 {
+                let fallback_eff = if thresh == 0 {
                     TriggerEffect::off()
                 } else {
                     let pos = ((u16::from(thresh) * 9) / 255) as u8;
@@ -827,17 +827,23 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                         ..TriggerEffect::off()
                     }
                 };
+                // PROTO-016: preserve richer Type 1 TriggerUpdate effects on the same trigger side!
                 match side {
                     TriggerSide::Left => {
                         trigger_threshold_left = Some(thresh);
-                        cmd.left_trigger = Some(eff);
+                        if !has_trigger_update_left {
+                            cmd.left_trigger = Some(fallback_eff);
+                            has_cmd = true;
+                        }
                     }
                     TriggerSide::Right => {
                         trigger_threshold_right = Some(thresh);
-                        cmd.right_trigger = Some(eff);
+                        if !has_trigger_update_right {
+                            cmd.right_trigger = Some(fallback_eff);
+                            has_cmd = true;
+                        }
                     }
                 }
-                has_cmd = true;
                 applied_count += 1;
             }
             DsxInstructionType::MicLed => {
@@ -878,10 +884,11 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                 applied_count += 1;
             }
             DsxInstructionType::ResetToUserSettings => {
-                // Supersede prior staged hardware commands so ResetToUserSettings never re-applies stale controls!
                 cmd = OutputCommand::new();
                 cmd.preserve_audio_haptics = Some(true);
                 has_cmd = false;
+                has_trigger_update_left = false;
+                has_trigger_update_right = false;
                 wav_audio = None;
                 trigger_threshold_left = None;
                 trigger_threshold_right = None;
@@ -896,27 +903,23 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                         continue;
                     }
                 };
-                let left = clamp_u8(left_i, 0, 255);
-                let right = clamp_u8(right_i, 0, 255);
-                cmd.motor_left = left;
-                cmd.motor_right = right;
+                cmd.motor_left = clamp_u8(left_i, 0, 255);
+                cmd.motor_right = clamp_u8(right_i, 0, 255);
                 cmd.enable_rumble = true;
                 has_cmd = true;
                 applied_count += 1;
             }
             DsxInstructionType::HapticFeedback => {
-                let (left_i, right_i) = match (param_i64(params, 1, 128), param_i64(params, 2, 128))
-                {
-                    (Ok(l), Ok(r)) => (l, r),
-                    (Err(e), _) | (_, Err(e)) => {
-                        errors.push(scrub_pii(&e.to_string()));
-                        continue;
-                    }
-                };
-                let left = clamp_u8(left_i, 0, 255);
-                let right = clamp_u8(right_i, 0, 255);
-                cmd.motor_left = left;
-                cmd.motor_right = right;
+                let (left_i, right_i) =
+                    match (param_i64(params, 1, 128), param_i64(params, 2, 128)) {
+                        (Ok(l), Ok(r)) => (l, r),
+                        (Err(e), _) | (_, Err(e)) => {
+                            errors.push(scrub_pii(&e.to_string()));
+                            continue;
+                        }
+                    };
+                cmd.motor_left = clamp_u8(left_i, 0, 255);
+                cmd.motor_right = clamp_u8(right_i, 0, 255);
                 cmd.enable_rumble = true;
                 has_cmd = true;
                 applied_count += 1;
@@ -925,7 +928,6 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
                 if let Some(s) = params.get(1).and_then(Value::as_str) {
                     match prevalidate_base64_wav(s) {
                         Ok(bytes) => {
-                            // Stage latest Type 10 WAV; count once after loop if not superseded by Type 7 (1:1 Python parity).
                             wav_audio = Some(bytes);
                         }
                         Err(e) => errors.push(scrub_pii(&e.to_string())),
@@ -959,16 +961,33 @@ pub fn decode_dsx_packet(raw: &[u8]) -> Result<DsxDecodedPacket, ModsError> {
     })
 }
 
-/// Build the DSX Legacy UDP Type 11 controller status JSON response.
+/// Build the DSX Legacy UDP Type 11 controller status JSON response (`PROTO-015`).
 pub fn build_dsx_status_reply(connected: bool, battery_percent: u8, is_bt: bool) -> Vec<u8> {
+    let clamped_battery = if connected {
+        battery_percent.min(100)
+    } else {
+        0
+    };
+    let devices = if connected {
+        serde_json::json!([{
+            "Index": 0,
+            "IsConnected": true,
+            "BatteryLevel": clamped_battery,
+            "ConnectionType": if is_bt { "BLUETOOTH" } else { "USB" },
+            "DeviceType": "DUALSENSE",
+            "IsSupportAT": true,
+            "IsSupportLightBar": true,
+            "IsSupportPlayerLED": true,
+            "IsSupportMicLED": true,
+        }])
+    } else {
+        serde_json::json!([])
+    };
     let payload = serde_json::json!({
         "Status": "DSX Received UDP Instructions",
-        "Devices": [{
-            "Index": 0,
-            "IsConnected": connected,
-            "BatteryLevel": battery_percent,
-            "ConnectionType": if is_bt { "BLUETOOTH" } else { "USB" },
-        }]
+        "isControllerConnected": connected,
+        "BatteryLevel": clamped_battery,
+        "Devices": devices,
     });
     payload.to_string().into_bytes()
 }

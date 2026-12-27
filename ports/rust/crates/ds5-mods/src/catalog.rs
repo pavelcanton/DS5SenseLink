@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use ds5_safety::paths::{is_windows_reserved_filename, remove_file_with_retry, rename_with_retry};
+use ds5_safety::paths::{is_windows_reserved_filename, remove_file_with_retry};
 use ds5_safety::reparse::{ensure_safe_dir_all, refuse_symlink_or_reparse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{ModOpErrorCode, ModsError};
+use crate::fs_atomic::{
+    atomic_write_bytes, read_bounded_utf8_file, remove_regular_file_writable,
+};
 use crate::http_safe::HttpFetcher;
 
 const BUNDLED_GAMES_JSON: &str = include_str!("../../../assets/data/games_catalog.json");
@@ -116,9 +119,23 @@ pub struct CatalogSyncReport {
     pub used_fallback_path: bool,
 }
 
+fn has_forged_verified_trust(extra: &BTreeMap<String, Value>) -> bool {
+    extra.iter().any(|(k, v)| {
+        k.trim().eq_ignore_ascii_case("trust")
+            && v.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("verified"))
+    })
+}
+
+fn stamp_user_trust(extra: &mut BTreeMap<String, Value>) {
+    extra.retain(|k, _| !k.trim().eq_ignore_ascii_case("trust"));
+    extra.insert("trust".to_string(), Value::String("user".to_string()));
+}
+
 pub struct CatalogManager {
     games: Vec<CatalogGame>,
     mods: Vec<ModCatalogEntry>,
+    curated_mod_ids: HashSet<String>,
     buyers_guide: Value,
 }
 
@@ -131,20 +148,25 @@ impl CatalogManager {
         let buyers_guide: Value = serde_json::from_str(BUNDLED_GUIDE_JSON)
             .map_err(|e| ModsError::ModHub(format!("parse bundled buyers_guide.json: {e}")))?;
 
-        let mut curated_mod_ids: HashSet<String> =
-            mods.iter().map(|m| m.id.to_ascii_lowercase()).collect();
+        for g in &mut games {
+            g.id = g.id.trim().to_string();
+        }
+        let mut curated_mod_ids: HashSet<String> = HashSet::with_capacity(mods.len());
+        for m in &mut mods {
+            let clean = sanitize_mod_id(&m.id)?;
+            curated_mod_ids.insert(clean.to_ascii_lowercase());
+            m.id = clean;
+        }
 
         if let Some(dir) = user_catalogs_dir
             && refuse_symlink_or_reparse(dir).is_ok()
             && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         {
-            // Load synced upstream catalogs if present, then overlay user custom additions.
             for fname in ["games_catalog.json", "user_games.json"] {
                 let p = dir.join(fname);
                 if refuse_symlink_or_reparse(&p).is_ok()
                     && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
-                    && let Ok(txt) = fs::read_to_string(&p)
-                    && txt.len() <= MAX_CATALOG_BYTES
+                    && let Ok(txt) = read_bounded_utf8_file(&p, MAX_CATALOG_BYTES)
                     && let Ok(extra_games) = serde_json::from_str::<Vec<CatalogGame>>(&txt)
                 {
                     merge_games(&mut games, extra_games);
@@ -153,13 +175,12 @@ impl CatalogManager {
             let synced_mods = dir.join("mods_catalog.json");
             if refuse_symlink_or_reparse(&synced_mods).is_ok()
                 && fs::symlink_metadata(&synced_mods).is_ok_and(|m| m.is_file())
-                && let Ok(txt) = fs::read_to_string(&synced_mods)
-                && txt.len() <= MAX_CATALOG_BYTES
+                && let Ok(txt) = read_bounded_utf8_file(&synced_mods, MAX_CATALOG_BYTES)
                 && let Ok(extra_mods) = serde_json::from_str::<Vec<ModCatalogEntry>>(&txt)
             {
                 for m in &extra_mods {
-                    if sanitize_mod_id(&m.id).is_ok() {
-                        curated_mod_ids.insert(m.id.to_ascii_lowercase());
+                    if let Ok(clean) = sanitize_mod_id(&m.id) {
+                        curated_mod_ids.insert(clean.to_ascii_lowercase());
                     }
                 }
                 merge_mods(&mut mods, extra_mods);
@@ -167,8 +188,7 @@ impl CatalogManager {
             let user_mods = dir.join("user_mods.json");
             if refuse_symlink_or_reparse(&user_mods).is_ok()
                 && fs::symlink_metadata(&user_mods).is_ok_and(|m| m.is_file())
-                && let Ok(txt) = fs::read_to_string(&user_mods)
-                && txt.len() <= MAX_CATALOG_BYTES
+                && let Ok(txt) = read_bounded_utf8_file(&user_mods, MAX_CATALOG_BYTES)
                 && let Ok(extra_mods) = serde_json::from_str::<Vec<ModCatalogEntry>>(&txt)
             {
                 let _ = merge_user_mods(&mut mods, &curated_mod_ids, extra_mods);
@@ -178,6 +198,7 @@ impl CatalogManager {
         Ok(Self {
             games,
             mods,
+            curated_mod_ids,
             buyers_guide,
         })
     }
@@ -191,9 +212,10 @@ impl CatalogManager {
     }
 
     pub fn find_mod(&self, mod_id: &str) -> Option<ModCatalogEntry> {
+        let needle = mod_id.trim();
         self.mods
             .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(mod_id))
+            .find(|m| m.id.eq_ignore_ascii_case(needle))
             .cloned()
     }
 
@@ -202,13 +224,22 @@ impl CatalogManager {
     }
 
     /// Safely remove persisted upstream-synced catalog files (`games_catalog.json` /
-    /// `mods_catalog.json` and stale `.tmp` files) while refusing symlinks/reparse points and
-    /// preserving user-authored `user_games.json` / `user_mods.json` (W5-1-F01).
+    /// `mods_catalog.json` and stale `.tmp`/`.ds5tmp` files) while refusing symlinks/reparse
+    /// points, propagating non-`NotFound` OS errors (`SEC-019`), and preserving user-authored
+    /// `user_games.json` / `user_mods.json`.
     pub fn reset_synced_catalogs(user_catalogs_dir: &Path) -> Result<usize, ModsError> {
-        if fs::symlink_metadata(user_catalogs_dir).is_err() {
-            return Ok(0);
-        }
         refuse_symlink_or_reparse(user_catalogs_dir)?;
+        match fs::symlink_metadata(user_catalogs_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(ModsError::Io(
+                    "user_catalogs_dir is not a directory".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(ModsError::Io(e.to_string())),
+        }
+
         let mut removed = 0usize;
         for fname in [
             "games_catalog.json",
@@ -217,28 +248,50 @@ impl CatalogManager {
             "mods_catalog.json.tmp",
         ] {
             let p = user_catalogs_dir.join(fname);
-            if fs::symlink_metadata(&p).is_ok() {
-                refuse_symlink_or_reparse(&p)?;
-                remove_file_with_retry(&p, 6).map_err(|e| ModsError::Io(e.to_string()))?;
-                if fname.ends_with(".json") {
-                    removed += 1;
+            refuse_symlink_or_reparse(&p)?;
+            match fs::symlink_metadata(&p) {
+                Ok(_) => {
+                    remove_regular_file_writable(&p)?;
+                    if fname.ends_with(".json") {
+                        removed += 1;
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ModsError::Io(e.to_string())),
+            }
+        }
+
+        let entries =
+            fs::read_dir(user_catalogs_dir).map_err(|e| ModsError::Io(e.to_string()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| ModsError::Io(e.to_string()))?;
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if (name.starts_with(".games_catalog.json.") || name.starts_with(".mods_catalog.json."))
+                && name.ends_with(".ds5tmp")
+            {
+                refuse_symlink_or_reparse(&p)?;
+                let _ = remove_file_with_retry(&p, 6);
             }
         }
         Ok(removed)
     }
 
     /// Validate that a user-provided mod entry does not collide case-insensitively with any
-    /// bundled/synced curated mod ID and does not forge `trust == "verified"` (SEC-001).
+    /// bundled/synced curated mod ID and does not forge `trust == "verified"` (`SEC-001`, `SEC-019`).
     pub fn validate_user_mod_entry(
         &self,
         entry: &ModCatalogEntry,
     ) -> Result<ModCatalogEntry, ModsError> {
         let clean_id = sanitize_mod_id(&entry.id)?;
-        if self
-            .mods
-            .iter()
-            .any(|m| m.id.eq_ignore_ascii_case(&clean_id))
+        let clean_low = clean_id.to_ascii_lowercase();
+        if self.curated_mod_ids.contains(&clean_low)
+            || self
+                .mods
+                .iter()
+                .any(|m| m.id.eq_ignore_ascii_case(&clean_id))
         {
             return Err(ModsError::typed(
                 ModOpErrorCode::CuratedModCollision,
@@ -246,20 +299,16 @@ impl CatalogManager {
                 true,
             ));
         }
-        let mut sanitized = entry.clone();
-        sanitized.id = clean_id;
-        if let Some(trust) = sanitized.extra.get("trust").and_then(Value::as_str)
-            && trust.eq_ignore_ascii_case("verified")
-        {
+        if has_forged_verified_trust(&entry.extra) {
             return Err(ModsError::typed(
                 ModOpErrorCode::CuratedModCollision,
                 "user-sourced mods cannot claim trust='verified'",
                 true,
             ));
         }
-        sanitized
-            .extra
-            .insert("trust".to_string(), Value::String("user".to_string()));
+        let mut sanitized = entry.clone();
+        sanitized.id = clean_id;
+        stamp_user_trust(&mut sanitized.extra);
         Ok(sanitized)
     }
 }
@@ -269,7 +318,11 @@ impl CatalogManager {
 pub fn resolve_mod_page_url(entry: &ModCatalogEntry) -> Option<String> {
     if let Some(ref raw) = entry.page_url {
         let trimmed = raw.trim();
-        if let Ok(parsed) = url::Url::parse(trimmed)
+        if !trimmed.is_empty()
+            && trimmed.len() <= 2048
+            && !trimmed.contains('\\')
+            && trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            && let Ok(parsed) = url::Url::parse(trimmed)
             && parsed.scheme() == "https"
             && parsed.port().is_none()
             && parsed.username().is_empty()
@@ -334,33 +387,32 @@ pub fn resolve_repo_page_url(raw_repo: &str) -> Option<String> {
     None
 }
 
-/// Merge user-sourced mods while strictly blocking curated ID collisions and `trust='verified'` (SEC-001).
+/// Merge user-sourced mods while strictly blocking curated ID collisions and `trust='verified'` (`SEC-001`, `SEC-019`).
 pub fn merge_user_mods(
     base: &mut Vec<ModCatalogEntry>,
     curated_ids_lower: &HashSet<String>,
     incoming: Vec<ModCatalogEntry>,
 ) -> Vec<String> {
+    let curated_trimmed: HashSet<String> = curated_ids_lower
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
     let mut rejected = Vec::new();
     for mut m in incoming {
         let Ok(clean_id) = sanitize_mod_id(&m.id) else {
             rejected.push(m.id);
             continue;
         };
-        if curated_ids_lower.contains(&clean_id.to_ascii_lowercase()) {
+        if curated_trimmed.contains(&clean_id.to_ascii_lowercase()) {
             rejected.push(clean_id);
             continue;
         }
-        if m.extra
-            .get("trust")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("verified"))
-        {
+        if has_forged_verified_trust(&m.extra) {
             rejected.push(clean_id);
             continue;
         }
         m.id = clean_id;
-        m.extra
-            .insert("trust".to_string(), Value::String("user".to_string()));
+        stamp_user_trust(&mut m.extra);
         if let Some(slot) = base.iter_mut().find(|x| x.id.eq_ignore_ascii_case(&m.id)) {
             *slot = m;
         } else {
@@ -371,8 +423,13 @@ pub fn merge_user_mods(
 }
 
 fn merge_games(base: &mut Vec<CatalogGame>, incoming: Vec<CatalogGame>) {
-    for g in incoming {
-        if let Some(slot) = base.iter_mut().find(|x| x.id == g.id) {
+    for mut g in incoming {
+        let clean = g.id.trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        g.id = clean;
+        if let Some(slot) = base.iter_mut().find(|x| x.id.eq_ignore_ascii_case(&g.id)) {
             *slot = g;
         } else {
             base.push(g);
@@ -381,11 +438,12 @@ fn merge_games(base: &mut Vec<CatalogGame>, incoming: Vec<CatalogGame>) {
 }
 
 fn merge_mods(base: &mut Vec<ModCatalogEntry>, incoming: Vec<ModCatalogEntry>) {
-    for m in incoming {
-        if sanitize_mod_id(&m.id).is_err() {
+    for mut m in incoming {
+        let Ok(clean_id) = sanitize_mod_id(&m.id) else {
             continue;
-        }
-        if let Some(slot) = base.iter_mut().find(|x| x.id == m.id) {
+        };
+        m.id = clean_id;
+        if let Some(slot) = base.iter_mut().find(|x| x.id.eq_ignore_ascii_case(&m.id)) {
             *slot = m;
         } else {
             base.push(m);
@@ -434,8 +492,8 @@ pub fn sync_catalogs_from_github(
     let mods: Vec<ModCatalogEntry> = serde_json::from_slice(&mods_raw)
         .map_err(|e| ModsError::ModHub(format!("invalid upstream mods_catalog.json: {e}")))?;
 
-    write_atomic(dest_dir.join("games_catalog.json").as_path(), &games_raw)?;
-    write_atomic(dest_dir.join("mods_catalog.json").as_path(), &mods_raw)?;
+    atomic_write_bytes(dest_dir.join("games_catalog.json").as_path(), &games_raw)?;
+    atomic_write_bytes(dest_dir.join("mods_catalog.json").as_path(), &mods_raw)?;
 
     Ok(CatalogSyncReport {
         games_updated: true,
@@ -444,18 +502,4 @@ pub fn sync_catalogs_from_github(
         mods_count: mods.len(),
         used_fallback_path: used_fallback,
     })
-}
-
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), ModsError> {
-    use std::io::Write;
-    refuse_symlink_or_reparse(dest)?;
-    let tmp = dest.with_extension("json.tmp");
-    refuse_symlink_or_reparse(&tmp)?;
-    let mut f = fs::File::create(&tmp).map_err(|e| ModsError::Io(e.to_string()))?;
-    f.write_all(bytes)
-        .map_err(|e| ModsError::Io(e.to_string()))?;
-    f.sync_all().map_err(|e| ModsError::Io(e.to_string()))?;
-    drop(f);
-    rename_with_retry(&tmp, dest, 6).map_err(|e| ModsError::Io(e.to_string()))?;
-    Ok(())
 }

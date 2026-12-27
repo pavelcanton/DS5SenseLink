@@ -8,6 +8,7 @@ pub mod downloader;
 pub mod dsx_codec;
 pub mod dsx_udp;
 pub mod error;
+mod fs_atomic;
 pub mod http_safe;
 pub mod installer;
 pub mod scanners;
@@ -22,12 +23,13 @@ pub use dsx_codec::{
     prevalidate_base64_wav, translate_dsx_trigger,
 };
 pub use dsx_udp::{
-    DEFAULT_DSX_UDP_PORT, DsxServerCallbacks, DsxUdpServer, DsxUdpStatus, DsxWiretapEvent,
+    DEFAULT_DSX_UDP_PORT, DsxAudioSink, DsxServerCallbacks, DsxUdpServer, DsxUdpStatus,
+    DsxWiretapEvent,
 };
 pub use error::{ModOpErrorCode, ModsError};
 pub use http_safe::{
     ALLOWED_HTTPS_HOSTS, HttpFetcher, HttpResponse, SafeRustlsFetcher,
-    validate_allowlisted_https_url, validate_redirect_chain,
+    is_floating_latest_release_url, validate_allowlisted_https_url, validate_redirect_chain,
 };
 pub use installer::{InstalledModManifest, ModHealthStatus, ModInstaller, PendingTxRecord};
 pub use scanners::{DetectedGameInstall, parse_steam_library_folders, scan_installed_games};

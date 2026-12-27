@@ -101,16 +101,26 @@ fn w5_r1_sec002_blocks_unpinned_and_latest_regardless_of_tier() -> TestResult {
 #[test]
 fn w5_r1_scanners_reject_unc_and_device_paths_before_fs_probe() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let steamapps = tmp.path().join("steamapps");
+    let steam_root = tmp.path().join("SteamRoot");
+    let steamapps = steam_root.join("steamapps");
+    let valid_lib = tmp.path().join("ValidSteamLib");
     std::fs::create_dir_all(&steamapps)?;
+    std::fs::create_dir_all(&valid_lib)?;
+    let valid_escaped = valid_lib.to_string_lossy().replace('\\', "\\\\");
     std::fs::write(
         steamapps.join("libraryfolders.vdf"),
-        "\"libraryfolders\"\n{\n  \"0\" { \"path\" \"\\\\\\\\192.0.2.1\\\\attacker_share\" }\n  \"1\" { \"path\" \"\\\\\\\\?\\\\C:\\\\Windows\" }\n}\n",
+        format!(
+            "\"libraryfolders\"\n{{\n  \"0\" {{ \"path\" \"\\\\\\\\192.0.2.1\\\\attacker_share\" }}\n  \"1\"\n  {{\n    \"path\" \"\\\\\\\\?\\\\C:\\\\Windows\"\n  }}\n  \"2\" {{ \"PATH\" \"{valid_escaped}\" }}\n}}\n"
+        ),
     )?;
 
     let t0 = Instant::now();
-    let libs = parse_steam_library_folders(tmp.path());
-    assert_eq!(libs.len(), 1, "UNC/device paths in libraryfolders.vdf must be rejected");
+    let libs = parse_steam_library_folders(&steam_root);
+    assert_eq!(
+        libs,
+        vec![steam_root.clone(), valid_lib],
+        "UNC/device paths in both inline and multi-line VDF blocks must be rejected while valid inline library parses"
+    );
 
     let games: Vec<CatalogGame> = Vec::new();
     let res = scan_installed_games(
