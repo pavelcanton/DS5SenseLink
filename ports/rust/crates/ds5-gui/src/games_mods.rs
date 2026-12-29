@@ -24,34 +24,35 @@ use ds5_core::{
     ProfileConfig, derive_unique_profile_slug,
 };
 use ds5_mods::{
-    CatalogGame, CatalogManager, DEFAULT_MAX_DOWNLOAD_BYTES, DetectedGameInstall, HttpFetcher,
-    InstalledModManifest, ModCatalogEntry, ModDownloader, ModHealthStatus, ModInstaller,
-    SafeRustlsFetcher, is_floating_latest_release_url, resolve_repo_page_url, sanitize_mod_id,
-    scan_installed_games, sync_catalogs_from_github, validate_allowlisted_https_url,
+    CatalogGame, CatalogManager, DetectedGameInstall, HttpFetcher, InstalledModManifest,
+    ModCatalogEntry, ModHealthStatus, ModInstaller, SafeRustlsFetcher,
+    is_floating_latest_release_url, sanitize_mod_id, scan_installed_games,
+    sync_catalogs_from_github, validate_allowlisted_https_url,
 };
-use ds5_safety::paths::{is_windows_reserved_filename, resolve_user_data_dir};
+use ds5_safety::paths::{is_windows_reserved_filename, resolve_user_data_dir, validate_safe_game_dir};
 use ds5_safety::reparse::refuse_symlink_or_reparse;
 use egui::{RichText, Ui};
 
 use crate::human_error::{
-    ManagedWorker, WorkerPoll, humanize_core_error, humanize_mods_error, sanitize_ui_message,
+    ManagedWorker, WorkerPoll, dispatch_settings_preserving_safety, humanize_core_error,
+    humanize_mods_error, sanitize_ui_message,
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{Palette, inner_frame, pill_badge, show_full_width_card};
 
 #[derive(Debug, Clone)]
-struct InstalledModEntry {
-    tx_id: String,
-    manifest: InstalledModManifest,
-    health: Option<ModHealthStatus>,
+pub(crate) struct InstalledModEntry {
+    pub(crate) tx_id: String,
+    pub(crate) manifest: InstalledModManifest,
+    pub(crate) health: Option<ModHealthStatus>,
 }
 
 impl InstalledModEntry {
-    fn backup_intact(&self) -> bool {
+    pub(crate) fn backup_intact(&self) -> bool {
         self.health.as_ref().is_some_and(|h| h.backup_intact)
     }
 
-    fn has_drift(&self) -> bool {
+    pub(crate) fn has_drift(&self) -> bool {
         self.health
             .as_ref()
             .is_some_and(|h| !h.drifted_installed_files.is_empty() || h.missing_installed_files > 0)
@@ -59,14 +60,14 @@ impl InstalledModEntry {
 }
 
 #[derive(Debug, Clone)]
-struct StagedZipMeta {
-    mod_id: String,
-    version: String,
-    game_id: String,
+pub(crate) struct StagedZipMeta {
+    pub(crate) mod_id: String,
+    pub(crate) version: String,
+    pub(crate) game_id: String,
 }
 
 #[derive(Debug, Clone)]
-enum ConfirmDialog {
+pub(crate) enum ConfirmDialog {
     DeleteProfile(Box<ProfileConfig>),
     ResetCatalogs,
     RollbackMod {
@@ -85,7 +86,7 @@ enum UndoToken {
     },
 }
 
-enum ModJobOutcome {
+pub(crate) enum ModJobOutcome {
     Scan(Vec<DetectedGameInstall>),
     InstalledRefreshed {
         mods: Vec<InstalledModEntry>,
@@ -122,7 +123,8 @@ enum ModJobOutcome {
 
 pub(crate) struct GamesModsState {
     games_search: String,
-    mods_search: String,
+    pub(crate) mods_search: String,
+    custom_scan_dir_input: String,
     new_profile_name: String,
     chain_exe_input: String,
     chain_profile_id: String,
@@ -130,24 +132,24 @@ pub(crate) struct GamesModsState {
     chain_dsu: bool,
     chain_dsx: bool,
     games: Vec<CatalogGame>,
-    mods: Vec<ModCatalogEntry>,
+    pub(crate) mods: Vec<ModCatalogEntry>,
     builtins_map: BTreeMap<String, ProfileConfig>,
     detected_installs: Vec<DetectedGameInstall>,
-    installed_mods: Vec<InstalledModEntry>,
-    has_pending_tx: bool,
+    pub(crate) installed_mods: Vec<InstalledModEntry>,
+    pub(crate) has_pending_tx: bool,
     backup_json_buf: String,
-    pending_backup_diff: Option<(BackupImportDiff, String)>,
-    confirm_dialog: Option<ConfirmDialog>,
+    pub(crate) pending_backup_diff: Option<(BackupImportDiff, String)>,
+    pub(crate) confirm_dialog: Option<ConfirmDialog>,
     last_undo: Option<UndoToken>,
-    custom_mod_repo: String,
-    selected_zip_path: Option<PathBuf>,
-    staged_meta: Option<StagedZipMeta>,
-    target_game_dir_buf: String,
-    status_msg: String,
-    worker: ManagedWorker<ModJobOutcome>,
-    installed_loaded: bool,
+    pub(crate) custom_mod_repo: String,
+    pub(crate) selected_zip_path: Option<PathBuf>,
+    pub(crate) staged_meta: Option<StagedZipMeta>,
+    pub(crate) target_game_dir_buf: String,
+    pub(crate) status_msg: String,
+    pub(crate) worker: ManagedWorker<ModJobOutcome>,
+    pub(crate) installed_loaded: bool,
     data_dir_override: Option<PathBuf>,
-    fetcher_override: Option<Arc<dyn HttpFetcher>>,
+    pub(crate) fetcher_override: Option<Arc<dyn HttpFetcher>>,
     shared_installer: Option<Arc<ModInstaller>>,
 }
 
@@ -203,7 +205,7 @@ pub(crate) fn derive_safe_mod_id_from_filename(stem: &str) -> String {
     }
 }
 
-fn load_installed_entries(
+pub(crate) fn load_installed_entries(
     installer: Option<&ModInstaller>,
     backups_dir: Option<&Path>,
 ) -> (Vec<InstalledModEntry>, bool) {
@@ -249,6 +251,7 @@ impl GamesModsState {
         Self {
             games_search: String::new(),
             mods_search: String::new(),
+            custom_scan_dir_input: String::new(),
             new_profile_name: String::new(),
             chain_exe_input: String::new(),
             chain_profile_id: "default".into(),
@@ -278,7 +281,11 @@ impl GamesModsState {
         }
     }
 
-    fn resolve_data_dir(&self, create: bool) -> Result<PathBuf, String> {
+    pub(crate) fn clear_status_msg(&mut self) {
+        self.status_msg.clear();
+    }
+
+    pub(crate) fn resolve_data_dir(&self, create: bool) -> Result<PathBuf, String> {
         if let Some(ref dir) = self.data_dir_override {
             if create {
                 std::fs::create_dir_all(dir).map_err(|e| sanitize_ui_message(&e.to_string()))?;
@@ -290,7 +297,10 @@ impl GamesModsState {
 
     /// CONCURRENCY-006: Share a single `Arc<ModInstaller>` instance scoped to `downloads/backups`
     /// instead of instantiating duplicate `ModInstaller` handles on every UI operation.
-    fn get_or_init_installer(&mut self, create: bool) -> Result<(PathBuf, Option<Arc<ModInstaller>>), String> {
+    pub(crate) fn get_or_init_installer(
+        &mut self,
+        create: bool,
+    ) -> Result<(PathBuf, Option<Arc<ModInstaller>>), String> {
         let data_dir = self.resolve_data_dir(create)?;
         let backups_dir = data_dir.join("downloads").join("backups");
         refuse_symlink_or_reparse(&backups_dir).map_err(|e| sanitize_ui_message(&e.to_string()))?;
@@ -329,7 +339,7 @@ impl GamesModsState {
         }
     }
 
-    fn poll_async_job(&mut self, ui_ctx: &egui::Context, lang: Lang) {
+    pub(crate) fn poll_async_job(&mut self, ui_ctx: &egui::Context, lang: Lang) {
         match self.worker.poll() {
             WorkerPoll::Ready(outcome) => match outcome {
                 ModJobOutcome::Scan(found) => {
@@ -453,7 +463,7 @@ impl GamesModsState {
             show_full_width_card(ui, palette, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(Tr::ScanLaunchers.get(lang))
+                        RichText::new(Tr::GameScannerCardTitle.get(lang))
                             .size(14.5)
                             .strong(),
                     );
@@ -556,6 +566,126 @@ impl GamesModsState {
                 if !self.status_msg.is_empty() {
                     ui.colored_label(palette.accent_cyan, &self.status_msg);
                 }
+
+                // 1:1 Parity: Custom Scan Dirs editor (`settings.custom_scan_dirs`)
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let scan_dir_lbl = ui.label(Tr::CustomScanDirsLabel.get(lang));
+                    let max_w = (ui.available_width() - 180.0).clamp(130.0, 280.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_scan_dir_input)
+                            .desired_width(max_w)
+                            .char_limit(260)
+                            .hint_text(r"D:\Games"),
+                    )
+                    .labelled_by(scan_dir_lbl.id);
+                    let can_add = !busy && !self.custom_scan_dir_input.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(Tr::AddScanDirBtn.get(lang)).small(),
+                        )
+                        .clicked()
+                    {
+                        let trimmed = self.custom_scan_dir_input.trim().to_string();
+                        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+                            self.status_msg = match lang {
+                                Lang::Ru => {
+                                    "Сетевые пути UNC не поддерживаются — укажите локальный путь (например D:\\Games)"
+                                        .into()
+                                }
+                                Lang::En => {
+                                    "UNC network paths are rejected — enter a local absolute folder (e.g. D:\\Games)"
+                                        .into()
+                                }
+                            };
+                        } else if let Err(se) = validate_safe_game_dir(Path::new(&trimmed)) {
+                            let clean = sanitize_ui_message(&se.to_string());
+                            self.status_msg = match lang {
+                                Lang::Ru => format!("Недопустимая папка сканирования: {clean}"),
+                                Lang::En => format!("Invalid scan folder: {clean}"),
+                            };
+                        } else if snap
+                            .settings
+                            .custom_scan_dirs
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&trimmed))
+                        {
+                            self.status_msg = match lang {
+                                Lang::Ru => "Эта папка уже есть в списке сканирования".into(),
+                                Lang::En => "This folder is already in custom scan dirs".into(),
+                            };
+                        } else {
+                            let mut next = snap.settings.clone();
+                            next.custom_scan_dirs.push(trimmed.clone());
+                            match next.validate() {
+                                Ok(()) => {
+                                    dispatch_settings_preserving_safety(engine, snap, next);
+                                    self.custom_scan_dir_input.clear();
+                                    let leaf = sanitize_ui_message(
+                                        Path::new(&trimmed)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&trimmed),
+                                    );
+                                    self.status_msg = match lang {
+                                        Lang::Ru => format!("Папка добавлена для сканирования: {leaf}"),
+                                        Lang::En => format!("Added custom scan folder: {leaf}"),
+                                    };
+                                }
+                                Err(e) => {
+                                    self.status_msg = humanize_core_error(lang, &e);
+                                }
+                            }
+                        }
+                    }
+                });
+                if !snap.settings.custom_scan_dirs.is_empty() {
+                    let mut remove_idx: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, dir) in snap.settings.custom_scan_dirs.iter().enumerate() {
+                            inner_frame(palette).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(sanitize_ui_message(dir))
+                                            .monospace()
+                                            .size(11.0),
+                                    );
+                                    let rm_txt = Tr::RemoveScanDirBtn.get(lang);
+                                    let a11y_lbl =
+                                        format!("{rm_txt} {}", sanitize_ui_message(dir));
+                                    let resp = ui.add_enabled(
+                                        !busy,
+                                        egui::Button::new(rm_txt).small(),
+                                    );
+                                    resp.widget_info(move || {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            true,
+                                            a11y_lbl.clone(),
+                                        )
+                                    });
+                                    if resp.clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    if let Some(idx) = remove_idx {
+                        let mut next = snap.settings.clone();
+                        if idx < next.custom_scan_dirs.len() {
+                            next.custom_scan_dirs.remove(idx);
+                            if next.validate().is_ok() {
+                                dispatch_settings_preserving_safety(engine, snap, next);
+                                self.status_msg = match lang {
+                                    Lang::Ru => "Папка удалена из списка сканирования".into(),
+                                    Lang::En => "Removed custom scan folder".into(),
+                                };
+                            }
+                        }
+                    }
+                }
                 if !self.detected_installs.is_empty() {
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
@@ -595,12 +725,12 @@ impl GamesModsState {
             if ui.available_width() >= 900.0 {
                 ui.columns(2, |cols| {
                     self.draw_profiles_card(&mut cols[0], palette, lang, snap, engine, busy);
-                    self.draw_games_catalog_card(&mut cols[1], palette, lang);
+                    self.draw_games_catalog_card(&mut cols[1], palette, lang, snap, engine, busy);
                 });
             } else {
                 self.draw_profiles_card(ui, palette, lang, snap, engine, busy);
                 ui.add_space(8.0);
-                self.draw_games_catalog_card(ui, palette, lang);
+                self.draw_games_catalog_card(ui, palette, lang, snap, engine, busy);
             }
         });
 
@@ -1035,7 +1165,15 @@ impl GamesModsState {
         });
     }
 
-    fn draw_games_catalog_card(&mut self, ui: &mut Ui, palette: &Palette, lang: Lang) {
+    fn draw_games_catalog_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
+        busy: bool,
+    ) {
         show_full_width_card(ui, palette, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let g_lbl = ui.label(
@@ -1063,6 +1201,7 @@ impl GamesModsState {
             ui.add_space(4.0);
             // BUG-031: Unicode `.to_lowercase()` so Cyrillic & international game searches match!
             let q = self.games_search.trim().to_lowercase();
+            let mut toggle_yield: Option<(String, String, bool)> = None;
             egui::ScrollArea::vertical()
                 .id_salt("games_catalog_scroll")
                 .max_height(330.0)
@@ -1074,14 +1213,17 @@ impl GamesModsState {
                             || g.id.to_lowercase().contains(&q)
                             || g.exe_names.iter().any(|e| e.to_lowercase().contains(&q))
                     }) {
+                        let clean_title = sanitize_ui_message(&g.title);
+                        let is_yield_enabled = snap
+                            .settings
+                            .direct_hid_yield_games
+                            .iter()
+                            .any(|id| id.eq_ignore_ascii_case(&g.id));
                         inner_frame(palette).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.vertical(|ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sanitize_ui_message(&g.title)).strong(),
-                                    )
-                                    .wrap(),
+                                    egui::Label::new(RichText::new(&clean_title).strong()).wrap(),
                                 );
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -1091,6 +1233,25 @@ impl GamesModsState {
                                         palette.accent_cyan,
                                         &g.passthrough_mode,
                                     );
+                                    let mut y_val = is_yield_enabled;
+                                    let y_txt = Tr::YieldHidToggle.get(lang);
+                                    let a11y_lbl =
+                                        format!("{y_txt} ({})", sanitize_ui_message(&g.id));
+                                    let cb_resp = ui.add_enabled(
+                                        !busy,
+                                        egui::Checkbox::new(&mut y_val, y_txt),
+                                    );
+                                    cb_resp.widget_info(move || {
+                                        egui::WidgetInfo::selected(
+                                            egui::Role::CheckBox,
+                                            true,
+                                            y_val,
+                                            a11y_lbl.clone(),
+                                        )
+                                    });
+                                    if cb_resp.changed() {
+                                        toggle_yield = Some((g.id.clone(), clean_title, y_val));
+                                    }
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
@@ -1109,465 +1270,34 @@ impl GamesModsState {
                         ui.add_space(4.0);
                     }
                 });
-        });
-    }
-
-    pub(crate) fn draw_mod_hub(
-        &mut self,
-        ui: &mut Ui,
-        palette: &Palette,
-        lang: Lang,
-        pick_zip_requested: &mut bool,
-    ) {
-        self.poll_async_job(ui.ctx(), lang);
-        if !self.installed_loaded && !self.worker.is_busy() {
-            self.installed_loaded = true;
-            if let Ok((backups_dir, inst_opt)) = self.get_or_init_installer(false) {
-                let _ = self.worker.spawn(ui.ctx(), "ds5-mods-health", move |_| {
-                    let (mods, has_pending_tx) =
-                        load_installed_entries(inst_opt.as_deref(), Some(&backups_dir));
-                    ModJobOutcome::InstalledRefreshed {
-                        mods,
-                        has_pending_tx,
-                        message: None,
+            if let Some((gid, title, enable)) = toggle_yield {
+                let mut next = snap.settings.clone();
+                if enable {
+                    if !next
+                        .direct_hid_yield_games
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&gid))
+                    {
+                        next.direct_hid_yield_games.push(gid);
                     }
-                });
-            }
-        }
-        let modal_open = self.confirm_dialog.is_some() || self.pending_backup_diff.is_some();
-        let busy = self.worker.is_busy() || modal_open;
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if ui.available_width() >= 900.0 {
-                ui.columns(2, |cols| {
-                    self.draw_mod_catalog_card(&mut cols[0], palette, lang, busy);
-                    self.draw_mod_staging_card(
-                        &mut cols[1],
-                        palette,
-                        lang,
-                        pick_zip_requested,
-                        busy,
-                    );
-                });
-            } else {
-                self.draw_mod_catalog_card(ui, palette, lang, busy);
-                ui.add_space(8.0);
-                self.draw_mod_staging_card(ui, palette, lang, pick_zip_requested, busy);
-            }
-        });
-
-        self.draw_action_confirm_modal(ui, palette, lang, None);
-    }
-
-    fn draw_mod_catalog_card(&mut self, ui: &mut Ui, palette: &Palette, lang: Lang, busy: bool) {
-        show_full_width_card(ui, palette, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let m_lbl =
-                    ui.label(RichText::new(Tr::ModHubTitle.get(lang)).size(14.5).strong());
-                let max_w = (ui.available_width() - 56.0).clamp(120.0, 240.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.mods_search)
-                        .desired_width(max_w)
-                        .hint_text(Tr::FilterModsHint.get(lang)),
-                )
-                .labelled_by(m_lbl.id);
-                if !self.mods_search.is_empty()
-                    && ui.small_button(Tr::ClearBtn.get(lang)).clicked()
-                {
-                    self.mods_search.clear();
+                } else {
+                    next.direct_hid_yield_games
+                        .retain(|id| !id.eq_ignore_ascii_case(&gid));
                 }
-                if self.worker.is_busy() {
-                    ui.spinner();
-                }
-            });
-            // BUG-031: Unicode `.to_lowercase()` search across name, id, summary_ru, and games!
-            let q = self.mods_search.trim().to_lowercase();
-            let mut download_entry: Option<ModCatalogEntry> = None;
-            egui::ScrollArea::vertical()
-                .id_salt("mod_hub_scroll")
-                .max_height(360.0)
-                .show(ui, |ui| {
-                    for m in self.mods.iter().filter(|m| {
-                        q.is_empty()
-                            || m.name.to_lowercase().contains(&q)
-                            || m.id.to_lowercase().contains(&q)
-                            || m.summary_ru.to_lowercase().contains(&q)
-                            || m.games.iter().any(|g| g.to_lowercase().contains(&q))
-                    }) {
-                        let verified_pin = is_strictly_pinned_catalog_mod(m);
-                        inner_frame(palette).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sanitize_ui_message(&m.name)).strong(),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(2.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    // BUG-031: render green 'SHA-256 OK' ONLY for valid 64-hex pins with non-floating URL!
-                                    if verified_pin {
-                                        pill_badge(
-                                            ui,
-                                            palette.ok.gamma_multiply(0.18),
-                                            palette.ok,
-                                            "SHA-256 OK",
-                                        );
-                                        if ui
-                                            .add_enabled(
-                                                !busy,
-                                                egui::Button::new(Tr::DownloadModBtn.get(lang))
-                                                    .small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            download_entry = Some(m.clone());
-                                        }
-                                    } else {
-                                        pill_badge(
-                                            ui,
-                                            palette.warn.gamma_multiply(0.18),
-                                            palette.warn,
-                                            Tr::ManualModBadge.get(lang),
-                                        );
-                                    }
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{} · {} · games: {}",
-                                            sanitize_ui_message(&m.version),
-                                            sanitize_ui_message(&m.bridge_mode),
-                                            m.games.join(", ")
-                                        ))
-                                        .color(palette.text_muted)
-                                        .size(10.5),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
+                match next.validate() {
+                    Ok(()) => {
+                        dispatch_settings_preserving_safety(engine, snap, next);
+                        self.status_msg = match (lang, enable) {
+                            (Lang::Ru, true) => format!("Авто-уступка HID включена для «{title}»"),
+                            (Lang::Ru, false) => format!("Авто-уступка HID выключена для «{title}»"),
+                            (Lang::En, true) => format!("Direct-HID yield enabled for '{title}'"),
+                            (Lang::En, false) => format!("Direct-HID yield disabled for '{title}'"),
+                        };
                     }
-                });
-            if let Some(entry) = download_entry {
-                let data_dir_res = self.resolve_data_dir(true);
-                let fetcher_ov = self.fetcher_override.clone();
-                let meta = StagedZipMeta {
-                    mod_id: entry.id.clone(),
-                    version: if entry.version.trim().is_empty() {
-                        "1.0.0".to_string()
-                    } else {
-                        entry.version.clone()
-                    },
-                    game_id: entry.games.first().cloned().unwrap_or_default(),
-                };
-                self.status_msg = match lang {
-                    Lang::Ru => format!("Загрузка проверенного мода «{}»...", entry.id),
-                    Lang::En => format!("Downloading verified mod '{}'...", entry.id),
-                };
-                let _ = self.worker.spawn(ui.ctx(), "ds5-mod-download", move |_| {
-                    match data_dir_res.and_then(|dir| {
-                        let dl = ModDownloader::new(dir.join("downloads").join("staged"))
-                            .map_err(|e| humanize_mods_error(lang, &e))?;
-                        if let Some(ref f) = fetcher_ov {
-                            dl.download_and_stage(f.as_ref(), &entry, DEFAULT_MAX_DOWNLOAD_BYTES)
-                                .map_err(|e| humanize_mods_error(lang, &e))
-                        } else {
-                            let fetcher = SafeRustlsFetcher::new()
-                                .map_err(|e| humanize_mods_error(lang, &e))?;
-                            dl.download_and_stage(&fetcher, &entry, DEFAULT_MAX_DOWNLOAD_BYTES)
-                                .map_err(|e| humanize_mods_error(lang, &e))
-                        }
-                    }) {
-                        Ok(rec) => ModJobOutcome::DownloadStaged {
-                            zip_path: rec.zip_path,
-                            meta,
-                            message: match lang {
-                                Lang::Ru => format!(
-                                    "Проверен SHA-256 и подготовлен «{}» ({} Б)",
-                                    rec.mod_id, rec.size_bytes
-                                ),
-                                Lang::En => format!(
-                                    "Verified & staged '{}' ({} bytes)",
-                                    rec.mod_id, rec.size_bytes
-                                ),
-                            },
-                        },
-                        Err(e) => ModJobOutcome::Message(e),
-                    }
-                });
-            }
-        });
-    }
-
-    fn draw_mod_staging_card(
-        &mut self,
-        ui: &mut Ui,
-        palette: &Palette,
-        lang: Lang,
-        pick_zip_requested: &mut bool,
-        busy: bool,
-    ) {
-        show_full_width_card(ui, palette, |ui| {
-            ui.label(
-                RichText::new(Tr::InstallLocalZipTitle.get(lang))
-                    .size(14.0)
-                    .strong(),
-            );
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new(Tr::ChooseZipFile.get(lang)))
-                    .clicked()
-                {
-                    *pick_zip_requested = true;
-                }
-                if let Some(ref zp) = self.selected_zip_path {
-                    let leaf = zp
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("archive.zip");
-                    ui.label(sanitize_ui_message(leaf));
-                }
-            });
-            let dir_lbl = ui.label(match lang {
-                Lang::Ru => "Папка игры для установки .zip:",
-                Lang::En => "Target game folder for .zip install:",
-            });
-            ui.horizontal_wrapped(|ui| {
-                let max_w = (ui.available_width() - 150.0).clamp(130.0, 320.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.target_game_dir_buf)
-                        .desired_width(max_w)
-                        .hint_text(r"D:\Games\Cyberpunk 2077"),
-                )
-                .labelled_by(dir_lbl.id);
-                let can_install = !busy
-                    && self.selected_zip_path.is_some()
-                    && !self.target_game_dir_buf.trim().is_empty();
-                if ui
-                    .add_enabled(can_install, egui::Button::new(Tr::InstallZipBtn.get(lang)))
-                    .clicked()
-                    && let Some(zp) = self.selected_zip_path.clone()
-                {
-                    let game_dir = PathBuf::from(self.target_game_dir_buf.trim());
-                    // BUG-031: retain staged catalog `(mod_id, version, game_id)` when present,
-                    // otherwise slugify arbitrary NexusMods ZIP `file_stem()` cleanly!
-                    let (mod_id, version, game_id) = match self.staged_meta.clone() {
-                        Some(m) => (m.mod_id, m.version, m.game_id),
-                        None => {
-                            let raw_stem = zp
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("local_mod");
-                            (
-                                derive_safe_mod_id_from_filename(raw_stem),
-                                "local".to_string(),
-                                String::new(),
-                            )
-                        }
-                    };
-                    match self.get_or_init_installer(true) {
-                        Ok((backups_dir, Some(inst))) => {
-                            self.status_msg = match lang {
-                                Lang::Ru => "Атомарная установка ZIP с созданием бэкапа...".into(),
-                                Lang::En => "Installing mod ZIP atomically with backup...".into(),
-                            };
-                            let _ = self.worker.spawn(ui.ctx(), "ds5-zip-install", move |_| {
-                                match inst.install_zip_atomic_for_game(
-                                    &mod_id, &game_id, &version, &zp, &game_dir,
-                                ) {
-                                    Ok((tx_id, _)) => {
-                                        let (mods, has_pending_tx) = load_installed_entries(
-                                            Some(&inst),
-                                            Some(&backups_dir),
-                                        );
-                                        ModJobOutcome::InstalledRefreshed {
-                                            mods,
-                                            has_pending_tx,
-                                            message: Some(match lang {
-                                                Lang::Ru => {
-                                                    format!("ZIP успешно установлен (TX {tx_id})")
-                                                }
-                                                Lang::En => {
-                                                    format!("Installed ZIP cleanly (TX {tx_id})")
-                                                }
-                                            }),
-                                        }
-                                    }
-                                    Err(e) => ModJobOutcome::Message(humanize_mods_error(lang, &e)),
-                                }
-                            });
-                        }
-                        Ok((_, None)) => {}
-                        Err(e) => self.status_msg = e,
+                    Err(e) => {
+                        self.status_msg = humanize_core_error(lang, &e);
                     }
                 }
-            });
-
-            ui.separator();
-            let repo_lbl = ui.label(match lang {
-                Lang::Ru => "Проверка URL GitHub / NexusMods (owner/repo или nexus:game/id):",
-                Lang::En => "GitHub / NexusMods URL check (owner/repo or nexus:game/id):",
-            });
-            ui.horizontal_wrapped(|ui| {
-                let max_w = (ui.available_width() - 120.0).clamp(130.0, 320.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_mod_repo)
-                        .desired_width(max_w)
-                        .char_limit(160)
-                        .hint_text("owner/repo or nexus:game/id"),
-                )
-                .labelled_by(repo_lbl.id);
-                if ui.small_button(Tr::ValidateUrlBtn.get(lang)).clicked() {
-                    match resolve_repo_page_url(&self.custom_mod_repo) {
-                        Some(url) => {
-                            self.status_msg = format!("OK: {}", sanitize_ui_message(&url));
-                        }
-                        None => {
-                            self.status_msg = match lang {
-                                Lang::Ru => "Неверный формат (используйте owner/repo или nexus:game/id)".into(),
-                                Lang::En => "Invalid repo (use owner/repo or nexus:game/id)".into(),
-                            };
-                        }
-                    }
-                }
-            });
-
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(Tr::InstalledModsTitle.get(lang))
-                        .size(13.5)
-                        .strong(),
-                );
-                // BUG-031: Explicit crash-recovery button when `pending_install.json` exists!
-                if self.has_pending_tx
-                    && ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(Tr::RecoverPendingTxBtn.get(lang)).small(),
-                        )
-                        .clicked()
-                    && let Ok((backups_dir, Some(inst))) = self.get_or_init_installer(true)
-                {
-                    let _ = self.worker.spawn(ui.ctx(), "ds5-recover-tx", move |_| {
-                        match inst.recover_pending_transactions() {
-                            Ok(n) => {
-                                let (mods, has_pending_tx) =
-                                    load_installed_entries(Some(&inst), Some(&backups_dir));
-                                ModJobOutcome::InstalledRefreshed {
-                                    mods,
-                                    has_pending_tx,
-                                    message: Some(match lang {
-                                        Lang::Ru => format!("Восстановлено незавершённых транзакций: {n}"),
-                                        Lang::En => format!("Recovered {n} pending transaction(s)"),
-                                    }),
-                                }
-                            }
-                            Err(e) => ModJobOutcome::Message(humanize_mods_error(lang, &e)),
-                        }
-                    });
-                }
-            });
-
-            if self.installed_mods.is_empty() {
-                ui.label(
-                    RichText::new(Tr::NoModsInstalledYet.get(lang)).color(palette.text_muted),
-                );
-            } else {
-                for entry in &self.installed_mods {
-                    let backup_intact = entry.backup_intact();
-                    let has_drift = entry.has_drift();
-                    inner_frame(palette).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.vertical(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(sanitize_ui_message(&entry.manifest.mod_id));
-                                ui.label(format!(
-                                    "{} -> {}",
-                                    sanitize_ui_message(&entry.manifest.version),
-                                    sanitize_ui_message(&entry.manifest.game_leaf)
-                                ));
-                            });
-                            // BUG-031: Display full ModHealthStatus drift & overlapping-mod warnings!
-                            if let Some(ref h) = entry.health {
-                                if !h.drifted_installed_files.is_empty()
-                                    || h.missing_installed_files > 0
-                                {
-                                    ui.colored_label(
-                                        palette.warn,
-                                        match lang {
-                                            Lang::Ru => format!(
-                                                "Изменено файлов: {} | Отсутствует: {}",
-                                                h.drifted_installed_files.len(),
-                                                h.missing_installed_files
-                                            ),
-                                            Lang::En => format!(
-                                                "Drifted files: {} | Missing: {}",
-                                                h.drifted_installed_files.len(),
-                                                h.missing_installed_files
-                                            ),
-                                        },
-                                    );
-                                }
-                                if !h.overlapping_mods.is_empty() {
-                                    ui.colored_label(
-                                        palette.accent_cyan,
-                                        match lang {
-                                            Lang::Ru => format!(
-                                                "Общие файлы с модами: {}",
-                                                h.overlapping_mods.join(", ")
-                                            ),
-                                            Lang::En => format!(
-                                                "Overlaps with: {}",
-                                                h.overlapping_mods.join(", ")
-                                            ),
-                                        },
-                                    );
-                                }
-                            }
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let btn = egui::Button::new(if backup_intact {
-                                    Tr::RollbackMod.get(lang)
-                                } else {
-                                    Tr::BackupCorruptBlocked.get(lang)
-                                });
-                                if ui.add_enabled(backup_intact && !busy, btn).clicked() {
-                                    self.confirm_dialog = Some(ConfirmDialog::RollbackMod {
-                                        tx_id: entry.tx_id.clone(),
-                                        mod_id: entry.manifest.mod_id.clone(),
-                                        force: false,
-                                    });
-                                }
-                                // BUG-031: Confirmed Force Rollback option when files drifted after a game patch!
-                                if backup_intact
-                                    && has_drift
-                                    && ui
-                                        .add_enabled(
-                                            !busy,
-                                            egui::Button::new(Tr::ForceRollbackMod.get(lang)),
-                                        )
-                                        .clicked()
-                                {
-                                    self.confirm_dialog = Some(ConfirmDialog::RollbackMod {
-                                        tx_id: entry.tx_id.clone(),
-                                        mod_id: entry.manifest.mod_id.clone(),
-                                        force: true,
-                                    });
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-            }
-
-            if !self.status_msg.is_empty() {
-                ui.add_space(4.0);
-                ui.colored_label(palette.accent_cyan, &self.status_msg);
             }
         });
     }
@@ -1738,7 +1468,7 @@ impl GamesModsState {
         }
     }
 
-    fn draw_action_confirm_modal(
+    pub(crate) fn draw_action_confirm_modal(
         &mut self,
         ui: &mut Ui,
         palette: &Palette,

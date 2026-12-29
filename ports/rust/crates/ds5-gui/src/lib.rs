@@ -11,6 +11,7 @@ mod games_mods;
 mod health_lab;
 pub mod human_error;
 pub mod i18n;
+mod mod_hub_view;
 mod pro_overview;
 mod services_view;
 mod simple_view;
@@ -18,11 +19,28 @@ mod telemetry_view;
 pub mod theme;
 mod trigger_designer;
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const REPAINT_MIN_INTERVAL: Duration = Duration::from_millis(16);
+const REPAINT_FLAG_CHECK_INTERVAL: Duration = Duration::from_millis(40);
+
+struct ThreadUnparkWaker(thread::Thread);
+
+impl Wake for ThreadUnparkWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
 
 use ds5_core::{EngineCommand, EngineHandle, EngineSnapshot};
 use ds5_mods::HttpFetcher;
@@ -237,13 +255,29 @@ impl StudioApp {
         }
     }
 
-    /// Starts an event-driven snapshot/IPC repaint watcher (`BUG-027`, `PERF-008`, `PERF-014`):
-    /// - Blocks on `thread::park_timeout(Duration::from_millis(250))` (4 Hz max fallback check, zero 50ms spin!)
-    ///   and wakes promptly on `stop` / `Drop` via `Thread::unpark()`.
-    /// - Treats `rx.has_changed() == Err(_)` (watch sender dropped on engine shutdown) as an
-    ///   immediate `ctx.request_repaint()` wakeup + exit!
-    /// - Ignores non-visual per-tick `InputState::seq` / `sensor_timestamp` so `--renderer software`
-    ///   (DX12 WARP) holds <= 1% CPU when idle!
+    /// Clears all transient localized inline notices and status toasts when switching UI language
+    /// so Cyrillic never leaks into EN or English into RU across any tab.
+    fn clear_transient_localized_notices(&mut self) {
+        self.status_toast = None;
+        self.trigger_designer.clear_status_msg();
+        self.audio_view.clear_status_msg();
+        self.telemetry_view.clear_status_msg();
+        self.games_mods.clear_status_msg();
+        self.services_view.clear_status_msgs();
+        self.doctor.clear_status_msg();
+    }
+
+    /// Starts a true zero-spin event-driven snapshot/IPC repaint watcher (`BUG-027`, `PERF-008`, `PERF-014`):
+    /// - Awaits `watch::Receiver::changed()` via a safe `std::task::Wake` + `Thread::unpark()` waker
+    ///   (zero `unsafe`, zero busy-spin!), so visual input updates (L2/R2, sticks, buttons, gyro,
+    ///   trigger feedback, VCM RMS/FFT, status/profile) wake `ctx.request_repaint()` in `< 1 ms`!
+    /// - Paces sustained high-frequency bursts (250–1000 Hz) at 60 Hz (`16 ms`) without flooding egui
+    ///   and without dropping the final resting value.
+    /// - Emits 0 repaints when `snapshot_ui_changed(&prev, &next)` is `false` (idle `seq`/`sensor_timestamp`
+    ///   ticks -> 0% idle GPU/WARP load), keeping `prev` pinned to the last painted snapshot so slow
+    ///   sub-deadband movements never accumulate invisible drift.
+    /// - Wakes promptly (`<= 40 ms`) on `show_request` / `shutdown_request` and immediately on
+    ///   `!next.running`, watch sender drop, or `Drop::unpark()`.
     pub fn start_repaint_watcher(&mut self, ctx: egui::Context) {
         if self.repaint_watcher.is_some() {
             return;
@@ -256,34 +290,105 @@ impl StudioApp {
         if let Ok(jh) = thread::Builder::new()
             .name("ds5-gui-repaint".to_string())
             .spawn(move || {
+                if !prev.running {
+                    ctx.request_repaint();
+                    return;
+                }
+                let waker = Waker::from(Arc::new(ThreadUnparkWaker(thread::current())));
+                let mut task_cx = TaskContext::from_waker(&waker);
+                let mut last_repaint: Option<Instant> = None;
+                let mut pending_dirty = false;
+
                 while !stop.load(Ordering::Acquire) {
-                    if show_req.load(Ordering::Acquire) || shut_req.load(Ordering::Acquire) {
+                    if shut_req.load(Ordering::Acquire) {
                         ctx.request_repaint();
-                        if shut_req.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if show_req.load(Ordering::Acquire) {
+                        ctx.request_repaint();
+                        last_repaint = Some(Instant::now());
+                        pending_dirty = false;
+                        thread::park_timeout(REPAINT_MIN_INTERVAL);
+                        continue;
+                    }
+                    if pending_dirty {
+                        let remaining = last_repaint.map_or(Duration::ZERO, |t| {
+                            REPAINT_MIN_INTERVAL.saturating_sub(t.elapsed())
+                        });
+                        if !remaining.is_zero() {
+                            thread::park_timeout(remaining);
+                            continue;
+                        }
+                        let next = Arc::clone(&rx.borrow_and_update());
+                        let still_running = next.running;
+                        prev = next;
+                        ctx.request_repaint();
+                        last_repaint = Some(Instant::now());
+                        pending_dirty = false;
+                        if !still_running {
                             break;
                         }
+                        continue;
                     }
-                    match rx.has_changed() {
-                        Ok(true) => {
-                            let next = Arc::clone(&rx.borrow_and_update());
-                            if snapshot_ui_changed(&prev, &next) {
-                                ctx.request_repaint();
+
+                    enum WatchWake {
+                        Changed,
+                        Closed,
+                        Stopped,
+                    }
+
+                    let wake = {
+                        let mut changed_fut = std::pin::pin!(rx.changed());
+                        loop {
+                            if stop.load(Ordering::Acquire) {
+                                break WatchWake::Stopped;
                             }
-                            let still_running = next.running;
-                            prev = next;
-                            if !still_running {
+                            if shut_req.load(Ordering::Acquire) {
                                 ctx.request_repaint();
-                                break;
+                                break WatchWake::Stopped;
+                            }
+                            if show_req.load(Ordering::Acquire) {
+                                ctx.request_repaint();
+                                last_repaint = Some(Instant::now());
+                                thread::park_timeout(REPAINT_MIN_INTERVAL);
+                                continue;
+                            }
+                            match changed_fut.as_mut().poll(&mut task_cx) {
+                                Poll::Ready(Ok(())) => break WatchWake::Changed,
+                                // BUG-027: watch channel closed -> wake viewport immediately and exit!
+                                Poll::Ready(Err(_)) => break WatchWake::Closed,
+                                Poll::Pending => {
+                                    thread::park_timeout(REPAINT_FLAG_CHECK_INTERVAL);
+                                }
                             }
                         }
-                        Ok(false) => {}
-                        // BUG-027: watch channel closed -> wake viewport immediately and exit!
-                        Err(_) => {
+                    };
+
+                    match wake {
+                        WatchWake::Stopped => return,
+                        WatchWake::Closed => {
                             ctx.request_repaint();
-                            break;
+                            return;
+                        }
+                        WatchWake::Changed => {
+                            let next = Arc::clone(&rx.borrow_and_update());
+                            if !next.running {
+                                ctx.request_repaint();
+                                return;
+                            }
+                            if snapshot_ui_changed(&prev, &next) {
+                                if last_repaint
+                                    .is_none_or(|t| t.elapsed() >= REPAINT_MIN_INTERVAL)
+                                {
+                                    prev = next;
+                                    ctx.request_repaint();
+                                    last_repaint = Some(Instant::now());
+                                } else {
+                                    pending_dirty = true;
+                                }
+                            }
                         }
                     }
-                    thread::park_timeout(Duration::from_millis(250));
                 }
             })
         {
@@ -304,7 +409,7 @@ impl StudioApp {
         self.theme = theme;
         self.theme.apply(ctx);
         if self.lang != lang {
-            self.status_toast = None;
+            self.clear_transient_localized_notices();
         }
         self.lang = lang;
         self.ui_mode = ui_mode;
@@ -321,7 +426,7 @@ impl StudioApp {
         let snap = self.engine.snapshot();
         let shutting_down = self.shutdown_request.load(Ordering::Acquire) || !snap.running;
         if shutting_down {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Send ONLY Close on shutdown — NEVER CancelClose before it (fixes `ctl stop` hanging GUI)!
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return true;
         }
@@ -370,7 +475,7 @@ impl StudioApp {
             };
             if self.lang != next_lang {
                 self.lang = next_lang;
-                self.status_toast = None;
+                self.clear_transient_localized_notices();
             }
         }
         // QW-UI-05: surface `snap.last_error` transitions as a sticky Warn/Error toast!
@@ -499,7 +604,7 @@ impl StudioApp {
             .clicked()
         {
             self.lang = self.lang.toggle();
-            self.status_toast = None;
+            self.clear_transient_localized_notices();
             self.last_settings_lang = self.lang.code().to_string();
             let cur = self.engine.snapshot();
             let mut next = cur.settings.clone();
@@ -521,12 +626,12 @@ impl StudioApp {
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ui, |ui| {
-                // QW-UI-02: Evaluate inner available width inside top panel margin; Russian Pro
-                // labels require >= 1300px for 1-row layout, while EN/Simple wrap cleanly below 1160px.
-                let wrap_threshold = if self.ui_mode == UiMode::Pro && self.lang == Lang::Ru {
-                    1300.0
-                } else {
-                    1160.0
+                // QW-UI-02: Evaluate inner available width inside top panel margin; default 1180px
+                // window has ~1156px inner width so EN/RU Simple and Pro fit cleanly in 1 row!
+                let wrap_threshold = match (self.ui_mode, self.lang) {
+                    (UiMode::Simple, _) => 680.0,
+                    (UiMode::Pro, Lang::En) => 1080.0,
+                    (UiMode::Pro, Lang::Ru) => 1140.0,
                 };
                 let narrow = ui.available_width() < wrap_threshold;
                 if narrow {
@@ -548,10 +653,10 @@ impl StudioApp {
                             draw_pro_status_pills(ui, snap, palette, self.lang);
                         }
                         let right_reserve = match (self.ui_mode, self.lang) {
-                            (UiMode::Pro, Lang::Ru) => 640.0_f32,
-                            (UiMode::Pro, Lang::En) => 520.0_f32,
-                            (UiMode::Simple, Lang::Ru) => 360.0_f32,
-                            (UiMode::Simple, Lang::En) => 330.0_f32,
+                            (UiMode::Pro, Lang::Ru) => 565.0_f32,
+                            (UiMode::Pro, Lang::En) => 505.0_f32,
+                            (UiMode::Simple, Lang::Ru) => 355.0_f32,
+                            (UiMode::Simple, Lang::En) => 320.0_f32,
                         };
                         let spacer = (ui.available_width() - right_reserve).max(4.0);
                         ui.add_space(spacer);
@@ -654,7 +759,7 @@ impl StudioApp {
                 }
             });
             ui.label(
-                RichText::new("Apache-2.0 NOTICE & Third-Party OSS Attributions (Offline)")
+                RichText::new(Tr::LicensesModalSubtitle.get(self.lang))
                     .color(palette.accent_cyan)
                     .strong(),
             );
@@ -967,8 +1072,11 @@ fn draw_pro_status_pills(
     );
 }
 
-/// PERF-008: Compares only visual `InputState` fields (ignoring 125 Hz `seq` and `sensor_timestamp`
-/// counters and +/-1 LSB sensor noise) so an idle controller never triggers 125 FPS WARP CPU storms!
+/// PERF-008: Compares visual `InputState` fields:
+/// - Zero deadband on L2/R2 (`0..=255`) and trigger actuator feedback status bytes so every single
+///   trigger step triggers repaint immediately!
+/// - Ignores non-visual per-tick `seq` / `sensor_timestamp` counters and stationary 1-LSB pot /
+///   desk MEMS thermal jitter so an idle controller never triggers continuous GPU/WARP repaints.
 fn visual_input_changed(a: &ds5_protocol::reports::InputState, b: &ds5_protocol::reports::InputState) -> bool {
     a.lx.abs_diff(b.lx) > 1
         || a.ly.abs_diff(b.ly) > 1
@@ -976,12 +1084,22 @@ fn visual_input_changed(a: &ds5_protocol::reports::InputState, b: &ds5_protocol:
         || a.ry.abs_diff(b.ry) > 1
         || a.l2 != b.l2
         || a.r2 != b.r2
+        || a.l2_feedback_status != b.l2_feedback_status
+        || a.r2_feedback_status != b.r2_feedback_status
         || a.dpad != b.dpad
         || a.buttons_0 != b.buttons_0
         || a.buttons_1 != b.buttons_1
         || a.buttons_2 != b.buttons_2
         || a.touch_0 != b.touch_0
         || a.touch_1 != b.touch_1
+        || a.gyro
+            .iter()
+            .zip(b.gyro.iter())
+            .any(|(&x, &y)| x.abs_diff(y) > 64)
+        || a.accel
+            .iter()
+            .zip(b.accel.iter())
+            .any(|(&x, &y)| x.abs_diff(y) > 128)
         || a.battery_percent != b.battery_percent
         || a.battery_status != b.battery_status
         || a.headphones_connected != b.headphones_connected
@@ -991,13 +1109,19 @@ fn visual_input_changed(a: &ds5_protocol::reports::InputState, b: &ds5_protocol:
         || a.usb_power != b.usb_power
 }
 
+#[inline]
+fn f32_visually_changed(a: f32, b: f32, eps: f32) -> bool {
+    a.is_finite() != b.is_finite() || (a.is_finite() && (a - b).abs() >= eps)
+}
+
 /// BUG-027 / PERF-008 / PERF-014 / QW-UI-04 / QW-FEAT-04:
 /// Exhaustive visual delta detector across all GUI-rendered `EngineSnapshot` fields:
 /// - Uses O(1) `SharedList::ptr_eq` fast paths on `profiles`, `profile_ids`, `auto_chains`,
 ///   `running_exes`, and `wiretap` (plus `wiretap.last().map(|w| w.seq)` so updates never freeze
 ///   once the ring buffer caps at 48 entries!).
 /// - Diffs `l2_deferred`, `r2_deferred`, `ds5_dongle`, `board_revision`, `hardware_deck`, `pad_slots`,
-///   `health`, `imu_euler_deg`, `telemetry_rpm/speed_kmh`, `gyro_tare_*`, and `last_tx_hex`.
+///   `health`, `imu_euler_deg`, `telemetry_rpm/speed_kmh`, `gyro_tare_*`, `haptics_status` RMS/peak/FFT,
+///   visual jitter stats, and `last_tx_hex`.
 pub fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
     let wiretap_prev_seq = prev.wiretap.last().map(|w| w.seq);
     let wiretap_next_seq = next.wiretap.last().map(|w| w.seq);
@@ -1005,7 +1129,32 @@ pub fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool
         .imu_euler_deg
         .iter()
         .zip(next.imu_euler_deg.iter())
-        .any(|(a, b)| a.is_finite() != b.is_finite() || (a - b).abs() >= 0.5);
+        .any(|(&a, &b)| f32_visually_changed(a, b, 0.5));
+    let haptics_levels_changed = f32_visually_changed(
+        prev.haptics_status.vcm_rms_left,
+        next.haptics_status.vcm_rms_left,
+        0.005,
+    ) || f32_visually_changed(
+        prev.haptics_status.vcm_rms_right,
+        next.haptics_status.vcm_rms_right,
+        0.005,
+    ) || f32_visually_changed(
+        prev.haptics_status.vcm_peak,
+        next.haptics_status.vcm_peak,
+        0.005,
+    ) || prev
+        .haptics_status
+        .spectrum_16
+        .iter()
+        .zip(next.haptics_status.spectrum_16.iter())
+        .any(|(&a, &b)| f32_visually_changed(a, b, 0.005));
+    let jitter_visibly_changed = (prev.jitter.sample_count == 0)
+        != (next.jitter.sample_count == 0)
+        || (prev.jitter.polling_hz.is_finite() != next.jitter.polling_hz.is_finite())
+        || (prev.jitter.polling_hz.is_finite()
+            && (prev.jitter.polling_hz.round() - next.jitter.polling_hz.round()).abs() >= 1.0)
+        || prev.jitter.p99_us.abs_diff(next.jitter.p99_us) >= 50
+        || prev.jitter.max_jitter_us != next.jitter.max_jitter_us;
 
     prev.running != next.running
         || prev.connected != next.connected
@@ -1042,11 +1191,18 @@ pub fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool
         || prev.yield_state != next.yield_state
         || prev.haptics_status.running != next.haptics_status.running
         || prev.haptics_status.paused != next.haptics_status.paused
+        || prev.haptics_status.pause_reason != next.haptics_status.pause_reason
+        || prev.haptics_status.sink_mode != next.haptics_status.sink_mode
+        || prev.haptics_status.target_pid != next.haptics_status.target_pid
         || prev.haptics_status.frames_processed != next.haptics_status.frames_processed
         || prev.haptics_status.loopback_mode != next.haptics_status.loopback_mode
         || prev.haptics_status.last_error != next.haptics_status.last_error
+        || haptics_levels_changed
+        || prev.vcm_history.len() != next.vcm_history.len()
+        || prev.vcm_history.last() != next.vcm_history.last()
         || prev.manual_audio_pid != next.manual_audio_pid
         || prev.a2t_config != next.a2t_config
+        || f32_visually_changed(prev.a2t_ema_floor, next.a2t_ema_floor, 0.005)
         || prev.a2t_fire_count != next.a2t_fire_count
         || prev.detents_config != next.detents_config
         || prev.reactive_config != next.reactive_config
@@ -1058,7 +1214,7 @@ pub fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool
         || prev.dsu_bound_port != next.dsu_bound_port
         || prev.dsu_clients != next.dsu_clients
         || prev.gyro_tare_active != next.gyro_tare_active
-        || (prev.gyro_tare_progress - next.gyro_tare_progress).abs() > 1e-3
+        || f32_visually_changed(prev.gyro_tare_progress, next.gyro_tare_progress, 1e-3)
         || prev.gyro_tare_bias_dps != next.gyro_tare_bias_dps
         || prev.dsx_running != next.dsx_running
         || prev.dsx_bound_port != next.dsx_bound_port
@@ -1076,14 +1232,16 @@ pub fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool
         || wiretap_prev_seq != wiretap_next_seq
         || prev.wiretap.len() != next.wiretap.len()
         || prev.telemetry_source != next.telemetry_source
-        || (prev.telemetry_rpm - next.telemetry_rpm).abs() >= 1.0
-        || (prev.telemetry_speed_kmh - next.telemetry_speed_kmh).abs() >= 0.5
+        || f32_visually_changed(prev.telemetry_rpm, next.telemetry_rpm, 1.0)
+        || f32_visually_changed(prev.telemetry_speed_kmh, next.telemetry_speed_kmh, 0.5)
         || euler_changed
         || prev.health.left_stick.sectors_hit != next.health.left_stick.sectors_hit
         || prev.health.right_stick.sectors_hit != next.health.right_stick.sectors_hit
         || prev.health.left_stick.grade != next.health.left_stick.grade
         || prev.health.right_stick.grade != next.health.right_stick.grade
-        || prev.jitter.sample_count != next.jitter.sample_count
+        || prev.health.left_stick.snapback_events != next.health.left_stick.snapback_events
+        || prev.health.right_stick.snapback_events != next.health.right_stick.snapback_events
+        || jitter_visibly_changed
         || prev.last_error != next.last_error
 }
 

@@ -12,7 +12,7 @@ use ds5_core::{
     DeckAction, EngineCommand, EngineHandle, EngineSnapshot, ReactiveTriggerConfig,
     TriggerDetentsConfig, TriggerRecording,
 };
-use ds5_protocol::recipes::{DecodedRecipe, MAX_RECIPE_CHARS, encode_recipe};
+use ds5_protocol::recipes::{MAX_RECIPE_CHARS, encode_recipe};
 use ds5_protocol::triggers::{
     TriggerEffect, TriggerMode, TriggerSide, trigger_preset, trigger_preset_names,
 };
@@ -21,8 +21,8 @@ use egui_plot::{Line, LineStyle, Plot, PlotPoints, VLine};
 
 use crate::dualsense_view::draw_dashed_polyline;
 use crate::human_error::{
-    ManagedWorker, ToastBanner, WorkerPoll, format_panic_reset_result, humanize_core_error,
-    sanitize_ui_message,
+    ManagedWorker, ToastBanner, WorkerPoll, build_full_recipe_from_snapshot,
+    format_panic_reset_result, humanize_core_error, sanitize_ui_message,
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{Palette, pill_badge, segment_btn, show_full_width_card};
@@ -100,6 +100,10 @@ impl Default for TriggerDesignerState {
 }
 
 impl TriggerDesignerState {
+    pub(crate) fn clear_status_msg(&mut self) {
+        self.status_msg.clear();
+    }
+
     fn load_from_effect(&mut self, eff: &TriggerEffect) {
         self.mode = eff.mode;
         if let Some(z) = eff.zones {
@@ -570,6 +574,20 @@ impl TriggerDesignerState {
                 .collect();
             let l2_pos = (f64::from(snap.input.l2) / 255.0) * 9.0;
             let r2_pos = (f64::from(snap.input.r2) / 255.0) * 9.0;
+            let (l2_curve_lbl, r2_curve_lbl, l2_trav_lbl, r2_trav_lbl) = match lang {
+                Lang::Ru => (
+                    "L2 активн. (сплошная)",
+                    "R2 проект (пунктир)",
+                    "Ход L2",
+                    "Ход R2",
+                ),
+                Lang::En => (
+                    "L2 Live (Solid)",
+                    "R2 Draft (Dashed)",
+                    "L2 Travel",
+                    "R2 Travel",
+                ),
+            };
             Plot::new("trigger_force_curve_plot")
                 .height(145.0)
                 .width(ui.available_width().max(220.0))
@@ -582,19 +600,19 @@ impl TriggerDesignerState {
                 .allow_scroll(false)
                 .show(ui, |plot_ui| {
                     plot_ui.line(
-                        Line::new("L2 Live (Solid)", l2_pts)
+                        Line::new(l2_curve_lbl, l2_pts)
                             .color(palette.ds_l2_fill)
                             .width(1.8),
                     );
                     plot_ui.line(
-                        Line::new("R2 Draft (Dashed)", r2_pts)
+                        Line::new(r2_curve_lbl, r2_pts)
                             .color(palette.ds_r2_fill)
                             .style(LineStyle::dashed_dense())
                             .width(2.2),
                     );
-                    plot_ui.vline(VLine::new("L2 Travel", l2_pos).color(palette.ds_l2_fill));
+                    plot_ui.vline(VLine::new(l2_trav_lbl, l2_pos).color(palette.ds_l2_fill));
                     plot_ui.vline(
-                        VLine::new("R2 Travel", r2_pos)
+                        VLine::new(r2_trav_lbl, r2_pos)
                             .color(palette.ds_r2_fill)
                             .style(LineStyle::dashed_loose()),
                     );
@@ -653,10 +671,14 @@ impl TriggerDesignerState {
             ui.horizontal_wrapped(|ui| {
                 let rec_js_lbl = ui.label("JSON:");
                 let max_w = (ui.available_width() - 180.0).clamp(100.0, 240.0);
+                let events_hint = match lang {
+                    Lang::Ru => format!("<= {MAX_RECORDING_EVENTS} событий"),
+                    Lang::En => format!("<= {MAX_RECORDING_EVENTS} events"),
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut self.rec_json_buf)
                         .desired_width(max_w)
-                        .hint_text(format!("<= {MAX_RECORDING_EVENTS} events")),
+                        .hint_text(events_hint),
                 )
                 .labelled_by(rec_js_lbl.id);
                 if ui
@@ -883,13 +905,7 @@ impl TriggerDesignerState {
                     });
                 }
                 if ui.small_button(Tr::ExportBtn.get(lang)).clicked() {
-                    let rec = DecodedRecipe {
-                        name: snap.selected_profile_id.clone(),
-                        left_trigger: snap.left_trigger.clone(),
-                        right_trigger: snap.right_trigger.clone(),
-                        lightbar_rgb: snap.lightbar_rgb,
-                        ..DecodedRecipe::default()
-                    };
+                    let rec = build_full_recipe_from_snapshot(snap);
                     if let Ok(code) = encode_recipe(&rec) {
                         self.recipe_input = code.clone();
                         ui.ctx().copy_text(code);

@@ -61,6 +61,10 @@ impl Default for TelemetryViewState {
 }
 
 impl TelemetryViewState {
+    pub(crate) fn clear_status_msg(&mut self) {
+        self.status_msg.clear();
+    }
+
     fn sync_imu_draft(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
         if ctx.dragged_id().is_some() && self.imu_initialized {
             return;
@@ -203,7 +207,10 @@ impl TelemetryViewState {
             ui.add_space(4.0);
 
             ui.horizontal_wrapped(|ui| {
-                let dsu_lbl = ui.label("UDP Port:");
+                let dsu_lbl = ui.label(match lang {
+                    Lang::Ru => "UDP-порт:",
+                    Lang::En => "UDP Port:",
+                });
                 ui.add(egui::DragValue::new(&mut self.dsu_port).range(1024..=65535))
                     .labelled_by(dsu_lbl.id);
                 if !snap.dsu_running {
@@ -362,9 +369,16 @@ impl TelemetryViewState {
                         0.0
                     };
                     ui.label(
-                        RichText::new(format!("Tare: ({bx:+.3}, {by:+.3}, {bz:+.3}) deg/s"))
-                            .monospace()
-                            .size(11.0),
+                        RichText::new(match lang {
+                            Lang::Ru => {
+                                format!("Тара: ({bx:+.3}, {by:+.3}, {bz:+.3}) град/с")
+                            }
+                            Lang::En => {
+                                format!("Tare: ({bx:+.3}, {by:+.3}, {bz:+.3}) deg/s")
+                            }
+                        })
+                        .monospace()
+                        .size(11.0),
                     );
                 });
                 if snap.gyro_tare_active {
@@ -510,15 +524,11 @@ impl TelemetryViewState {
                     .size(14.0)
                     .strong(),
             );
-            let brake_txt = match lang {
-                Lang::Ru => "Тормоз",
-                Lang::En => "Brake",
+            let (speed_txt, brake_txt, max_rpm_txt) = match lang {
+                Lang::Ru => ("км/ч", "Тормоз", "Макс. RPM"),
+                Lang::En => ("km/h", "Brake", "Max RPM"),
             };
-            let max_rpm_txt = match lang {
-                Lang::Ru => "Макс. RPM",
-                Lang::En => "Max RPM",
-            };
-            ui.add(egui::Slider::new(&mut self.sim_speed, 0.0..=360.0).text("km/h"));
+            ui.add(egui::Slider::new(&mut self.sim_speed, 0.0..=360.0).text(speed_txt));
             ui.add(egui::Slider::new(&mut self.sim_max_rpm, 3000.0..=18000.0).text(max_rpm_txt));
             if self.sim_rpm > self.sim_max_rpm {
                 self.sim_rpm = self.sim_max_rpm;

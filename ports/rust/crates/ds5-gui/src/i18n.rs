@@ -217,6 +217,14 @@ pub enum Tr {
     HeroBlockerFixAction,
     HeroOpenAudioTabAction,
     LicensesModalTitle,
+    LicensesModalSubtitle,
+    GameScannerCardTitle,
+    CustomScanDirsLabel,
+    AddScanDirBtn,
+    RemoveScanDirBtn,
+    YieldHidToggle,
+    OpenNexusPageBtn,
+    OpenModPageBtn,
 }
 
 impl Tr {
@@ -412,6 +420,14 @@ impl Tr {
         Self::HeroBlockerFixAction,
         Self::HeroOpenAudioTabAction,
         Self::LicensesModalTitle,
+        Self::LicensesModalSubtitle,
+        Self::GameScannerCardTitle,
+        Self::CustomScanDirsLabel,
+        Self::AddScanDirBtn,
+        Self::RemoveScanDirBtn,
+        Self::YieldHidToggle,
+        Self::OpenNexusPageBtn,
+        Self::OpenModPageBtn,
     ];
 
     pub fn get(self, lang: Lang) -> &'static str {
@@ -832,6 +848,26 @@ impl Tr {
             (Self::LicensesModalTitle, Lang::En) => {
                 "Open Source Licenses & NOTICE (Apache-2.0 / MIT)"
             }
+            (Self::LicensesModalSubtitle, Lang::Ru) => {
+                "Apache-2.0 NOTICE и лицензии сторонних библиотек (офлайн)"
+            }
+            (Self::LicensesModalSubtitle, Lang::En) => {
+                "Apache-2.0 NOTICE & Third-Party OSS Attributions (Offline)"
+            }
+            (Self::GameScannerCardTitle, Lang::Ru) => "Сканер игр и каталоги",
+            (Self::GameScannerCardTitle, Lang::En) => "Game Scanner & Catalogs",
+            (Self::CustomScanDirsLabel, Lang::Ru) => "Свои папки игр:",
+            (Self::CustomScanDirsLabel, Lang::En) => "Custom game folders:",
+            (Self::AddScanDirBtn, Lang::Ru) => "Добавить папку",
+            (Self::AddScanDirBtn, Lang::En) => "Add Folder",
+            (Self::RemoveScanDirBtn, Lang::Ru) => "Убрать",
+            (Self::RemoveScanDirBtn, Lang::En) => "Remove",
+            (Self::YieldHidToggle, Lang::Ru) => "Уступать HID",
+            (Self::YieldHidToggle, Lang::En) => "Yield HID",
+            (Self::OpenNexusPageBtn, Lang::Ru) => "Открыть на NexusMods",
+            (Self::OpenNexusPageBtn, Lang::En) => "Open NexusMods Page",
+            (Self::OpenModPageBtn, Lang::Ru) => "Открыть страницу мода",
+            (Self::OpenModPageBtn, Lang::En) => "Open Mod Page",
         }
     }
 }

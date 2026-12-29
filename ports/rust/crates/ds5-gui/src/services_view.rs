@@ -17,8 +17,8 @@ use ds5_protocol::hardware::decode_board_revision;
 use egui::{RichText, Ui};
 
 use crate::human_error::{
-    ManagedWorker, WorkerPoll, humanize_core_error, humanize_overlay_error,
-    localize_dongle_warning, sanitize_ui_message,
+    ManagedWorker, WorkerPoll, format_dongle_firmware, humanize_core_error,
+    humanize_overlay_error, localize_dongle_warning, sanitize_ui_message,
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{Palette, inner_frame, pill_badge, segment_btn, show_full_width_card};
@@ -91,6 +91,11 @@ fn normalize_dsx_ttl(raw: f64) -> f64 {
 }
 
 impl ServicesViewState {
+    pub(crate) fn clear_status_msgs(&mut self) {
+        self.dsx_status_msg.clear();
+        self.overlay_status_msg.clear();
+    }
+
     pub(crate) fn from_settings(settings: &AppSettings) -> Self {
         let theme = if settings.ui_theme.eq_ignore_ascii_case("light") {
             "light".to_string()
@@ -209,7 +214,10 @@ impl ServicesViewState {
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let port_lbl = ui.label("UDP Port:");
+                    let port_lbl = ui.label(match lang {
+                        Lang::Ru => "UDP-порт:",
+                        Lang::En => "UDP Port:",
+                    });
                     ui.add(egui::DragValue::new(&mut self.dsx_port).range(1024..=65535))
                         .labelled_by(port_lbl.id);
                     if !snap.dsx_running {
@@ -562,11 +570,7 @@ impl ServicesViewState {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(Tr::Ds5DongleTitle.get(lang));
                     if snap.ds5_dongle.detected {
-                        let fw = if snap.ds5_dongle.firmware_version.is_empty() {
-                            "RO".to_string()
-                        } else {
-                            format!("v{}", sanitize_ui_message(&snap.ds5_dongle.firmware_version))
-                        };
+                        let fw = format_dongle_firmware(&snap.ds5_dongle.firmware_version);
                         pill_badge(ui, palette.ok.gamma_multiply(0.18), palette.ok, &fw);
                         if let Some(rssi) = snap.ds5_dongle.rssi_dbm {
                             pill_badge(

@@ -86,6 +86,10 @@ pub(crate) struct AudioViewState {
 }
 
 impl AudioViewState {
+    pub(crate) fn clear_status_msg(&mut self) {
+        self.mic_status_msg.clear();
+    }
+
     fn sync_drafts(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
         let dragging = ctx.dragged_id().is_some();
         if !self.initialized || (!dragging && snap.settings.haptics != self.last_synced_haptics) {
@@ -632,11 +636,20 @@ impl AudioViewState {
                     ui.spinner();
                 }
             });
+            let (hpf_txt, open_txt, close_txt, boost_txt) = match lang {
+                Lang::Ru => (
+                    "ФВЧ (Гц)",
+                    "Порог откр. (дБFS)",
+                    "Порог закр. (дБFS)",
+                    "Усиление (дБ)",
+                ),
+                Lang::En => ("HPF Hz", "Open dBFS", "Close dBFS", "Boost dB"),
+            };
             egui::Grid::new("mic_dsp_grid")
                 .num_columns(2)
                 .spacing([10.0, 4.0])
                 .show(ui, |ui| {
-                    let hpf_lbl = ui.label("HPF Hz");
+                    let hpf_lbl = ui.label(hpf_txt);
                     let r1 = ui
                         .add(egui::Slider::new(
                             &mut self.mic_draft.hpf_cutoff_hz,
@@ -646,7 +659,7 @@ impl AudioViewState {
                     commit_mic |= r1.drag_stopped() || (r1.changed() && !r1.dragged());
                     ui.end_row();
 
-                    let open_lbl = ui.label("Open dBFS");
+                    let open_lbl = ui.label(open_txt);
                     let r2 = ui
                         .add(egui::Slider::new(
                             &mut self.mic_draft.open_threshold_db,
@@ -656,7 +669,7 @@ impl AudioViewState {
                     commit_mic |= r2.drag_stopped() || (r2.changed() && !r2.dragged());
                     ui.end_row();
 
-                    let close_lbl = ui.label("Close dBFS");
+                    let close_lbl = ui.label(close_txt);
                     let r3 = ui
                         .add(egui::Slider::new(
                             &mut self.mic_draft.close_threshold_db,
@@ -666,7 +679,7 @@ impl AudioViewState {
                     commit_mic |= r3.drag_stopped() || (r3.changed() && !r3.dragged());
                     ui.end_row();
 
-                    let boost_lbl = ui.label("Boost dB");
+                    let boost_lbl = ui.label(boost_txt);
                     let r4 = ui
                         .add(egui::Slider::new(&mut self.mic_draft.boost_db, 0.0..=18.0))
                         .labelled_by(boost_lbl.id);
@@ -712,17 +725,28 @@ impl AudioViewState {
             } else {
                 0.0
             };
-            ui.label(
-                RichText::new(format!(
+            let mic_telem_line = match lang {
+                Lang::Ru => format!(
+                    "Mic DSP: Вход {in_db:.1} дБFS | Выход {out_db:.1} дБFS | Гейт {} ({gate_db:.1} дБ) | Пик {peak:.2}",
+                    if snap.mic_dsp_telemetry.gate_open {
+                        "ОТКРЫТ"
+                    } else {
+                        "ЗАКРЫТ"
+                    },
+                ),
+                Lang::En => format!(
                     "Mic DSP: In {in_db:.1} dBFS | Out {out_db:.1} dBFS | Gate {} ({gate_db:.1} dB) | Peak {peak:.2}",
                     if snap.mic_dsp_telemetry.gate_open {
                         "OPEN"
                     } else {
                         "CLOSED"
                     },
-                ))
-                .color(palette.text_muted)
-                .size(10.5),
+                ),
+            };
+            ui.label(
+                RichText::new(mic_telem_line)
+                    .color(palette.text_muted)
+                    .size(10.5),
             );
             if !self.mic_status_msg.is_empty() {
                 ui.add(

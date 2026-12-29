@@ -1,21 +1,25 @@
 //! Centralized human-readable localized error & status formatting, Zero-PII scrubbing (`SEC-011`),
 //! severity-typed toast banners (`QW-UI-05`), and RAII-joined background workers (`CONCURRENCY-012`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ds5_audio::{HapticsConfig, HapticsMode};
 use ds5_core::{
-    AppSettings, CoreError, EngineCommand, EngineHandle, EngineSnapshot, HealthGrade,
-    PlaygroundOutcome, PrioritySource,
+    AppSettings, CoreError, DynamicLightbarMode, EngineCommand, EngineHandle, EngineSnapshot,
+    HealthGrade, PlaygroundOutcome, PrioritySource,
 };
 use ds5_doctor::{CheckStatus, DoctorActionId};
-use ds5_mods::{ModOpErrorCode, ModsError};
+use ds5_mods::{ModCatalogEntry, ModOpErrorCode, ModsError, resolve_mod_page_url};
 use ds5_overlay::OverlayError;
+use ds5_protocol::recipes::DecodedRecipe;
 use ds5_safety::pii::scrub_pii;
 use ds5_transport::ConnectionMode;
+use serde_json::{Map, Value};
 
 use crate::i18n::Lang;
 
@@ -100,6 +104,299 @@ pub fn sanitize_ui_message(raw: &str) -> String {
         out.push(ch);
     }
     out.trim().to_string()
+}
+
+fn is_clean_dotted_version(s: &str) -> bool {
+    let body = s.strip_prefix(['v', 'V']).unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    let (numeric_part, suffix_opt) = match body.split_once('-') {
+        Some((num, suf)) => (num, Some(suf)),
+        None => (body, None),
+    };
+    let segs: Vec<&str> = numeric_part.split('.').collect();
+    if !(2..=4).contains(&segs.len()) {
+        return false;
+    }
+    if !segs
+        .iter()
+        .all(|seg| !seg.is_empty() && seg.len() <= 8 && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some(suf) = suffix_opt
+        && (suf.is_empty()
+            || !suf
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return false;
+    }
+    true
+}
+
+/// Sanitizes a catalog/manifest version string without letting IPv4 PII redaction mangle
+/// 4-part dotted numeric versions like `"1.4.5.2"` into `"<ip>"` (`SEC-011`).
+pub fn sanitize_version_label(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let trimmed = clean.trim();
+    if is_clean_dotted_version(trimmed) {
+        trimmed.to_string()
+    } else {
+        sanitize_ui_message(trimmed)
+    }
+}
+
+/// Normalizes a DS5Dongle firmware version string to a single leading `"v"` (`"v0.8.0"`, never `"vv0.8.0"`).
+pub fn format_dongle_firmware(raw_version: &str) -> String {
+    let clean = sanitize_version_label(raw_version);
+    let trimmed = clean.trim_start_matches(['v', 'V']).trim();
+    if trimmed.is_empty() {
+        "RO".to_string()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+/// Resolves and strictly validates an external HTTPS mod page URL (`github.com` / `nexusmods.com`)
+/// before passing it to the OS browser launcher.
+pub fn validated_mod_page_url(entry: &ModCatalogEntry) -> Option<String> {
+    let url = resolve_mod_page_url(entry)?;
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || !trimmed.starts_with("https://")
+        || trimmed.contains('\\')
+        || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host_lc = authority.to_ascii_lowercase();
+    if matches!(
+        host_lc.as_str(),
+        "www.nexusmods.com" | "nexusmods.com" | "github.com"
+    ) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Builds a full DSB1 / DSB2 `DecodedRecipe` from the live `EngineSnapshot` including active
+/// profile LED/audio flags (`player_leds`, `mute_led`, `preserve_audio_haptics`, mixer extras)
+/// and DSB2 `v2_overrides` (`lm`, `td`, `rt`, `hd`) whenever active.
+pub fn build_full_recipe_from_snapshot(snap: &EngineSnapshot) -> DecodedRecipe {
+    let active_prof = snap
+        .profiles
+        .iter()
+        .find(|p| p.id == snap.selected_profile_id);
+
+    let raw_name = active_prof
+        .map(|p| p.name.as_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(&snap.selected_profile_id);
+    let clean_name: String = raw_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let name = if clean_name.trim().is_empty() {
+        "Shared Recipe".to_string()
+    } else {
+        clean_name
+    };
+    let description: String = active_prof
+        .map(|p| p.description.as_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+
+    let mut extras = BTreeMap::new();
+    let (player_leds, mute_led, preserve_audio_haptics) = if let Some(prof) = active_prof {
+        if let Some(v) = prof.speaker_volume {
+            extras.insert("speaker_volume".into(), i64::from(v));
+        }
+        if let Some(v) = prof.headphone_volume {
+            extras.insert("headphone_volume".into(), i64::from(v.min(127)));
+        }
+        if let Some(v) = prof.mic_volume {
+            extras.insert("mic_volume".into(), i64::from(v.min(64)));
+        }
+        if let Some(v) = prof.audio_control {
+            extras.insert("audio_control".into(), i64::from(v));
+        }
+        if let Some(v) = prof.audio_control2 {
+            extras.insert("audio_control2".into(), i64::from(v));
+        }
+        if let Some(v) = prof.led_brightness {
+            extras.insert("led_brightness".into(), i64::from(v.min(2)));
+        }
+        if let Some(v) = prof.motor_power_reduction {
+            extras.insert("motor_power_reduction".into(), i64::from(v));
+        }
+        (
+            prof.player_leds.min(0x1F),
+            prof.mute_led.min(2),
+            prof.preserve_audio_haptics,
+        )
+    } else {
+        (0x04, 0, true)
+    };
+
+    let mut v2_overrides = BTreeMap::new();
+
+    if snap.led_mode != DynamicLightbarMode::Static {
+        let lm = match snap.led_mode {
+            DynamicLightbarMode::Static => "static",
+            DynamicLightbarMode::Battery => "battery",
+            DynamicLightbarMode::AudioPulse => "audio_pulse",
+            DynamicLightbarMode::TriggerHeat => "trigger_heat",
+            DynamicLightbarMode::Rainbow => "rainbow",
+        };
+        v2_overrides.insert("lm".into(), Value::String(lm.into()));
+    }
+
+    if snap.detents_config.enabled {
+        let mut td = Map::new();
+        td.insert("en".into(), Value::Bool(true));
+        let mut valid_stops: Vec<u8> = Vec::new();
+        for &stop in &snap.detents_config.stops {
+            if (16..=245).contains(&stop)
+                && valid_stops
+                    .last()
+                    .is_none_or(|&prev| stop >= prev.saturating_add(12))
+            {
+                valid_stops.push(stop);
+                if valid_stops.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if !valid_stops.is_empty() {
+            td.insert(
+                "dp".into(),
+                Value::Array(valid_stops.into_iter().map(Value::from).collect()),
+            );
+        }
+        if snap.detents_config.intensity.is_finite() {
+            let st = f64::from(snap.detents_config.intensity).clamp(0.05, 1.0);
+            td.insert("st".into(), Value::from(st));
+        }
+        v2_overrides.insert("td".into(), Value::Object(td));
+    }
+
+    if snap.reactive_config.enabled {
+        let mut rt = Map::new();
+        rt.insert("en".into(), Value::Bool(true));
+        rt.insert(
+            "lt".into(),
+            Value::from(snap.reactive_config.ads_l2_threshold.clamp(20, 250)),
+        );
+        rt.insert(
+            "dm".into(),
+            Value::String(
+                if snap.reactive_config.r2_hip_strength == 0 {
+                    "off"
+                } else {
+                    "inherit"
+                }
+                .into(),
+            ),
+        );
+        if snap.reactive_config.min_bt_interval_s.is_finite() {
+            rt.insert(
+                "iv".into(),
+                Value::from(snap.reactive_config.min_bt_interval_s.clamp(0.10, 2.0)),
+            );
+        }
+        v2_overrides.insert("rt".into(), Value::Object(rt));
+    }
+
+    let def_h = HapticsConfig::default();
+    let cur_h = &snap.settings.haptics;
+    let mut hd = Map::new();
+    if cur_h.crossover_hz.is_finite() && (cur_h.crossover_hz - def_h.crossover_hz).abs() > 1e-3 {
+        hd.insert("ch".into(), Value::from(cur_h.crossover_hz.clamp(40.0, 500.0)));
+    }
+    if cur_h.haptics_gain.is_finite() && (cur_h.haptics_gain - def_h.haptics_gain).abs() > 1e-3 {
+        hd.insert("hg".into(), Value::from(cur_h.haptics_gain.clamp(0.0, 4.0)));
+    }
+    if cur_h.speaker_passthrough_gain.is_finite()
+        && (cur_h.speaker_passthrough_gain - def_h.speaker_passthrough_gain).abs() > 1e-3
+    {
+        hd.insert(
+            "sp".into(),
+            Value::from(cur_h.speaker_passthrough_gain.clamp(0.0, 16.0)),
+        );
+    }
+    if cur_h.rumble_vcm_gain.is_finite()
+        && (cur_h.rumble_vcm_gain - def_h.rumble_vcm_gain).abs() > 1e-3
+    {
+        hd.insert(
+            "rv".into(),
+            Value::from(cur_h.rumble_vcm_gain.clamp(0.0, 16.0)),
+        );
+    }
+    if cur_h.audio_to_haptics_enabled != def_h.audio_to_haptics_enabled {
+        hd.insert("ae".into(), Value::Bool(cur_h.audio_to_haptics_enabled));
+    }
+    if cur_h.rumble_to_vcm_enabled != def_h.rumble_to_vcm_enabled {
+        hd.insert("re".into(), Value::Bool(cur_h.rumble_to_vcm_enabled));
+    }
+    if cur_h.haptics_mode != def_h.haptics_mode {
+        let hm = match cur_h.haptics_mode {
+            HapticsMode::Standard => "standard",
+            HapticsMode::TransientCenterDuck => "transient_center_duck",
+        };
+        hd.insert("hm".into(), Value::String(hm.into()));
+    }
+    if cur_h.center_duck_strength.is_finite()
+        && (cur_h.center_duck_strength - def_h.center_duck_strength).abs() > 1e-3
+    {
+        hd.insert(
+            "cd".into(),
+            Value::from(cur_h.center_duck_strength.clamp(0.0, 1.0)),
+        );
+    }
+    if cur_h.transient_boost.is_finite()
+        && (cur_h.transient_boost - def_h.transient_boost).abs() > 1e-3
+    {
+        hd.insert(
+            "tb".into(),
+            Value::from(cur_h.transient_boost.clamp(0.0, 2.0)),
+        );
+    }
+    if !hd.is_empty() {
+        v2_overrides.insert("hd".into(), Value::Object(hd));
+    }
+
+    let schema_version = if v2_overrides.is_empty() { 1 } else { 2 };
+    DecodedRecipe {
+        name,
+        description,
+        left_trigger: snap.left_trigger.clone(),
+        right_trigger: snap.right_trigger.clone(),
+        lightbar_rgb: snap.lightbar_rgb,
+        player_leds,
+        mute_led,
+        preserve_audio_haptics,
+        extras,
+        v2_overrides,
+        schema_version,
+    }
 }
 
 pub fn humanize_core_error(lang: Lang, err: &CoreError) -> String {

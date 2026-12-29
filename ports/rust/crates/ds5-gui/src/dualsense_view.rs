@@ -8,6 +8,7 @@ use ds5_transport::JitterSnapshot;
 use egui::epaint::{CubicBezierShape, PathShape};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
+use crate::i18n::Lang;
 use crate::theme::Palette;
 
 fn snap_px(v: f32, ppp: f32) -> f32 {
@@ -80,16 +81,29 @@ pub(crate) fn draw_dashed_polyline(
     }
 }
 
+pub(crate) struct DualSenseWidgetSpec<'a> {
+    pub(crate) lang: Lang,
+    pub(crate) input: &'a InputState,
+    pub(crate) lightbar_rgb: [u8; 3],
+    pub(crate) jitter: &'a JitterSnapshot,
+    pub(crate) connected: bool,
+    pub(crate) compact_height: f32,
+}
+
 /// Renders the smooth curved two-tone DualSense vector silhouette with live controls & AccessKit UIA.
 pub(crate) fn draw_dualsense_widget(
     ui: &mut egui::Ui,
     palette: &Palette,
-    input: &InputState,
-    lightbar_rgb: [u8; 3],
-    jitter: &JitterSnapshot,
-    connected: bool,
-    compact_height: f32,
+    spec: DualSenseWidgetSpec<'_>,
 ) {
+    let DualSenseWidgetSpec {
+        lang,
+        input,
+        lightbar_rgb,
+        jitter,
+        connected,
+        compact_height,
+    } = spec;
     let bat_txt = if connected {
         format!("{}%", input.battery_percent)
     } else {
@@ -388,20 +402,24 @@ pub(crate) fn draw_dualsense_widget(
         );
     }
 
-    // Compact bottom telemetry caption
+    // Compact bottom telemetry caption (fully localized RU/EN)
     let hz = if jitter.polling_hz.is_finite() {
         jitter.polling_hz
     } else {
         0.0
     };
     let telem = if jitter.sample_count > 0 {
-        format!("{hz:.0} Hz · p99 {} us · Bat {bat_txt}", jitter.p99_us)
+        match lang {
+            Lang::Ru => format!("{hz:.0} Гц · p99 {} мкс · Заряд {bat_txt}", jitter.p99_us),
+            Lang::En => format!("{hz:.0} Hz · p99 {} us · Bat {bat_txt}", jitter.p99_us),
+        }
     } else {
-        format!(
-            "L2: {}% · R2: {}% · Bat: {bat_txt}",
-            (f32::from(input.l2) / 2.55).round() as u8,
-            (f32::from(input.r2) / 2.55).round() as u8,
-        )
+        let l2_p = (f32::from(input.l2) / 2.55).round() as u8;
+        let r2_p = (f32::from(input.r2) / 2.55).round() as u8;
+        match lang {
+            Lang::Ru => format!("L2: {l2_p}% · R2: {r2_p}% · Заряд: {bat_txt}"),
+            Lang::En => format!("L2: {l2_p}% · R2: {r2_p}% · Bat: {bat_txt}"),
+        }
     };
     p.text(
         Pos2::new(rect.center().x, rect.bottom() - 10.0),

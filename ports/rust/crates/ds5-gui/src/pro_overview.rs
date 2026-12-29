@@ -14,10 +14,10 @@ use ds5_protocol::reports::OutputCommand;
 use ds5_transport::{ConnectionMode, SimulatedInputPatch};
 use egui::{RichText, Ui};
 
-use crate::dualsense_view::{draw_dualsense_widget, draw_gyro_tilt_horizon};
+use crate::dualsense_view::{DualSenseWidgetSpec, draw_dualsense_widget, draw_gyro_tilt_horizon};
 use crate::human_error::{
-    ToastBanner, dispatch_settings_preserving_safety, localize_dongle_warning,
-    localize_priority_source, sanitize_ui_message,
+    ToastBanner, dispatch_settings_preserving_safety, format_dongle_firmware,
+    localize_dongle_warning, localize_priority_source, sanitize_ui_message,
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{Palette, inner_frame, pill_badge, segment_btn, show_full_width_card};
@@ -155,11 +155,14 @@ impl ProOverviewState {
             draw_dualsense_widget(
                 ui,
                 palette,
-                &snap.input,
-                snap.lightbar_rgb,
-                &snap.jitter,
-                snap.connected,
-                215.0,
+                DualSenseWidgetSpec {
+                    lang,
+                    input: &snap.input,
+                    lightbar_rgb: snap.lightbar_rgb,
+                    jitter: &snap.jitter,
+                    connected: snap.connected,
+                    compact_height: 215.0,
+                },
             );
 
             ui.add_space(6.0);
@@ -208,11 +211,7 @@ impl ProOverviewState {
                 inner_frame(palette).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     if snap.ds5_dongle.detected {
-                        let fw = if snap.ds5_dongle.firmware_version.is_empty() {
-                            "RO".to_string()
-                        } else {
-                            format!("v{}", sanitize_ui_message(&snap.ds5_dongle.firmware_version))
-                        };
+                        let fw = format_dongle_firmware(&snap.ds5_dongle.firmware_version);
                         let rssi_str = snap
                             .ds5_dongle
                             .rssi_dbm
@@ -459,15 +458,33 @@ impl ProOverviewState {
                 Lang::En => ("Spk", "HP", "Mic"),
             };
             let mut commit_audio = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().slider_width = 68.0;
-                let r1 = ui.add(egui::Slider::new(&mut self.spk_draft, 0..=255).text(spk_lbl));
-                commit_audio |= r1.drag_stopped() || (r1.changed() && !r1.dragged());
-                let r2 = ui.add(egui::Slider::new(&mut self.hp_draft, 0..=127).text(hp_lbl));
-                commit_audio |= r2.drag_stopped() || (r2.changed() && !r2.dragged());
-                let r3 = ui.add(egui::Slider::new(&mut self.mic_draft, 0..=64).text(mic_lbl));
-                commit_audio |= r3.drag_stopped() || (r3.changed() && !r3.dragged());
-            });
+            let deck_slider_w = (ui.available_width() - 165.0).clamp(90.0, 210.0);
+            egui::Grid::new("hardware_deck_audio_grid")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = deck_slider_w;
+                    let l1 = ui.label(spk_lbl);
+                    let r1 = ui
+                        .add(egui::Slider::new(&mut self.spk_draft, 0..=255))
+                        .labelled_by(l1.id);
+                    commit_audio |= r1.drag_stopped() || (r1.changed() && !r1.dragged());
+                    ui.end_row();
+
+                    let l2 = ui.label(hp_lbl);
+                    let r2 = ui
+                        .add(egui::Slider::new(&mut self.hp_draft, 0..=127))
+                        .labelled_by(l2.id);
+                    commit_audio |= r2.drag_stopped() || (r2.changed() && !r2.dragged());
+                    ui.end_row();
+
+                    let l3 = ui.label(mic_lbl);
+                    let r3 = ui
+                        .add(egui::Slider::new(&mut self.mic_draft, 0..=64))
+                        .labelled_by(l3.id);
+                    commit_audio |= r3.drag_stopped() || (r3.changed() && !r3.dragged());
+                    ui.end_row();
+                });
             if commit_audio {
                 self.last_synced_audio = (self.spk_draft, self.hp_draft, self.mic_draft);
                 let _ = engine.send(EngineCommand::SetControllerAudio {
@@ -528,16 +545,49 @@ impl ProOverviewState {
                 self.mock_l2 = snap.input.l2;
                 self.mock_r2 = snap.input.r2;
                 let mut changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().slider_width = 72.0;
-                    ui.label(Tr::DemoModeBadge.get(lang));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.mock_l2, 0..=255).text("L2"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.mock_r2, 0..=255).text("R2"))
-                        .changed();
-                });
+                ui.label(RichText::new(Tr::DemoModeBadge.get(lang)).strong().size(11.5));
+                if ui.available_width() >= 280.0 {
+                    ui.columns(2, |cols| {
+                        let w0 = (cols[0].available_width() - 68.0).clamp(80.0, 180.0);
+                        cols[0].horizontal(|ui| {
+                            ui.spacing_mut().slider_width = w0;
+                            let l2_lbl = ui.label("L2");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.mock_l2, 0..=255))
+                                .labelled_by(l2_lbl.id)
+                                .changed();
+                        });
+                        let w1 = (cols[1].available_width() - 68.0).clamp(80.0, 180.0);
+                        cols[1].horizontal(|ui| {
+                            ui.spacing_mut().slider_width = w1;
+                            let r2_lbl = ui.label("R2");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.mock_r2, 0..=255))
+                                .labelled_by(r2_lbl.id)
+                                .changed();
+                        });
+                    });
+                } else {
+                    let w = (ui.available_width() - 80.0).clamp(80.0, 180.0);
+                    egui::Grid::new("overview_mock_sliders_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().slider_width = w;
+                            let l2_lbl = ui.label("L2");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.mock_l2, 0..=255))
+                                .labelled_by(l2_lbl.id)
+                                .changed();
+                            ui.end_row();
+                            let r2_lbl = ui.label("R2");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.mock_r2, 0..=255))
+                                .labelled_by(r2_lbl.id)
+                                .changed();
+                            ui.end_row();
+                        });
+                }
                 if changed {
                     let _ = engine.send(EngineCommand::SimulateMockInput {
                         patch: SimulatedInputPatch {

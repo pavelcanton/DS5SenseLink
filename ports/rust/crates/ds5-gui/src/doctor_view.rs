@@ -49,6 +49,10 @@ fn check_severity_rank(status: CheckStatus) -> u8 {
 }
 
 impl DoctorViewState {
+    pub(crate) fn clear_status_msg(&mut self) {
+        self.last_action_msg.clear();
+    }
+
     pub(crate) fn new(data_dir_override: Option<PathBuf>) -> Self {
         Self {
             data_dir_override,

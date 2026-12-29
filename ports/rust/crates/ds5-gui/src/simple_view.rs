@@ -18,15 +18,16 @@ use ds5_doctor::{
     CheckStatus, DiagnosticOptions, RuntimeDiagnosticContext, Win32ProcessWindowProbe,
     run_diagnostics_with_runtime,
 };
-use ds5_protocol::recipes::{DecodedRecipe, MAX_RECIPE_CHARS, encode_recipe};
+use ds5_protocol::recipes::{MAX_RECIPE_CHARS, encode_recipe};
 use ds5_transport::{ConnectionMode, SimulatedInputPatch};
 use egui::{CornerRadius, Key, Modifiers, ProgressBar, RichText, Stroke, Ui};
 
-use crate::dualsense_view::{draw_dualsense_widget, draw_preset_sparkline};
+use crate::dualsense_view::{DualSenseWidgetSpec, draw_dualsense_widget, draw_preset_sparkline};
 use crate::human_error::{
-    ManagedWorker, ToastBanner, WorkerPoll, dispatch_settings_preserving_safety,
-    format_panic_reset_result, format_playground_outcome, humanize_core_error,
-    localize_dongle_warning, lookup_steam_app_id_for_game, sanitize_ui_message,
+    ManagedWorker, ToastBanner, WorkerPoll, build_full_recipe_from_snapshot,
+    dispatch_settings_preserving_safety, format_dongle_firmware, format_panic_reset_result,
+    format_playground_outcome, humanize_core_error, localize_dongle_warning,
+    lookup_steam_app_id_for_game, sanitize_ui_message,
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{
@@ -453,15 +454,22 @@ impl SimpleViewState {
             draw_dualsense_widget(
                 ui,
                 palette,
-                &snap.input,
-                snap.lightbar_rgb,
-                &snap.jitter,
-                snap.connected,
-                205.0,
+                DualSenseWidgetSpec {
+                    lang,
+                    input: &snap.input,
+                    lightbar_rgb: snap.lightbar_rgb,
+                    jitter: &snap.jitter,
+                    connected: snap.connected,
+                    compact_height: 205.0,
+                },
             );
             ui.add_space(6.0);
 
             // Side-by-side L2 / R2 live progress gauges with explicit AccessKit labels (QW-UI-03)
+            let (l2_gauge_lbl, r2_gauge_lbl) = match lang {
+                Lang::Ru => ("L2 (сплошная)", "R2 (пунктир)"),
+                Lang::En => ("L2 (Solid)", "R2 (Dashed)"),
+            };
             ui.columns(2, |c| {
                 let l2_pct = f32::from(snap.input.l2) / 255.0;
                 let l2_num = (l2_pct * 100.0).round() as u8;
@@ -470,7 +478,7 @@ impl SimpleViewState {
                 show_full_width_inner(&mut c[0], palette, |ui| {
                     let lbl_id = ui
                         .horizontal(|ui| {
-                            let l = ui.label(RichText::new("L2 (Solid)").strong().size(11.5));
+                            let l = ui.label(RichText::new(l2_gauge_lbl).strong().size(11.5));
                             ui.label(RichText::new(format!("{l2_num}%")).monospace().size(11.5));
                             l.id
                         })
@@ -493,7 +501,7 @@ impl SimpleViewState {
                 show_full_width_inner(&mut c[1], palette, |ui| {
                     let lbl_id = ui
                         .horizontal(|ui| {
-                            let r = ui.label(RichText::new("R2 (Dashed)").strong().size(11.5));
+                            let r = ui.label(RichText::new(r2_gauge_lbl).strong().size(11.5));
                             ui.label(RichText::new(format!("{r2_num}%")).monospace().size(11.5));
                             r.id
                         })
@@ -550,24 +558,74 @@ impl SimpleViewState {
                         let mut changed = false;
                         let mut l2_val = snap.input.l2;
                         let mut r2_val = snap.input.r2;
-                        ui.horizontal_wrapped(|ui| {
-                            let l2_lbl = ui.label("L2");
-                            if ui
-                                .add(egui::Slider::new(&mut l2_val, 0..=255).show_value(false))
-                                .labelled_by(l2_lbl.id)
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            let r2_lbl = ui.label("R2");
-                            if ui
-                                .add(egui::Slider::new(&mut r2_val, 0..=255).show_value(false))
-                                .labelled_by(r2_lbl.id)
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
+                        ui.add_space(4.0);
+                        if ui.available_width() >= 280.0 {
+                            ui.columns(2, |cols| {
+                                let track_w = (cols[0].available_width() - 36.0).clamp(90.0, 220.0);
+                                cols[0].horizontal(|ui| {
+                                    ui.spacing_mut().slider_width = track_w;
+                                    let l2_lbl = ui.label(RichText::new("L2").strong());
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut l2_val, 0..=255)
+                                                .show_value(false),
+                                        )
+                                        .labelled_by(l2_lbl.id)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                                let r_track_w =
+                                    (cols[1].available_width() - 36.0).clamp(90.0, 220.0);
+                                cols[1].horizontal(|ui| {
+                                    ui.spacing_mut().slider_width = r_track_w;
+                                    let r2_lbl = ui.label(RichText::new("R2").strong());
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut r2_val, 0..=255)
+                                                .show_value(false),
+                                        )
+                                        .labelled_by(r2_lbl.id)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                            });
+                        } else {
+                            let track_w = (ui.available_width() - 40.0).clamp(90.0, 220.0);
+                            egui::Grid::new("simple_demo_sliders_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().slider_width = track_w;
+                                    let l2_lbl = ui.label(RichText::new("L2").strong());
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut l2_val, 0..=255)
+                                                .show_value(false),
+                                        )
+                                        .labelled_by(l2_lbl.id)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+                                    let r2_lbl = ui.label(RichText::new("R2").strong());
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut r2_val, 0..=255)
+                                                .show_value(false),
+                                        )
+                                        .labelled_by(r2_lbl.id)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+                                });
+                        }
                         self.demo_l2 = l2_val;
                         self.demo_r2 = r2_val;
                         if changed {
@@ -586,11 +644,7 @@ impl SimpleViewState {
             // QW-FEAT-04: Read-only DS5Dongle firmware, RSSI & localized conflict warnings
             ui.add_space(6.0);
             let dongle_txt = if snap.ds5_dongle.detected {
-                let fw = if snap.ds5_dongle.firmware_version.is_empty() {
-                    "RO".to_string()
-                } else {
-                    format!("v{}", sanitize_ui_message(&snap.ds5_dongle.firmware_version))
-                };
+                let fw = format_dongle_firmware(&snap.ds5_dongle.firmware_version);
                 match snap.ds5_dongle.rssi_dbm {
                     Some(rssi) => format!("DS5Dongle: {fw} ({rssi} dBm RO)"),
                     None => format!("DS5Dongle: {fw} (RO)"),
@@ -686,11 +740,18 @@ impl SimpleViewState {
                         .strong()
                         .color(palette.text_primary),
                 );
+                let preset_pill = match snap.easy_mode.preset {
+                    EasyPresetId::Auto => Tr::PresetAuto.get(lang),
+                    EasyPresetId::Fps => Tr::PresetFps.get(lang),
+                    EasyPresetId::Race => Tr::PresetRace.get(lang),
+                    EasyPresetId::Story => Tr::PresetStory.get(lang),
+                    EasyPresetId::Eco => Tr::PresetEco.get(lang),
+                };
                 pill_badge(
                     ui,
                     palette.accent_blue.gamma_multiply(0.18),
                     palette.accent_cyan,
-                    &snap.easy_mode.preset.as_str().to_uppercase(),
+                    preset_pill,
                 );
             });
             ui.add_space(4.0);
@@ -951,13 +1012,7 @@ impl SimpleViewState {
             let share_lbl = ui.horizontal_wrapped(|ui| {
                 let l = ui.label(RichText::new(Tr::ShareRecipeTitle.get(lang)).size(11.5));
                 if ui.small_button(Tr::CopyRecipeCode.get(lang)).clicked() {
-                    let rec = DecodedRecipe {
-                        name: snap.selected_profile_id.clone(),
-                        left_trigger: snap.left_trigger.clone(),
-                        right_trigger: snap.right_trigger.clone(),
-                        lightbar_rgb: snap.lightbar_rgb,
-                        ..DecodedRecipe::default()
-                    };
+                    let rec = build_full_recipe_from_snapshot(snap);
                     if let Ok(code) = encode_recipe(&rec) {
                         ui.ctx().copy_text(code.clone());
                         out.toast = Some(ToastBanner::success(match lang {
