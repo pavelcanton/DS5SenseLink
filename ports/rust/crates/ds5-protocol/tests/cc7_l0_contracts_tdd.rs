@@ -641,7 +641,18 @@ fn tdd_bug_032_mods_catalog_companion_and_nexus_manual_exec_and_null_api_url() -
                 api_url.is_none(),
                 "BUG-032: nexusmods entry `{id}` must set release_api_url: null, found {api_url:?}"
             );
+        } else {
+            let pin = entry["pinned_sha256"].as_str().unwrap_or("");
+            assert!(
+                pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+                "BUG-032: non-nexusmods entry `{id}` must have 64-hex pinned_sha256, found `{pin}`"
+            );
         }
+        let version = entry["version"].as_str().unwrap_or("");
+        assert!(
+            !version.eq_ignore_ascii_case("latest"),
+            "BUG-032: entry `{id}` must not use floating version `latest`"
+        );
         if bridge_mode.eq_ignore_ascii_case("companion") && games_empty {
             assert!(
                 requires_manual,
@@ -653,12 +664,38 @@ fn tdd_bug_032_mods_catalog_companion_and_nexus_manual_exec_and_null_api_url() -
                 !u.contains("api.nexusmods.com"),
                 "BUG-032: non-allowlisted api.nexusmods.com URL embedded in `{id}`: {u}"
             );
+            assert!(
+                !u.to_ascii_lowercase().contains("/releases/latest"),
+                "BUG-032: entry `{id}` must not use floating /releases/latest URL: {u}"
+            );
+        }
+        if !requires_manual {
+            let pin = entry["pinned_sha256"].as_str().unwrap_or("");
+            assert!(
+                pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+                "BUG-032: auto-downloadable entry `{id}` must have 64-hex pinned_sha256"
+            );
         }
     }
 
+    let pinned_count = entries
+        .iter()
+        .filter(|e| {
+            e["pinned_sha256"]
+                .as_str()
+                .is_some_and(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .count();
+    assert_eq!(
+        pinned_count, 22,
+        "expected 22/25 SHA-256 pinned entries synced from v0.8.4, got {pinned_count}"
+    );
+
     for required_manual_id in [
+        "osyka_inputnext",
         "sundaymoments_ds5_bridge",
         "wujekfoliarz_dualsensey",
+        "tpetsas_dualsensitive",
         "nexus_rdr2_ps_icons",
         "nexus_cp2077_4156",
         "nexus_skyrim_dsx",
@@ -670,6 +707,23 @@ fn tdd_bug_032_mods_catalog_companion_and_nexus_manual_exec_and_null_api_url() -
             item["requires_manual_exec"].as_bool(),
             Some(true),
             "BUG-032: `{required_manual_id}` must have requires_manual_exec == true"
+        );
+    }
+
+    for auto_loader_id in ["lemonui", "ultimate_asi_loader"] {
+        let item = by_id
+            .get(auto_loader_id)
+            .ok_or_else(|| format!("missing catalog entry {auto_loader_id}"))?;
+        assert_eq!(
+            item["requires_manual_exec"].as_bool(),
+            Some(false),
+            "pinned mod loader `{auto_loader_id}` must allow Mod Hub auto-download"
+        );
+        let pin = item["pinned_sha256"].as_str().unwrap_or("");
+        assert_eq!(
+            pin.len(),
+            64,
+            "pinned mod loader `{auto_loader_id}` must carry 64-hex pinned_sha256"
         );
     }
     Ok(())

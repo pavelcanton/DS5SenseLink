@@ -36,7 +36,7 @@ use ds5_mods::{
     CatalogGame, CatalogManager, DEFAULT_DSX_UDP_PORT, SafeRustlsFetcher,
     sync_catalogs_from_github,
 };
-use ds5_overlay::OverlayServerHandle;
+use ds5_overlay::{DEFAULT_OVERLAY_PORT, OverlayServerHandle, build_overlay_url};
 use ds5_protocol::reports::OutputCommand;
 use ds5_protocol::triggers::{TriggerSide, trigger_preset, trigger_preset_names};
 use ds5_safety::net::{validate_loopback_host, validate_port};
@@ -1158,16 +1158,36 @@ pub fn run_ctl(params: CtlInvokeParams) -> Result<(), CliError> {
                 lang,
                 show,
                 show_exe,
-            } => IpcRequest {
-                op: "overlay_url".into(),
-                args: json!({
-                    "theme": theme,
-                    "layout": layout,
-                    "lang": lang,
-                    "show": show,
-                    "show_exe": show_exe,
-                }),
-            },
+            } => {
+                let show_vec: Option<Vec<String>> = show.as_ref().map(|s| {
+                    s.split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                });
+                let show_refs: Option<Vec<&str>> = show_vec
+                    .as_ref()
+                    .map(|v| v.iter().map(String::as_str).collect());
+                build_overlay_url(
+                    DEFAULT_OVERLAY_PORT,
+                    &theme,
+                    &layout,
+                    &lang,
+                    show_refs.as_deref(),
+                    show_exe,
+                )
+                .map_err(|e| CliError::invalid_arg(e.to_string()))?;
+                IpcRequest {
+                    op: "overlay_url".into(),
+                    args: json!({
+                        "theme": theme,
+                        "layout": layout,
+                        "lang": lang,
+                        "show": show,
+                        "show_exe": show_exe,
+                    }),
+                }
+            }
             CtlAction::Overlay { sub } => match sub {
                 OverlayCtl::On { overlay_port } => {
                     if let Some(op) = overlay_port {

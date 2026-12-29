@@ -24,6 +24,8 @@ use crate::error::{CoreError, is_disallowed_text_char, sanitize_profile_id};
 
 pub const CONFIG_BACKUP_KIND: &str = "dualsense_bridge_config_backup";
 pub const MAX_CONFIG_BYTES: usize = 512 * 1024;
+pub const MAX_LEGACY_SCAN_DIRS_BYTES: usize = 64 * 1024;
+pub const MAX_CUSTOM_SCAN_DIRS: usize = 64;
 pub const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BACKUP_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CONFIG_JSON_DEPTH: usize = 16;
@@ -445,7 +447,7 @@ impl AppSettings {
                 ));
             }
         }
-        if self.custom_scan_dirs.len() > 64 {
+        if self.custom_scan_dirs.len() > MAX_CUSTOM_SCAN_DIRS {
             return Err(CoreError::InvalidInput(
                 "custom_scan_dirs exceeds 64 directory limit".into(),
             ));
@@ -1497,4 +1499,66 @@ pub(crate) fn try_quarantine_corrupt_file(path: &Path) -> bool {
 /// Quarantine a corrupt JSON file atomically without clobbering prior backups (`CONCURRENCY-022`).
 pub fn quarantine_corrupt_file(path: &Path) {
     let _ = try_quarantine_corrupt_file(path);
+}
+
+/// Auto-imports legacy Python v0.8.3 `<data_dir>/catalogs/user_scan_dirs.json` into
+/// `settings.custom_scan_dirs` when `settings.custom_scan_dirs` is empty.
+///
+/// Refuses symlinks/reparse points and files exceeding `MAX_LEGACY_SCAN_DIRS_BYTES` (64 KiB),
+/// strips whitespace, validates every entry via `validate_safe_game_dir` (rejecting UNC/device/
+/// relative/control-char paths), deduplicates case-insensitively, and caps at `MAX_CUSTOM_SCAN_DIRS`.
+/// Returns `true` if one or more legacy directories were imported.
+pub fn import_legacy_user_scan_dirs(data_dir: &Path, settings: &mut AppSettings) -> bool {
+    if !settings.custom_scan_dirs.is_empty() {
+        return false;
+    }
+    let legacy_path = data_dir.join("catalogs").join("user_scan_dirs.json");
+    let BoundedReadOutcome::Text(raw_json) =
+        read_bounded_json_classified(&legacy_path, MAX_LEGACY_SCAN_DIRS_BYTES)
+    else {
+        return false;
+    };
+    if check_raw_json_depth(&raw_json, MAX_CONFIG_JSON_DEPTH).is_err() {
+        return false;
+    }
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw_json) else {
+        return false;
+    };
+
+    let mut imported: Vec<String> = Vec::new();
+    let mut seen_norm: Vec<String> = Vec::new();
+    for item in items {
+        if imported.len() >= MAX_CUSTOM_SCAN_DIRS {
+            break;
+        }
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with(r"\\")
+            || trimmed.starts_with("//")
+            || trimmed.chars().any(is_disallowed_text_char)
+        {
+            continue;
+        }
+        if validate_safe_game_dir(Path::new(trimmed)).is_err() {
+            continue;
+        }
+        let norm_key = trimmed
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if seen_norm.iter().any(|existing| existing == &norm_key) {
+            continue;
+        }
+        seen_norm.push(norm_key);
+        imported.push(trimmed.to_string());
+    }
+
+    if imported.is_empty() {
+        return false;
+    }
+    settings.custom_scan_dirs = imported;
+    true
 }

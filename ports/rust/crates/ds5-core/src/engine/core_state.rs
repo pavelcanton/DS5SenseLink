@@ -832,8 +832,15 @@ impl CoreAutomationState {
         Ok(())
     }
 
-    pub(super) fn update_detents_config(&mut self, config: TriggerDetentsConfig) {
+    pub(super) fn update_detents_config(
+        &mut self,
+        config: TriggerDetentsConfig,
+        latest_input: &InputState,
+    ) {
         self.detents.reconfigure(config);
+        if self.detents.config().enabled {
+            let _ = self.detents.step(latest_input);
+        }
     }
 
     pub(super) fn update_reactive_config(&mut self, config: ReactiveTriggerConfig) {

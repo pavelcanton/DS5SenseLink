@@ -32,8 +32,11 @@ use crate::error::CoreError;
 use crate::pnp_runtime::{PnpActions, PnpServiceKind, WiretapBuffer};
 use crate::snapshot::{EngineCommand, EngineSnapshot};
 
-const TICK_INTERVAL: Duration = Duration::from_millis(8);
+const TICK_INTERVAL: Duration = Duration::from_millis(4);
+const CONNECTED_IDLE_TICK_INTERVAL: Duration = Duration::from_millis(8);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(32);
+const FAST_HOLD_WINDOW_S: f64 = 0.25;
+const EULER_PUBLISH_EPS_DEG: f32 = 0.05;
 const IDLE_SNAPSHOT_HEARTBEAT_S: f64 = 1.0;
 const TARE_PROGRESS_HEARTBEAT_S: f64 = 0.04;
 const MAX_USER_CMDS_PER_TICK: usize = 64;
@@ -91,6 +94,8 @@ pub(super) struct EngineActor {
     last_error: Option<String>,
     started: Instant,
     last_snapshot_s: f64,
+    fast_until_s: f64,
+    last_published_euler_deg: [f32; 3],
     last_fp: SnapshotFingerprint,
     snap_tx: watch::Sender<Arc<EngineSnapshot>>,
 }
@@ -177,6 +182,8 @@ impl EngineActor {
             last_error: None,
             started,
             last_snapshot_s: -10.0,
+            fast_until_s: -10.0,
+            last_published_euler_deg: [0.0; 3],
             last_fp: SnapshotFingerprint::default(),
             snap_tx,
         };
@@ -287,11 +294,14 @@ impl EngineActor {
             let more_queued = user_processed == MAX_USER_CMDS_PER_TICK
                 || bg_processed == MAX_BG_CMDS_PER_TICK;
             if !more_queued {
-                thread::park_timeout(if dirty || keep_fast {
+                let sleep_dur = if dirty || keep_fast {
                     TICK_INTERVAL
+                } else if self.link.is_real_hardware_connected() {
+                    CONNECTED_IDLE_TICK_INTERVAL
                 } else {
                     IDLE_TICK_INTERVAL
-                });
+                };
+                thread::park_timeout(sleep_dur);
             }
         }
     }
@@ -657,7 +667,8 @@ impl EngineActor {
                 }
             }
             EngineCommand::UpdateDetentsConfig { config } => {
-                self.core.update_detents_config(config);
+                let inp = self.link.latest_input();
+                self.core.update_detents_config(config, &inp);
                 self.tick(true);
             }
             EngineCommand::UpdateReactiveConfig { config } => {
@@ -1158,6 +1169,15 @@ impl EngineActor {
             record_audio_history,
         );
 
+        if poll.input_changed || flush.sent_wire {
+            self.fast_until_s = now_s + FAST_HOLD_WINDOW_S;
+        }
+        let cur_euler = self.link.current_euler_deg();
+        let imu_euler_changed = cur_euler
+            .iter()
+            .zip(self.last_published_euler_deg.iter())
+            .any(|(a, b)| (a - b).abs() >= EULER_PUBLISH_EPS_DEG);
+
         let dsu_local = self.link.dsu_status();
         let any_live_service = self.services.has_active_service(dsu_local.running)
             || self.link.is_gyro_tare_active()
@@ -1165,6 +1185,8 @@ impl EngineActor {
             || tick_out.detents_pulsing;
 
         let keep_fast = poll.input_changed
+            || imu_euler_changed
+            || now_s < self.fast_until_s
             || flush.sent_wire
             || any_live_service
             || plan.entered_yield
@@ -1220,7 +1242,8 @@ impl EngineActor {
 
         // PERF-003: only rebuild EngineSnapshot when state actually mutated or heartbeat elapsed!
         let snapshot_dirty = force_flush
-            || poll.received_packet
+            || poll.input_changed
+            || imu_euler_changed
             || poll.just_disconnected
             || has_tare_outcome
             || poll.transport_error.is_some()
@@ -1244,6 +1267,7 @@ impl EngineActor {
         let link_fields = self
             .link
             .snapshot_fields(&core_fields.selected_profile_id, now_s);
+        self.last_published_euler_deg = link_fields.imu_euler_deg;
         let r2_deferred = tick_out.resolved.r2_deferred
             || (core_fields.pending_auto_adapt_disable
                 && link_fields.input.r2 >= TRIGGER_GEAR_SAFE_THRESHOLD);

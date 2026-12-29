@@ -28,7 +28,8 @@ use crate::arbiter::{CommandArbiter, PrioritySource, ResolvedArbitration};
 use crate::automation::{PowerAction, YieldState};
 use crate::config::{
     AppSettings, AutoChainRule, BoundedReadOutcome, EasyModeState, MAX_CONFIG_BYTES,
-    read_bounded_json_classified, sweep_stale_tmp_files, try_quarantine_corrupt_file,
+    import_legacy_user_scan_dirs, read_bounded_json_classified, sweep_stale_tmp_files,
+    try_quarantine_corrupt_file,
 };
 use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
 use crate::error::CoreError;
@@ -72,6 +73,19 @@ pub(super) fn input_meaningfully_changed(prev: &InputState, next: &InputState) -
     let mut normalized = next.clone();
     normalized.seq = prev.seq;
     normalized.sensor_timestamp = prev.sensor_timestamp;
+    &normalized != prev
+}
+
+/// Returns `true` when any user-visible controller input or device status field changed
+/// (sticks, L2/R2 triggers, trigger feedback, buttons, D-pad, touchpad, battery, audio/USB flags),
+/// ignoring high-frequency raw IMU/temperature thermal noise and packet sequence counters.
+pub(super) fn input_controls_changed(prev: &InputState, next: &InputState) -> bool {
+    let mut normalized = next.clone();
+    normalized.seq = prev.seq;
+    normalized.sensor_timestamp = prev.sensor_timestamp;
+    normalized.gyro = prev.gyro;
+    normalized.accel = prev.accel;
+    normalized.temperature = prev.temperature;
     &normalized != prev
 }
 
@@ -207,7 +221,7 @@ pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> (AppS
     let Some(p) = settings_path else {
         return (AppSettings::default(), false);
     };
-    match read_bounded_json_classified(p, MAX_CONFIG_BYTES) {
+    let (mut settings, locked) = match read_bounded_json_classified(p, MAX_CONFIG_BYTES) {
         BoundedReadOutcome::NotFound => (AppSettings::default(), false),
         BoundedReadOutcome::LockedOrIo(_) | BoundedReadOutcome::RefusedSafety => {
             (AppSettings::default(), true)
@@ -223,7 +237,11 @@ pub(super) fn load_or_quarantine_settings(settings_path: Option<&Path>) -> (AppS
                 (AppSettings::default(), false)
             }
         },
+    };
+    if !locked && let Some(data_dir) = p.parent() {
+        import_legacy_user_scan_dirs(data_dir, &mut settings);
     }
+    (settings, locked)
 }
 
 pub(super) fn build_health_passport(

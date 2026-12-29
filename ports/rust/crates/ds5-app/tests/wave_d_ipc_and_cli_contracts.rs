@@ -684,5 +684,42 @@ fn qw_feat_02_subprocess_cli_contracts_json_errors_exit_codes_mock_and_file_back
         let txt = String::from_utf8_lossy(&h.stdout);
         assert!(txt.contains("--"));
     }
+
+    // 8. Verify `trigger-test --help` accurately documents 48-byte USB 0x02 framing (not 64-byte)
+    let tt_help = cmd_in_sandbox().args(["trigger-test", "--help"]).output()?;
+    assert!(tt_help.status.success());
+    let tt_txt = String::from_utf8_lossy(&tt_help.stdout);
+    assert!(
+        tt_txt.contains("48-byte") && !tt_txt.contains("64-byte"),
+        "trigger-test --help must describe USB 48-byte 0x02 framing, got:\n{tt_txt}"
+    );
+
+    // 9. Verify `ctl overlay-url` validates theme/layout/lang/show client-side -> exit code 2 (`invalid_argument`)!
+    for bad_overlay_args in [
+        &["ctl", "--json", "overlay-url", "--theme", "hacker<script>"][..],
+        &["ctl", "--json", "overlay-url", "--layout", "bogus_layout"][..],
+        &["ctl", "--json", "overlay-url", "--lang", "de"][..],
+        &["ctl", "--json", "overlay-url", "--show", "triggers,evil"][..],
+        &["ctl", "--json", "overlay-url", "--show", ""][..],
+    ] {
+        let out = cmd_in_sandbox().args(bad_overlay_args).output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 (invalid_argument) for {bad_overlay_args:?}, got {:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "ctl --json overlay-url invalid arg must keep stderr empty, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let env_json: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(env_json["schema_version"], 1);
+        assert_eq!(env_json["ok"], false);
+        assert_eq!(env_json["error_code"], "invalid_argument");
+    }
     Ok(())
 }

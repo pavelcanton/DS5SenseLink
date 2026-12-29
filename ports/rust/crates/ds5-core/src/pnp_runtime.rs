@@ -708,33 +708,45 @@ impl SecondaryPadsManager {
                 continue;
             }
 
-            match tr.read_input(0) {
-                Ok(Some(inp)) => {
-                    if !tr.is_connected() {
-                        self.disconnect_slot(idx, Some(multi_pad), Some(dsu));
-                        continue;
+            let max_reads = if tr.device_info().connection_mode == ConnectionMode::Mock
+                || tr.wire_mode() == ConnectionMode::Mock
+            {
+                1
+            } else {
+                64
+            };
+            let mut latest_inp: Option<InputState> = None;
+            let mut read_err = false;
+            for _ in 0..max_reads {
+                match tr.read_input(0) {
+                    Ok(Some(inp)) => {
+                        latest_inp = Some(inp);
                     }
-                    let info = tr.device_info();
-                    multi_pad.update_slot(IDS[idx], &info, true, &inp, "default");
-                    self.prev_dsu_connected[idx] = true;
-                    // PROTO-021: pass cached Feature 0x05 IMU calibration into DSU secondary slots.
-                    dsu.push_slot_input(
-                        idx + 1,
-                        &inp,
-                        true,
-                        tr.wire_mode(),
-                        self.imu_cals[idx].as_ref(),
-                    );
-                }
-                Ok(None) => {
-                    if !tr.is_connected() {
-                        self.disconnect_slot(idx, Some(multi_pad), Some(dsu));
+                    Ok(None) => break,
+                    Err(_) => {
+                        read_err = true;
+                        break;
                     }
                 }
+            }
+
+            if read_err || !tr.is_connected() {
                 // BUG-020: close dead handle on read_input Err and notify MultiPadManager & DsuServer!
-                Err(_) => {
-                    self.disconnect_slot(idx, Some(multi_pad), Some(dsu));
-                }
+                self.disconnect_slot(idx, Some(multi_pad), Some(dsu));
+                continue;
+            }
+            if let Some(inp) = latest_inp {
+                let info = tr.device_info();
+                multi_pad.update_slot(IDS[idx], &info, true, &inp, "default");
+                self.prev_dsu_connected[idx] = true;
+                // PROTO-021: pass cached Feature 0x05 IMU calibration into DSU secondary slots.
+                dsu.push_slot_input(
+                    idx + 1,
+                    &inp,
+                    true,
+                    tr.wire_mode(),
+                    self.imu_cals[idx].as_ref(),
+                );
             }
         }
     }

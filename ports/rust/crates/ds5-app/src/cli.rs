@@ -320,7 +320,7 @@ pub enum Commands {
         /// Run against the deterministic Mock DualSense transport instead of physical hardware.
         #[arg(long)]
         mock: bool,
-        /// Wire report framing (`usb` 64-byte `0x02` or `bluetooth` 78-byte `0x31` + CRC-32).
+        /// Wire report framing (`usb` 48-byte `0x02` or `bluetooth` 78-byte `0x31` + CRC-32).
         #[arg(long, value_enum, default_value_t = WireModeArg::Usb)]
         wire_mode: WireModeArg,
     },

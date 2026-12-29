@@ -16,6 +16,7 @@
 //!   `GyroTare`, `HardwareDeck` persistent mixer overlay, `TriggerDetentsEngine` 20 ms pulse,
 //!   `ReactiveTriggerEngine` non-destructive R2 overlay, `ProfileStore::origin`, DSB2 `hd`/`rt`/`td`).
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::net::UdpSocket;
 use std::os::windows::fs::OpenOptionsExt;
@@ -28,7 +29,8 @@ use ds5_audio::{
 use ds5_core::automation::{GameCatalogEntry, MockProcessWindowProbe, PassthroughMode};
 use ds5_core::config::{
     AppSettings, AutoChainRule, BackupImportMode, ConfigBackup, DesktopPrefs, EasyModeState,
-    EasyPresetId, atomic_write_json_file, read_bounded_json_file,
+    EasyPresetId, MAX_CUSTOM_SCAN_DIRS, atomic_write_json_file, import_legacy_user_scan_dirs,
+    read_bounded_json_file,
 };
 use ds5_core::device_fx::{DynamicLightbarMode, PadSlotId};
 use ds5_core::easy_preset::PlaygroundSensation;
@@ -396,19 +398,15 @@ impl ControllerTransport for ControlledRealTransport {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.inner.close()
     }
-    fn read_input(&self, timeout_ms: u32) -> Result<Option<InputState>, TransportError> {
+    fn read_input(&self, _timeout_ms: u32) -> Result<Option<InputState>, TransportError> {
         if !self.is_connected() {
             return Err(TransportError::NotConnected);
         }
-        if let Some(inp) = self
+        Ok(self
             .custom_input
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            return Ok(Some(inp));
-        }
-        self.inner.read_input(timeout_ms)
+            .take())
     }
     fn send_output(&self, cmd: &OutputCommand) -> Result<Vec<u8>, TransportError> {
         if !self.is_connected() {
@@ -1398,5 +1396,266 @@ fn pure_config_detector_health_a2t_and_rollback_edge_branches() -> TestResult {
         "Uncommitted backup_tx_journal.json must roll back partial crash state on startup!"
     );
     rt.stop();
+    Ok(())
+}
+
+struct BurstHidTransport {
+    dev: DeviceInfo,
+    queue: Mutex<VecDeque<InputState>>,
+    connected: std::sync::atomic::AtomicBool,
+    inner: MockTransport,
+}
+
+impl BurstHidTransport {
+    fn new() -> Self {
+        let inner = MockTransport::new(ConnectionMode::Usb);
+        let mut dev = inner.device_info();
+        dev.path = r"\\?\hid#vid_054c&pid_0ce6#burst_test".to_string();
+        dev.connection_mode = ConnectionMode::Usb;
+        Self {
+            dev,
+            queue: Mutex::new(VecDeque::new()),
+            connected: std::sync::atomic::AtomicBool::new(true),
+            inner,
+        }
+    }
+
+    fn enqueue_burst(&self, packets: impl IntoIterator<Item = InputState>) {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.extend(packets);
+    }
+
+    fn queue_len(&self) -> usize {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+impl ControllerTransport for BurstHidTransport {
+    fn device_info(&self) -> DeviceInfo {
+        self.dev.clone()
+    }
+    fn wire_mode(&self) -> ConnectionMode {
+        ConnectionMode::Usb
+    }
+    fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn open(&self) -> Result<(), TransportError> {
+        self.connected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.open()
+    }
+    fn close(&self) -> Result<(), TransportError> {
+        self.connected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.inner.close()
+    }
+    fn read_input(&self, _timeout_ms: u32) -> Result<Option<InputState>, TransportError> {
+        if !self.is_connected() {
+            return Err(TransportError::NotConnected);
+        }
+        Ok(self
+            .queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front())
+    }
+    fn send_output(&self, cmd: &OutputCommand) -> Result<Vec<u8>, TransportError> {
+        self.inner.send_output(cmd)
+    }
+    fn send_bt_haptics(&self, tlv_64b: &[u8; 64]) -> Result<Vec<u8>, TransportError> {
+        self.inner.send_bt_haptics(tlv_64b)
+    }
+    fn raw_imu_calibration(&self) -> Option<Vec<u8>> {
+        self.inner.raw_imu_calibration()
+    }
+}
+
+#[test]
+fn hid_burst_drain_publishes_freshest_triggers_in_single_tick_with_zero_stale_lag() -> TestResult {
+    let burst_tr = Arc::new(BurstHidTransport::new());
+    let platform = Arc::new(TestPlatform {
+        attached: Mutex::new(vec![burst_tr.device_info()]),
+        next_primary: Mutex::new(Arc::clone(&burst_tr) as _),
+        secondaries: Mutex::new(Vec::new()),
+    });
+
+    let mut rt = EngineRuntime::start_with_platform(
+        Arc::clone(&burst_tr) as _,
+        EngineConfig::default(),
+        None,
+        None,
+        platform,
+    )?;
+    let handle = rt.handle();
+    // Let the engine settle into connected idle state.
+    std::thread::sleep(Duration::from_millis(25));
+
+    let mut rx = handle.subscribe();
+    let _ = rx.borrow_and_update();
+
+    // Enqueue a 32-packet 1 kHz HID burst ramping L2 -> 248 and R2 -> 255.
+    // A single-packet-per-tick reader would publish stale r2=8 first and lag 250+ ms!
+    let burst_up: Vec<InputState> = (1u32..=32)
+        .map(|i| InputState {
+            l2: ((i * 8).min(248)) as u8,
+            r2: if i == 32 { 255 } else { (i * 8) as u8 },
+            seq: i as u8,
+            sensor_timestamp: i * 3_000, // 1 ms @ 3 MHz
+            ..InputState::default()
+        })
+        .collect();
+    burst_tr.enqueue_burst(burst_up);
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut first_observed_triggers = None;
+    while Instant::now() < deadline {
+        if rx.has_changed().unwrap_or(false) {
+            let snap = rx.borrow_and_update().clone();
+            if snap.input.l2 > 0 || snap.input.r2 > 0 {
+                first_observed_triggers = Some((snap.input.l2, snap.input.r2));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        first_observed_triggers,
+        Some((248, 255)),
+        "first published snapshot after 32-packet HID burst MUST contain freshest L2=248/R2=255 with zero stale intermediate lag"
+    );
+    assert_eq!(
+        burst_tr.queue_len(),
+        0,
+        "all 32 queued HID packets must be drained completely in a single tick"
+    );
+
+    // Enqueue a second 16-packet release burst ramping down to (0, 0) -> single tick straight to (0, 0).
+    let burst_down: Vec<InputState> = (1u32..=16)
+        .map(|i| {
+            let rem = 16 - i;
+            InputState {
+                l2: (rem * 15) as u8,
+                r2: (rem * 15) as u8,
+                seq: (32 + i) as u8,
+                sensor_timestamp: (32 + i) * 3_000,
+                ..InputState::default()
+            }
+        })
+        .collect();
+    burst_tr.enqueue_burst(burst_down);
+
+    let deadline2 = Instant::now() + Duration::from_secs(1);
+    let mut first_release_triggers = None;
+    while Instant::now() < deadline2 {
+        if rx.has_changed().unwrap_or(false) {
+            let snap = rx.borrow_and_update().clone();
+            if snap.input.l2 != 248 || snap.input.r2 != 255 {
+                first_release_triggers = Some((snap.input.l2, snap.input.r2));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        first_release_triggers,
+        Some((0, 0)),
+        "release burst must drain directly to L2=0/R2=0 in a single tick"
+    );
+    assert_eq!(burst_tr.queue_len(), 0);
+
+    rt.stop();
+    Ok(())
+}
+
+#[test]
+fn legacy_user_scan_dirs_json_auto_migrates_safely_without_overriding_existing() -> TestResult {
+    // 1. Legacy Python `<data_dir>/catalogs/user_scan_dirs.json` with BOM, whitespace, duplicates,
+    //    UNC/relative junk, and valid `D:\Games` migrates cleanly on EngineRuntime startup!
+    let tmp = tempfile::tempdir()?;
+    let cat_dir = tmp.path().join("catalogs");
+    fs::create_dir_all(&cat_dir)?;
+    let legacy_payload = concat!(
+        "\u{FEFF}",
+        r#"["  D:\\Games  ", "d:/games/", "\\\\evil-smb\\share\\games", "relative\\dir", "", 42, "C:\\Games\\RDR2"]"#
+    );
+    fs::write(cat_dir.join("user_scan_dirs.json"), legacy_payload)?;
+
+    let mut rt = EngineRuntime::start(
+        Arc::new(MockTransport::new(ConnectionMode::Usb)),
+        EngineConfig {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..EngineConfig::default()
+        },
+        None,
+        None,
+    )?;
+    let snap = rt.handle().snapshot();
+    assert_eq!(
+        snap.settings.custom_scan_dirs,
+        vec![r"D:\Games".to_string(), r"C:\Games\RDR2".to_string()],
+        "legacy catalogs/user_scan_dirs.json must auto-import safe trimmed deduplicated paths"
+    );
+    snap.settings.validate()?;
+    rt.stop();
+
+    // 2. Non-empty `settings.custom_scan_dirs` MUST NOT be overridden by legacy `user_scan_dirs.json`!
+    let tmp_keep = tempfile::tempdir()?;
+    let existing_lib = tmp_keep.path().join("MySteamLibrary");
+    fs::create_dir_all(&existing_lib)?;
+    let existing_lib_str = existing_lib.to_string_lossy().to_string();
+    fs::create_dir_all(tmp_keep.path().join("catalogs"))?;
+    fs::write(
+        tmp_keep.path().join("catalogs").join("user_scan_dirs.json"),
+        r#"["D:\\Games"]"#,
+    )?;
+    let existing_settings = AppSettings {
+        custom_scan_dirs: vec![existing_lib_str.clone()],
+        ..AppSettings::default()
+    };
+    fs::write(
+        tmp_keep.path().join("settings.json"),
+        serde_json::to_string_pretty(&existing_settings)?,
+    )?;
+    let mut rt_keep = EngineRuntime::start(
+        Arc::new(MockTransport::new(ConnectionMode::Usb)),
+        EngineConfig {
+            data_dir: Some(tmp_keep.path().to_path_buf()),
+            ..EngineConfig::default()
+        },
+        None,
+        None,
+    )?;
+    assert_eq!(
+        rt_keep.handle().snapshot().settings.custom_scan_dirs,
+        vec![existing_lib_str],
+        "non-empty settings.custom_scan_dirs must never be overridden by legacy user_scan_dirs.json"
+    );
+    rt_keep.stop();
+
+    // 3. Oversized (> 64 KiB) legacy file is refused, and > 64 entries are capped cleanly.
+    let tmp_caps = tempfile::tempdir()?;
+    fs::create_dir_all(tmp_caps.path().join("catalogs"))?;
+    let huge = format!(r#"["D:\\Games\\{}"]"#, "a".repeat(70 * 1024));
+    fs::write(
+        tmp_caps.path().join("catalogs").join("user_scan_dirs.json"),
+        huge,
+    )?;
+    let mut s_huge = AppSettings::default();
+    assert!(
+        !import_legacy_user_scan_dirs(tmp_caps.path(), &mut s_huge),
+        "legacy user_scan_dirs.json > 64 KiB must be ignored"
+    );
+    assert!(s_huge.custom_scan_dirs.is_empty());
+
+    let many_dirs: Vec<String> = (0..80).map(|i| format!(r"D:\Games\Lib_{i:02}")).collect();
+    fs::write(
+        tmp_caps.path().join("catalogs").join("user_scan_dirs.json"),
+        serde_json::to_string(&many_dirs)?,
+    )?;
+    let mut s_many = AppSettings::default();
+    assert!(import_legacy_user_scan_dirs(tmp_caps.path(), &mut s_many));
+    assert_eq!(s_many.custom_scan_dirs.len(), MAX_CUSTOM_SCAN_DIRS);
+    s_many.validate()?;
     Ok(())
 }

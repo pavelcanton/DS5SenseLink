@@ -30,11 +30,12 @@ use crate::snapshot::EngineCommand;
 use super::gyro_tare::{GyroTareCollector, TareStepOutcome, device_tare_key};
 use super::helpers::{
     HapticsLaunchPrep, PassportHardwareSnapshot, TransportBtSink, build_disarm_output_command,
-    format_tx_hex_into, input_meaningfully_changed, push_tx_wiretap,
+    format_tx_hex_into, input_controls_changed, input_meaningfully_changed, push_tx_wiretap,
 };
 use super::platform::{EnginePlatform, transport_is_mock};
 
 const NOMINAL_FIRST_IMU_DT_S: f64 = 0.004;
+const MAX_HID_DRAIN_PER_TICK: usize = 64;
 
 pub(super) struct PollTickOutcome {
     pub(super) received_packet: bool,
@@ -179,6 +180,19 @@ impl DeviceLinkState {
 
     pub(super) fn is_connected(&self) -> bool {
         self.transport.is_connected()
+    }
+
+    pub(super) fn is_real_hardware_connected(&self) -> bool {
+        self.transport.is_connected() && !transport_is_mock(self.transport.as_ref())
+    }
+
+    pub(super) fn current_euler_deg(&self) -> [f32; 3] {
+        let euler = self.ahrs.euler_deg();
+        [
+            euler.roll_deg as f32,
+            euler.pitch_deg as f32,
+            euler.yaw_deg as f32,
+        ]
     }
 
     pub(super) fn wire_mode(&self) -> ConnectionMode {
@@ -463,9 +477,10 @@ impl DeviceLinkState {
         }
     }
 
-    /// Polls primary HID input, updates `MahonyAhrs` using unwrapped 3 MHz crystal `dt` or
-    /// measured monotonic `dt` (`MATH-010`), feeds DSU slot 0 & desk gyro tare, and detects
-    /// mid-tick primary disconnects (`HW-003`).
+    /// Drains queued primary HID input reports (up to `MAX_HID_DRAIN_PER_TICK` on real hardware so
+    /// 250–1000 Hz USB/BT kernel ring buffers never accumulate stale trigger lag), integrates
+    /// `MahonyAhrs` using unwrapped 3 MHz crystal `dt` or measured monotonic `dt` (`MATH-010`),
+    /// feeds DSU slot 0 & desk gyro tare, and detects mid-tick primary disconnects (`HW-003`).
     pub(super) fn poll_tick(
         &mut self,
         force_flush: bool,
@@ -482,76 +497,111 @@ impl DeviceLinkState {
             transport_error: None,
         };
 
-        match self.transport.read_input(0) {
-            Ok(Some(inp)) => {
-                out.received_packet = true;
-                out.input_changed = input_meaningfully_changed(&self.latest_input, &inp);
+        let max_reads = if transport_is_mock(self.transport.as_ref()) {
+            1
+        } else {
+            MAX_HID_DRAIN_PER_TICK
+        };
+        let dsu_running = self.dsu_server.status().running;
+        let mut ahrs_updated_this_tick = false;
+        let mut needs_wall_clock_ahrs = false;
 
-                let sensor_advanced = self.last_raw_sensor_ts != Some(inp.sensor_timestamp);
-                let has_angular_motion = inp.gyro != [0, 0, 0];
-                let dsu_running = self.dsu_server.status().running;
+        for _ in 0..max_reads {
+            match self.transport.read_input(0) {
+                Ok(Some(inp)) => {
+                    out.received_packet = true;
+                    let pkt_controls_changed = input_controls_changed(&self.latest_input, &inp);
+                    let pkt_any_changed = pkt_controls_changed
+                        || input_meaningfully_changed(&self.latest_input, &inp);
+                    out.input_changed |= pkt_controls_changed;
 
-                // MATH-010: integrate AHRS whenever sensor_timestamp advances OR gyro != 0 so
-                // constant-velocity rotation never freezes yaw!
-                if out.input_changed
-                    || force_flush
-                    || sensor_advanced
-                    || has_angular_motion
-                    || self.gyro_tare.is_active()
-                    || dsu_running
-                {
-                    let cal = calibrate_input_state(&inp, self.imu_cal.as_ref());
-                    if self.gyro_tare.is_active() {
-                        out.tare_outcome = Some(self.gyro_tare.feed_sample(cal.gyro_dps, now_s));
-                    }
-                    let bias = self.gyro_tare.active_bias();
-                    let tared_gyro = [
-                        cal.gyro_dps[0] - bias[0],
-                        cal.gyro_dps[1] - bias[1],
-                        cal.gyro_dps[2] - bias[2],
-                    ];
+                    let sensor_advanced = self.last_raw_sensor_ts != Some(inp.sensor_timestamp);
+                    let has_angular_motion = inp.gyro != [0, 0, 0];
 
-                    let hw_dt_s = if inp.sensor_timestamp != 0 || self.last_raw_sensor_ts.is_some()
+                    // MATH-010: integrate AHRS whenever sensor_timestamp advances OR gyro != 0 so
+                    // constant-velocity rotation never freezes yaw!
+                    if pkt_any_changed
+                        || force_flush
+                        || sensor_advanced
+                        || has_angular_motion
+                        || self.gyro_tare.is_active()
+                        || dsu_running
                     {
-                        let unwrapped_us =
-                            self.sensor_ts_unwrapper.unwrap_us(inp.sensor_timestamp);
-                        let dt_opt = self.last_sensor_ts_us.and_then(|prev_us| {
-                            let delta_us = unwrapped_us.saturating_sub(prev_us);
-                            (250..=250_000)
-                                .contains(&delta_us)
-                                .then_some((delta_us as f64) * 1.0e-6)
-                        });
-                        self.last_raw_sensor_ts = Some(inp.sensor_timestamp);
-                        self.last_sensor_ts_us = Some(unwrapped_us);
-                        dt_opt
-                    } else {
-                        None
-                    };
+                        let cal = calibrate_input_state(&inp, self.imu_cal.as_ref());
+                        if self.gyro_tare.is_active() {
+                            let step = self.gyro_tare.feed_sample(cal.gyro_dps, now_s);
+                            if !matches!(step, TareStepOutcome::Idle) {
+                                out.tare_outcome = Some(step);
+                            }
+                        }
+                        let bias = self.gyro_tare.active_bias();
+                        let tared_gyro = [
+                            cal.gyro_dps[0] - bias[0],
+                            cal.gyro_dps[1] - bias[1],
+                            cal.gyro_dps[2] - bias[2],
+                        ];
 
-                    let ahrs_dt_s = hw_dt_s.unwrap_or_else(|| {
-                        self.last_imu_rx_s
-                            .map(|prev| (now_s - prev).clamp(0.000_5, 0.250))
-                            .unwrap_or(NOMINAL_FIRST_IMU_DT_S)
-                    });
-                    self.last_imu_rx_s = Some(now_s);
-                    self.ahrs.update(cal.accel_g, tared_gyro, ahrs_dt_s);
+                        let hw_dt_s =
+                            if inp.sensor_timestamp != 0 || self.last_raw_sensor_ts.is_some() {
+                                let unwrapped_us =
+                                    self.sensor_ts_unwrapper.unwrap_us(inp.sensor_timestamp);
+                                let dt_opt = self.last_sensor_ts_us.and_then(|prev_us| {
+                                    let delta_us = unwrapped_us.saturating_sub(prev_us);
+                                    (250..=250_000)
+                                        .contains(&delta_us)
+                                        .then_some((delta_us as f64) * 1.0e-6)
+                                });
+                                self.last_raw_sensor_ts = Some(inp.sensor_timestamp);
+                                self.last_sensor_ts_us = Some(unwrapped_us);
+                                dt_opt
+                            } else {
+                                None
+                            };
 
-                    if dsu_running && !yield_paused {
-                        self.dsu_server.push_slot_input(
-                            0,
-                            &inp,
-                            self.transport.is_connected(),
-                            self.transport.wire_mode(),
-                            self.imu_cal.as_ref(),
-                        );
+                        if let Some(dt_s) = hw_dt_s {
+                            self.last_imu_rx_s = Some(now_s);
+                            self.ahrs.update(cal.accel_g, tared_gyro, dt_s);
+                            ahrs_updated_this_tick = true;
+                        } else {
+                            needs_wall_clock_ahrs = true;
+                        }
                     }
-                }
 
-                self.latest_input = inp;
+                    self.latest_input = inp;
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    out.transport_error = Some(scrub_pii(&err.to_string()));
+                    break;
+                }
             }
-            Ok(None) => {}
-            Err(err) => {
-                out.transport_error = Some(scrub_pii(&err.to_string()));
+        }
+
+        if out.received_packet {
+            if !ahrs_updated_this_tick && needs_wall_clock_ahrs {
+                let cal = calibrate_input_state(&self.latest_input, self.imu_cal.as_ref());
+                let bias = self.gyro_tare.active_bias();
+                let tared_gyro = [
+                    cal.gyro_dps[0] - bias[0],
+                    cal.gyro_dps[1] - bias[1],
+                    cal.gyro_dps[2] - bias[2],
+                ];
+                let ahrs_dt_s = self
+                    .last_imu_rx_s
+                    .map(|prev| (now_s - prev).clamp(0.000_5, 0.250))
+                    .unwrap_or(NOMINAL_FIRST_IMU_DT_S);
+                self.last_imu_rx_s = Some(now_s);
+                self.ahrs.update(cal.accel_g, tared_gyro, ahrs_dt_s);
+            }
+
+            if dsu_running && !yield_paused {
+                self.dsu_server.push_slot_input(
+                    0,
+                    &self.latest_input,
+                    self.transport.is_connected(),
+                    self.transport.wire_mode(),
+                    self.imu_cal.as_ref(),
+                );
             }
         }
 
