@@ -517,6 +517,7 @@ fn scrub_json_rec_inner(
                     );
                     break;
                 }
+                *budget = budget.saturating_sub(1);
                 let clean_k = scrub_string_leaf(k, unwind_depth, budget, env_rules);
                 let clean_v = if is_sensitive_json_key(k) || is_sensitive_json_key(&clean_k) {
                     *budget = budget.saturating_sub(1);
