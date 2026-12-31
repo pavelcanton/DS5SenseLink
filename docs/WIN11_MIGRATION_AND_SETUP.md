@@ -129,7 +129,7 @@ Expand-Archive -Path "E:\Backup\DS5SenseLink_Data.zip" -DestinationPath $target 
 5. **Брандмауэр Windows:**
    - Никакие входящие правила не нужны: в простое открыто **0 TCP-портов** (SID-DACL Named Pipe), а опциональные OBS `/overlay`, DSX UDP (`6969`), DSU (`26760`) и гоночная телеметрия слушают строго **`127.0.0.1`**.
 6. **Автозапуск в HiDPI системный трей Windows 11:**
-   - Включите автозапуск в интерфейсе или через CLI (регистрирует `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` без прав администратора, с блокировкой порта `3240`):
+   - В `v1.0.0` автозапуск включается через CLI (`DS5SenseLink.exe autostart on`, при желании с `--overlay --port 8765` — регистрирует `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` без прав администратора, с блокировкой порта `3240`; графический тумблер в GUI запланирован после `v1.0`):
      ```powershell
      .\DS5SenseLink.exe autostart on | Out-String
      # Или сразу с опциональным OBS overlay:
@@ -150,7 +150,7 @@ Expand-Archive -Path "E:\Backup\DS5SenseLink_Data.zip" -DestinationPath $target 
   - В блоке игр нашлись игры из 9 лаунчеров и мигрировали папки `custom_scan_dirs` (из `user_scan_dirs.json`, если были в `v0.8.x`).
 - [ ] **Режим `🛠️ Pro` → Обзор, Trigger Lab и Audio Lab:**
   - Проверены `Multi-Pad (P1–P4)`, `Power Guardian`, 10-зонный редактор кривой силы, рецепты `DSB1:`/`DSB2:`, release-gated `ADS L2→R2` (`< 16`) и Edge/тачпад shift (`QW-FEAT-02`).
-  - В **Audio Lab** проверен тест каналов `VCM L / R / Both`, 3-полосный **VCM Equalizer + 28 Гц Subsonic HPF + 16-полосный FFT (`QW-FEAT-01`)**, маршрутизация 3.5 мм гарнитуры, gear-safe `A2T` и Win11 Per-Process Loopback (`include_tree` / `exclude_tree`).
+  - В **Pro Audio Haptics** проверена 4-канальная USB WASAPI аудио-хаптика (`Audio-to-Haptics`) на `Динамики (DualSense Wireless Controller)`, 3-полосный **VCM Equalizer + 28 Гц Subsonic HPF + 16-полосный FFT (`QW-FEAT-01`)**, маршрутизация 3.5 мм гарнитуры, gear-safe `A2T` и Win11 Per-Process Loopback (`include_tree` / `exclude_tree`).
 - [ ] **Pro → Телеметрия / DSU, Игры / Mod Hub, OBS Overlay и Doctor / Health Lab:**
   - Проверены 4-слотовый DSU `:26760` для эмуляторов, гоночная телеметрия, `22/25` SHA-256 закреплённых модов + NexusMods `.zip` Dropzone, опциональный OBS `/overlay` (`ctl overlay on --port 8765`, `?show_exe=1` выключен по умолчанию).
   - В **Health Lab** проверены статус `IMU 0x05`, 2-секундная программная **Desk Stillness Gyro Tare (`QW-FEAT-03`)**, тест круговой ошибки стиков и экспорт Zero-PII паспорта / `doctor --bundle`.
