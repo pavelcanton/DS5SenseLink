@@ -1,21 +1,24 @@
 # Спецификация протокола DualSense, аудио-хаптики и драйверов Windows
 
-Технический справочник байтового уровня, по которому реализован пакет `dualsense_bridge.protocol` и `dualsense_bridge.audio`.
+Технический справочник байтового уровня, по которому реализованы крейты Native Rust `v1.0.0` (`ds5-protocol`, `ds5-transport`, `ds5-audio` в `ports/rust/crates/`) и эталонный Python-пакет `v0.8.4` (`dualsense_bridge.protocol`, `dualsense_bridge.audio`).
 
 ---
 
 ## 1. USB / Bluetooth идентификаторы устройств
 
-| Контроллер | Vendor ID (VID) | Product ID (PID) |
+| Контроллер / адаптер | Vendor ID (VID) | Product ID (PID) |
 | --- | --- | --- |
-| Sony DualSense (CFI-ZCT1W / CFI-ZCT2W) | `0x054C` | `0x0CE6` |
-| Sony DualSense Edge (CFI-ZCP1) | `0x054C` | `0x0DF2` |
+| Sony DualSense (`CFI-ZCT1W` / `CFI-ZCT2W`) | `0x054C` | `0x0CE6` |
+| Sony DualSense Edge (`CFI-ZCP1`) | `0x054C` | `0x0DF2` |
+| Raspberry Pi Pico 2 W (`awalol/DS5Dongle`, пассивная детекция) | `0x2E8A` *(HID USB-эмуляция `0x054C:0x0CE6`)* | — |
 
 ---
 
-## 2. Входные отчёты (Input Reports)
+## 2. Входные отчёты (Input Reports) и Read-Only Feature Reports
 
 ### 2.1 USB Input Report `0x01` (64 байта)
+
+> **Важно про размеры USB-отчётов:** `64 байта` — это длина **входного** отчёта USB **`0x01`** (`USB_INPUT_REPORT_SIZE = 64`). Выходной отчёт USB **`0x02`** в Windows HID имеет каноническую длину **48 байт** (`1B report_id + 47B common`, см. §3.1).
 
 | Смещение | Размер | Поле | Описание |
 | --- | --- | --- | --- |
@@ -52,14 +55,44 @@
   - `sens_denom = abs(plus - raw_bias) + abs(minus - raw_bias)`, `scale = (speed_plus + speed_minus) / sens_denom`
   - **Смещение в рантайме `gyro_bias = 0.0`**, так как прошивка DualSense уже компенсирует заводской `raw_bias` в потоковых отсчётах гироскопа (`gyro = 0` в покое даёт `0.0 °/с`).
 - Акселерометр: `range_2g = plus - minus`, `bias = (plus + minus) / 2.0`, `scale = 2.0 / range_2g`.
+- Программная 2-секундная **Desk Stillness Gyro Tare (`QW-FEAT-03`)** в `v1.0.0` вычисляет дополнительную пользовательскую поправку исключительно в RAM / `settings.json` и **никогда** не пишет в NVS/EEPROM контроллера.
+
+### 2.4 Feature Report `0x20` (Ревизии плат `BDM-010..BDM-060R/M/X`, Player LED и прошивка, 64 байта)
+
+Декодируется строго в режиме чтения (`ds5-protocol/src/hardware.rs`, `PROTO-003`): `hw_rev_code = (hardware_info >> 8) & 0xFF`.
+
+| `hw_rev_code` | Ревизия платы | Раскладка Player LED (`PROTO-003`) | Примечание |
+| --- | --- | --- | --- |
+| `0x03` | `BDM-010` | **Full** (полная 5-LED маска) | Первая ревизия `CFI-ZCT1W` |
+| `0x04` | `BDM-020` | **Mirrored** (зеркальная раскладка) | Начиная с `BDM-020` |
+| `0x05` | `BDM-030` | **Mirrored** | Усиленные триггеры |
+| `0x06` | `BDM-040` | **Mirrored** | — |
+| `0x07`, `0x08` | `BDM-050` | **Mirrored** | — |
+| `0x09` | `BDM-060R` | **Mirrored** | Новое поколение `CFI-ZCT2W` |
+| **`0x11`** *(17)* | **`BDM-060M`** | **Mirrored** | **Проверено вживую** на реальном `CFI-ZCT2W` + `awalol/DS5Dongle v0.8.0` |
+| `0x13` | `BDM-060X` | **Mirrored** | Новое поколение `CFI-ZCT2W` |
+| `PID 0x0DF2` | `DualSense Edge` | **Full** | Плюс чтение `FnL`/`FnR`/`BLP`/`BRP` из `buttons_2` |
+
+- При `update_version < 0x0224` (для не-Edge) отображается рекомендация обновить прошивку через официальное приложение **Sony PlayStation Accessories** (улучшенный режим вибрации `supports_improved_rumble` активен с `>= 0x0224` и на Edge).
+
+### 2.5 Read-Only Feature Reports `DS5Dongle` (`awalol/DS5Dongle v0.8.0`, `HW-011`)
+
+Опрос `DS5Dongle` выполняется строго в режиме чтения **только после zero-transfer проверки поддерживаемых ID через `HidP_GetValueCaps`** (`ds5-transport`):
+
+- **Разрешённые read-only отчёты (`IOCTL_HID_GET_FEATURE`):**
+  - **`0xF7`** — конфигурация адаптера (`config_version`, `mic_select`, `speaker_select`, `trigger_reduce`, `lock_volume`)
+  - **`0xF8`** — строка версии прошивки (`v0.8.0`)
+  - **`0xF9`** — телеметрия радиоканала и аудио (`RSSI dBm`, активность микрофона/динамика)
+- **Жёстко заблокированные flash/config отчёты (`HidD_SetFeature` и `IOCTL_HID_SET_FEATURE` запрещены):**
+  - **`0xF0`, `0xF1`, `0xF2`, `0xF3`, `0xF4`, `0xF5`, `0xF6`, `0xFA`, `0xFB`** — никогда не формируются и не отправляются (проверяется тестом `tdd_hw_011` и правилом Semgrep `ds5-rust-no-dongle-or-nvs-flash-writes`).
 
 ---
 
 ## 3. Выходные отчёты (Output Reports) и BT CRC-32
 
-### 3.1 Общий 47-байтный блок `common[0..46]`
+### 3.1 Общий 47-байтный блок `common[0..46]` и USB `0x02` (48 байт)
 
-В **USB `0x02`** блок расположен по смещению `buf[1..47]`: дескриптор Windows HID использует **48 байт** (`1B report_id + 47B common`), тогда как Linux `hid-playstation.c` описывает структуру с `reserved[15]` (**63 байта** всего). При `Caps.OutputReportByteLength > 48` (например `64` байта) Windows `Win32HidTransport` дополняет буфер нулями до длины дескриптора.
+В **USB `0x02`** (`USB_OUTPUT_REPORT_ID = 0x02`, `USB_OUTPUT_REPORT_SIZE = 48`) блок расположен по смещению `buf[1..47]`: дескриптор Windows HID использует ровно **48 байт** (`1B report_id + 47B common`), тогда как Linux `hid-playstation.c` описывает структуру с `reserved[15]` (**63 байта** всего). При `Caps.OutputReportByteLength > 48` (например `64` байта) Windows-транспорт (`ds5-transport` в Rust и `Win32HidTransport` в Python) дополняет буфер нулями до длины дескриптора.
 
 В **Bluetooth `0x31` (78 байт)** `buf[0] = 0x31`, `buf[1] = (seq & 0x0F) << 4`, `buf[2] = 0x10` (TLV-тег состояния), `buf[3..49] = common[0..46]`, `buf[50..73] = 0`, `buf[74..77] = CRC-32 LE`.
 
@@ -89,28 +122,28 @@
 
 > **ВАЖНО:** Установка `valid_flag0` бита 1 (`0x02`) **БЕЗ** бита 0 (`0x01`) переводит DualSense в режим, при котором **отключается воспроизведение аудио-хаптики (VCM)**!
 >
-> **Правильное поведение (обеспечивается автоматически в `reports.py`):**
+> **Правильное поведение (обеспечивается автоматически в `ds5-protocol/src/reports.rs` и Python `reports.py`):**
 > - Если требуется классический rumble без убийства хаптики: устанавливать `valid_flag0 |= (0x01 | 0x02)` **и** `valid_flag2 |= 0x04` (`COMPATIBLE_VIBRATION2`).
-> - Для максимально чистой тактильности на USB/BT: синтезировать rumble как двухполосный аудиосигнал **60 Гц (тяжёлый мотор) + 160 Гц (лёгкий мотор)** напрямую в каналы VCM (`audio/haptics.py`)!
+> - Для максимально чистой тактильности на USB/BT: синтезировать rumble как двухполосный аудиосигнал **60 Гц (тяжёлый мотор) + 160 Гц (лёгкий мотор)** напрямую в каналы VCM (`ds5-audio/src/dsp_haptics.rs` / `audio/haptics.py`).
 
 ### 3.3 Bluetooth Output Reports (`0x31`/`0x32`/`0x36`/`0x39`), TLV и CRC-32
 
 | Report ID | Размер (байт) | Назначение |
 | --- | --- | --- |
-| `0x31` | `78` | Стандартный выходной отчёт (состояние `0x10`) |
-| `0x32` | `142` | Расширенный пакет (состояние + хаптика `0x12`) |
-| `0x36` | `398` | Состояние + хаптика + Opus-аудио (`0x13`) |
-| `0x39` | `547` | Полный аудио+хаптика+состояние мультиплекс |
+| `0x31` | `78` | Стандартный выходной отчёт (состояние `0x10`) + IEEE 802.3 CRC-32 LE |
+| `0x32` | `142` | Расширенный пакет (состояние `0x90 0x3F` + хаптика `0x92 0x40`) + IEEE 802.3 CRC-32 LE |
+| `0x36` | `398` | Состояние + хаптика + Opus-аудио (`0x13`) + CRC-32 LE |
+| `0x39` | `547` | Полный аудио+хаптика+состояние мультиплекс + CRC-32 LE |
 
 **TLV-субпакеты внутри BT-выходного отчёта:**
 - В одиночном state-отчёте `0x31` используется неразмерный тег `0x10` (`buf[2] = 0x10`, `buf[3..49] = common[0..46]`).
-- В мультипакетных аудио/хаптика отчётах (`0x32` / `0x36` / `0x39`) каждый субпакет кодируется как **sized TLV** с флагом старшего бита `0x80` (`tag | 0x80`) и **1-байтной длиной** сразу после тега (верифицировано по `OpenDS` и `awalol/dualsense-bt-haptics`):
+- В мультипакетных аудио/хаптика отчётах (`0x32` / `0x36` / `0x39`) каждый субпакет кодируется как **sized TLV** с флагом старшего бита `0x80` (`tag | 0x80`) и **1-байтной длиной** сразу после тега:
   - `0x10` → **`0x90 0x3F`** — состояние контроллера (`63` байта = 47B `common` + 16B нулевого выравнивания)
   - `0x11` → **`0x91 0x07`** — синхронизация аудиопотока (`7` байт: `[0xFE, 0x40×5, packet_counter]`)
   - `0x12` → **`0x92 0x40`** — **BT-хаптика**: `64` байта = `32` стерео-сэмпла `int8` @ **3 кГц**
   - `0x13` → **`0x93 0xC8`** — **динамик**: `200` байт CBR Opus (с ресемплингом 16:15 `512 → 480` сэмплов на 10 мс кадр @ 48 кГц)
   - `0x16` → **`0x96 0xC8`** — **гарнитура** (`headset`, `200` байт CBR Opus)
-  - *(Примечание Windows HID: `WriteFile` на BT HID требует буфер длиной не менее `Caps.OutputReportByteLength` — обычно `547` байт, с нулевым дополнением после `0x31`/`0x32` CRC; при `len(raw) > Caps.OutputReportByteLength` выполняется fail-fast `OSError`. По контракту WDK `IOCTL_HID_WRITE_REPORT`, минидрайверы `hidbth.sys`/`hidusb.sys` могут возвращать в `GetOverlappedResult` фактическую длину переданного отчёта (`78`, `142` или `48`), а не размер дополненного буфера (`547`/`64`), поэтому успешной считается запись в диапазоне `len(raw) <= n_written <= len(tx_bytes)`. Загрузка системных DLL `setupapi.dll`/`kernel32.dll`/`hid.dll` выполняется строго с флагом `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x00000800`) для защиты от DLL side-loading `CWE-427`.)*
+  - *(Примечание Windows HID: `WriteFile` на BT HID требует буфер длиной не менее `Caps.OutputReportByteLength` — обычно `547` байт, с нулевым дополнением после `0x31`/`0x32` CRC; при `len(raw) > Caps.OutputReportByteLength` выполняется fail-fast ошибка. По контракту WDK `IOCTL_HID_WRITE_REPORT`, минидрайверы `hidbth.sys`/`hidusb.sys` могут возвращать в `GetOverlappedResult` фактическую длину переданного отчёта (`78`, `142` или `48`), а не размер дополненного буфера (`547`/`64`), поэтому успешной считается запись в диапазоне `len(raw) <= n_written <= len(tx_bytes)`. Загрузка системных DLL защищена флагом `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x00000800`), а в Native Rust `v1.0.0` дополнительно усилена на уровне PE-линковки `/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`.)*
 
 **IEEE 802.3 CRC-32 префиксы (HIDP Transaction Header):**
 
@@ -139,10 +172,11 @@
 | `0x23` | **Galloping** | Расширенный (неофиц.) | Ритмичный двойной импульс (`start`, `end`, `first_foot`, `second_foot`, `frequency`) |
 | `0x27` | **Machine** | Расширенный (неофиц.) | Быстрое чередование двух амплитуд (`start`, `end`, `amp_a`, `amp_b`, `frequency`, `period`) |
 
-### 4.2 Заблокированные опкоды (Trigger Opcode Firewall)
+### 4.2 Заблокированные опкоды (Trigger Opcode Firewall) и защита шестерён
 
-- **Опасные отладочные опкоды `0xFC`, `0xFD`, `0xFE`**: способны повредить состояние микроконтроллера триггера вплоть до необходимости физического сброса скрепкой (pinhole reset). В `dualsense_bridge` **жёстко запрещены** на уровне парсера, конструктора отчётов и DSX UDP-сервера (`UnsafeTriggerOpcodeError`).
+- **Опасные отладочные опкоды `0xFC`, `0xFD`, `0xFE`**: способны повредить состояние микроконтроллера триггера вплоть до необходимости физического сброса скрепкой (pinhole reset). В `ds5-protocol` (Rust `v1.0.0`) и `dualsense_bridge.protocol` (Python `v0.8.4`) **жёстко запрещены** на уровне парсера, конструктора отчётов, CLI/IPC, рецептов `DSB1:`/`DSB2:` и DSX UDP-сервера.
 - **Устаревшие legacy-опкоды `0x01`, `0x02`, `0x06`, `0x11`, `0x12`**: не генерируются и не пропускаются, заменены 10-зонными официальными аналогами (`0x21`/`0x25`/`0x26`).
+- **Gear-Safe Deferral:** переключение профиля или реактивного эффекта откладывается, пока ход курка L2/R2 `>= 16`, предотвращая износ редуктора под нагрузкой.
 
 ---
 
@@ -151,10 +185,10 @@
 1. **USB Audio DualSense**:
    - Выход: **4 канала, 48 кГц, 16-бит PCM**, `WAVEFORMATEXTENSIBLE` с `dwChannelMask = 0x0033` (Front Left + Front Right = динамик/наушники; Back Left + Back Right = левый/правый VCM-актуатор хаптики).
    - Вход: **2 канала, 48 кГц** встроенный микрофон.
-2. **Задержка shared-mode WASAPI**: по замерам `HapticImporveManager`, Windows shared-mode WASAPI может добавлять `20–85 мс` к USB-хаптике; использование минимальных буферов (10 мс кадры / exclusive mode при поддержке) существенно улучшает отклик.
+2. **Задержка shared-mode WASAPI**: по замерам `HapticImporveManager`, Windows shared-mode WASAPI может добавлять `20–85 мс` к USB-хаптике; использование событийного `EVENTCALLBACK`, минимальных буферов (10 мс кадры) и MMCSS `AVRT_PRIORITY_HIGH` существенно улучшает отклик.
 3. **Различия WASAPI Loopback в Windows 10 (< Build 20348) и Windows 11 (20348+)**:
    - API `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` (захват звука отдельного процесса игры без системного шума/Discord) появился только в **Windows 10 Build 20348 / Windows 11**.
-   - На системах **Windows 10 с номером сборки ниже `20348`** (например, Windows 10 22H2 / Build `19045`) `dualsense_bridge` автоматически диагностирует сборку ОС, активирует режим **System Loopback Fallback** и отображает явное предупреждение в UI и `doctor`. На **Windows 11 / Build `20348+`** доступен per-process loopback.
+   - На системах **Windows 10 с номером сборки ниже `20348`** (например, Windows 10 22H2 / Build `19045`) `DS5SenseLink` автоматически диагностирует сборку ОС, активирует режим **System Loopback Fallback** и отображает явное предупреждение в UI и `doctor`. На **Windows 11 / Build `20348+`** доступен per-process loopback (`include_tree` / `exclude_tree` + `E_ACCESSDENIED` deny-кэш).
 4. **Баг прошивки USB-after-BT**:
    - Если DualSense работал по Bluetooth, а затем был подключён кабелем USB без полного выключения, прошивка контроллера часто оставляет USB-аудио и хаптику безмолвными.
    - **Решение**: зажать кнопку `PS` на 10 секунд (полное выключение питания), затем подключить USB-кабель.
@@ -164,5 +198,5 @@
 ## 6. Драйверная безопасность и изоляция USB/IP (порт 3240)
 
 - На многих ПК с Windows порт TCP `3240` может быть занят существующими локальными USB/IP-службами — например, **`RuDesktop`** (`usbipd.exe server`).
-- Встроенный модуль диагностики `doctor` пассивно проверяет таблицу TCP-слушателей Windows (`GetExtendedTcpTable`, без открытия сокетов к порту `3240`) и сравнивает установленный WHQL-драйвер `usbip2_ude.inf` с актуальным upstream [`vadimgrn/usbip-win2 v.0.9.8.1`](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1).
-- `dualsense_bridge` работает **строго в режиме чтения** при диагностике и **никогда** не останавливает `usbipd`, не занимает порт `3240` (рекомендуя `3241+`) и не модифицирует системные драйверы.
+- Встроенный модуль диагностики `doctor` (`ds5-doctor` в Rust и `doctor` в Python) пассивно проверяет таблицу TCP-слушателей Windows (`GetExtendedTcpTable`, без открытия сокетов к порту `3240`) и сравнивает установленный WHQL-драйвер `usbip2_ude.inf` с актуальным upstream [`vadimgrn/usbip-win2 v.0.9.8.1`](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1).
+- `DS5SenseLink` работает **строго в режиме чтения** при диагностике и **никогда** не останавливает `usbipd`, жёстко блокирует порт `3240` на всех входах (рекомендуя `3241+`) и не модифицирует системные драйверы.
