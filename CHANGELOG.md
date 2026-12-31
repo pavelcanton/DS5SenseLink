@@ -5,7 +5,7 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
-## [v1.0.0] — Unreleased (Native Rust)
+## [v1.0.0-rc.1](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1) — 2026-12-31 (Native Rust Pre-release)
 
 ### Pure Native Rust Rewrite (`ports/rust/`, 11 Crates) — 60 FPS `egui` Studio, 177 Audit Fixes & 10/10 Quick Wins
 - **Standalone Portable Native Binary (`13.20 MiB`, Zero-PII):**

@@ -9,15 +9,18 @@
 *Adaptive triggers, live audio-to-haptics, automatic game profiles, racing telemetry, emulator gyro & Mod Hub for **Sony DualSense** and **DualSense Edge** on **Windows 10 / 11***
 
 [![CI](https://img.shields.io/github/actions/workflow/status/pavelcanton/DS5SenseLink/ci.yml?style=flat-square&label=CI)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/pavelcanton/DS5SenseLink?style=flat-square&color=0070f3&label=Release)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/pavelcanton/DS5SenseLink?include_prereleases&style=flat-square&color=0070f3&label=Release)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)
 [![Total Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?style=flat-square&color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/pavelcanton/DS5SenseLink?style=flat-square&color=f59e0b&label=Stars)](https://github.com/pavelcanton/DS5SenseLink/stargazers)
-[![Windows 10/11 · Rust Native](https://img.shields.io/badge/Windows%2010%2F11-Rust%20Native-0078D6?style=flat-square)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Windows 10/11 · Rust Native](https://img.shields.io/badge/Windows%2010%2F11-Rust%20Native-0078D6?style=flat-square)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6366f1?style=flat-square)](LICENSE)
 
-[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-Windows%2010%2F11%20%C2%B7%20Portable-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Download DS5SenseLink.exe (v1.0.0-rc.1)](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v1.0.0--rc.1%20%C2%B7%20Rust%20Native-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)
 
 </div>
+
+> [!NOTE]
+> This branch (`rust-v1`) tracks the pure-native Rust **[`v1.0.0-rc.1`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)** pre-release. The legacy stable Python **[`v0.8.4`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4)** release remains preserved untouched on [`main`](https://github.com/pavelcanton/DS5SenseLink/tree/main).
 
 <br />
 
@@ -33,7 +36,7 @@ The DualSense feels incredible on PS5 — yet on PC, most games leave its adapti
 
 ## Quick Start in 30 Seconds
 
-1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/latest) *(nothing to install — no Python, no drivers)*.
+1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)** from [Release `v1.0.0-rc.1`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1) *(nothing to install — no Python, no drivers)*.
 2. **Double-click to launch** — it opens straight into a clean native desktop window *(no black console window, no browser tabs)* and quietly minimizes to the Windows System Tray when closed.
 3. **Connect your DualSense** and pick a feel mode (**Auto**, **FPS**, **Race**, **Story**, or **Eco**) — profiles switch automatically as you launch games.
 
@@ -172,7 +175,7 @@ The DualSense feels incredible on PS5 — yet on PC, most games leave its adapti
 **Build Native Rust v1.0.0 from source** *(see [ports/rust/README.md](ports/rust/README.md) for details)* — requires Rust toolchain (edition 2024) on Windows 10/11:
 
 ```powershell
-git clone https://github.com/pavelcanton/DS5SenseLink.git
+git clone -b rust-v1 https://github.com/pavelcanton/DS5SenseLink.git
 cd DS5SenseLink\ports\rust
 powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 .\target\release\DS5SenseLink.exe --mock
