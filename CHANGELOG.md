@@ -5,6 +5,58 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
+## [v1.0.0] — Unreleased (Native Rust)
+
+### Pure Native Rust Rewrite (`ports/rust/`, 11 Crates) — 60 FPS `egui` Studio, 177 Audit Fixes & 10/10 Quick Wins
+- **Standalone Portable Native Binary (`13.20 MiB`, Zero-PII):**
+  - Rebuilt DS5SenseLink as a pure native Windows Rust application (`ports/rust/`, 11 workspace crates: `ds5-protocol`, `ds5-safety`, `ds5-transport`, `ds5-audio`, `ds5-telemetry`, `ds5-mods`, `ds5-core`, `ds5-doctor`, `ds5-overlay`, `ds5-gui`, `ds5-app`) powered by `egui`/`eframe 0.38.1`, `wgpu` (`DX12 → OpenGL → WARP`), and `accesskit 0.25.2`.
+  - Zero Python runtime, zero embedded browser/WebView, zero kernel drivers, and **0 open TCP ports by default** (Named Pipe IPC protected by current-user SID DACL; opt-in `127.0.0.1` OBS `/overlay` server OFF at idle with port `3240` permanently blocked).
+  - Reproducible Zero-PII release packaging via `ports/rust/build_release.ps1` (`--remap-path-prefix`, LTO, `strip = true`, MSVC `/GUARD:CF` & safe DLL search order).
+- **60 FPS Event-Driven Responsiveness & Runtime Efficiency:**
+  - Zero-`unsafe` event-driven repaint watcher (`ThreadUnparkWaker`) waking the Studio in `< 1 ms` on real input/state transitions while emitting `0` repaints at idle (`~1.2 s` launch, `~0.02%–0.10%` idle CPU, `137–147 MB` working set RAM).
+  - Bounded `<= 64`-packet HID burst draining (`4 ms` active / `8 ms` connected-idle) for instantaneous live L2/R2 trigger travel, stick silhouette, and force-curve feedback, plus clean `ctl stop` GUI exit without forced PID kill.
+- **Full 1:1 Studio Parity & 10/10 Quick Wins (`QW-UI-01..06`, `QW-FEAT-01..04`):**
+  - Bilingual **RU / EN** Dark & Light PS5 Studio with Simple Mode + 9 Pro tabs, 1-row top bar at `1180 px`, WCAG 2.2 focus rings & modal trapping, `Shift+Esc`/`Alt+0` Panic Reset, `Alt+P` Simple Pause/Resume, `Alt+1..9` Pro tab hotkeys, gear-safety deferral banner, Win32 System Tray (`TaskbarCreated` recovery + `WM_NULL` fix) with Modern Standby S0/S3/Session-Lock disarm barriers, and transient notice cleanup on language switch.
+  - **Audio & Haptics:** 4-channel USB WASAPI haptics + Win11 Per-Process Loopback + Bluetooth `0x32` 3 kHz TLV haptics, VCM oscilloscope, 16-band FFT, 3-band VCM Equalizer, 28 Hz Subsonic HPF (`QW-FEAT-01`), and Mic DSP.
+  - **Telemetry, Gyro & Edge:** 6 racing sim adapters (*Forza, F1, AC/ACC/AC Evo, BeamNG, DiRT/WRC, ETS2/ATS*), 4-slot Cemuhook DSU UDP `:26760`, 2-second software-only Desk Stillness Gyro Tare (`QW-FEAT-03`), Edge paddle & touchpad-zone trigger shift, and DSX UDP `6969` + read-only `F8` wiretap.
+  - **Games, Profiles & Mod Hub:** `87` curated games across `9` launchers + interactive Custom Scan Dirs editor + automatic migration of legacy `catalogs/user_scan_dirs.json`, per-game HID Yield toggle, Per-Game Auto-Chains editor, and v0.8.4-synced Mod Hub (`25` verified mods, `22/25` SHA-256 pinned, `0` floating `latest`, `Ultimate ASI Loader` & `LemonUI` unblocked, `3` NexusMods manual-download entries with clickable Open Mod Page button, 1-click drift-safe rollback).
+  - **CLI & Automation (`QW-FEAT-02`):** `ctl --json --soft-fail` over Named Pipe IPC with deterministic `schema_version: 1` envelope and semantic exit codes (`0`/`1`/`2`/`3`), `serve --tray --minimized/--headless/--hotkeys`, `doctor --json/--markdown/--bundle`, `probe-hid`, `trigger-test`, `autostart on/off/status`, `sync-catalogs`, and offline `--licenses` + in-app Licenses modal.
+- **Crystal Clean v7 Hardening (`177/177` Audit Defects Closed):**
+  - Protocol & hardware safety: USB `0x02` 48-byte framing, BT `0x31` 78-byte / `0x32` 142-byte CRC-32, `BDM-010`–`BDM-060` (incl. `BDM-060M` FW `0x0630`) + `DualSense Edge` (`CFI-ZCP1`), strictly read-only `DS5Dongle v0.8.0` (`0xF7`/`0xF8`/`0xF9` allowed; `0xF0..0xF6, 0xFA, 0xFB` blocked), Trigger Opcode Firewall (`0xFC–0xFE`).
+  - Security & privacy: structural nested-JSON/URL/path Zero-PII scrubber charged against `MAX_SCRUB_NODES` (`PERF-009`), reparse/symlink-safe transactional config & mod storage, DNS-pinned allowlisted `rustls` HTTPS fetcher (`Policy::none()`, `.no_proxy()`), zero `OpenProcess` anti-cheat probing, and OBS `/overlay` WCAG contrast + strict `Host`/`Origin`/CSP validation (`QW-UI-01`).
+- **Legacy Python Reference:** `src/` and `tests/` (`v0.8.4` parity reference) remain untouched on this branch until final post-release cutover.
+
+### Verified
+- `257/257` Rust workspace tests PASS (`0` failed, `0` ignored), `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo deny --offline` (`ok`), `deslop-please: ok`, `177/177` CC7 audit defects + `10/10` Quick Wins closed, Zero-PII `DS5SenseLink.exe` (`13.20 MiB`, `0` PII hits), and live DX12 Studio verification (`~1.2 s` launch, `0.02%–0.10%` idle CPU, `137–147 MB` RAM, 60 FPS trigger UI, clean `ctl stop` exit).
+
+---
+
+## [v0.8.4](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4) — 2026-12-22
+
+### Final Clean Python Release — 91 Audit Defects Closed & Mod Update CI Fixed
+- **P0 Concurrency & Runtime Crash Fixes:**
+  - Hardened cross-loop async lock handoff (`_CrossLoopAsyncGate`) so dead/closed event loops never deadlock subsequent waiters (`CONCURRENCY-002`).
+  - Guarded negative idle durations in Eco-Battery Guardian (`PowerGuardian`) so clock jumps never crash the engine poll loop (`CONCURRENCY-001`).
+- **Concurrency, Atomicity & Win32 Reliability (P1/P2):**
+  - Crash-safe journaled config backup/restore recovery (`_backup_journal.py`) preserving raw profile bytes and desktop prefs across mid-replace crashes (`BUG-006`, `BUG-007`, `BUG-030`, `CONCURRENCY-014`).
+  - Synchronized `DsuMotionServer.stop()` with in-flight `start()` socket binds (`CONCURRENCY-009`), unified true cross-loop serialization across `TelemetryManager` and `DsuMotionServer` (`CONCURRENCY-024`), and offloaded blocking HID I/O, thread joins, tray/power teardown, and `open_transport()` off the `asyncio` event loop (`CONCURRENCY-010`, `CONCURRENCY-011`, `CONCURRENCY-020`).
+  - Atomic HTTP config mutation + disk rollback across FW2, FW3, Live Audio/Haptics, Mic DSP, DSX, and Smart Mod Install (`CONCURRENCY-003..008`), atomic `POST /api/panic-reset` (`BUG-018`), Toolhelp32 PID liveness without `OpenProcess` (`BUG-016`, `CONCURRENCY-019`), and cross-thread COM `CoUninitialize()` lifecycle reclamation (`CONCURRENCY-021`).
+- **Protocol, Audio DSP, Hardware & Performance (P1/P2):**
+  - Accurate DualSense board revision LED layout mapping (`BDM-020..060` mirrored, `BDM-010`/Edge full), Bluetooth mic bit-flag routing, and DualSense Edge USB 64-byte output report sizing (`PROTO-003..005`).
+  - Disconnected DSU primary/secondary slots cleanly on HID yield (`PROTO-001`), blocked unsupported DSX trigger thresholds (`PROTO-002`), added optional DSX RGB brightness (`PROTO-006`), guarded `auto_adapt=False` mid-pull L2/R2 transitions and BT rate-limiting (`HW-001`, `HW-002`).
+  - Single-copy BT CRC-32 (`PERF-006`), faster haptics & Mic DSP hot loops (`PERF-003`), idle WebSocket snapshot coalescing to 1 Hz heartbeat + immediate dirty diffs (`PERF-001`), zero idle DSU secondary-slot flooding & `O(1)` per-IP DSU tracking (`PERF-002`, `PERF-007`), `-58%` CLI cold-start latency via stdlib-only top-level imports (`PERF-004`), single-capture Doctor scrubber (`PERF-005`), and single-`lstat` directory scan caching (`PERF-008`).
+- **Mod Hub, Security, Legal & Supply-Chain Hardening (P1/P2):**
+  - Pinned all 22 bundled `github_release` mod entries to immutable release tags + 64-hex SHA-256 digests (`SEC-002`), applied 3 upstream mod catalog updates, added mod install integrity verification & drift-safe rollback (`BUG-003`, `BUG-011`, `BUG-012`), blocked user-catalog shadowing (`SEC-001`) and user-profile dot-directory escapes (`SEC-005`, `SEC-006`), and hardened `decode_base64_audio` against non-WAVE RIFF / upsample DoS (`SEC-007`).
+  - Fixed `Weekly Mod Catalog Update Check` CI permissions and runner configuration (`ubuntu-latest`, Python `3.13.18`, hash-verified `requirements-catalog-ci.lock`), plus hash-verified `requirements-dev.lock` & `requirements-sast.lock` across `ci.yml` (`SEC-004`).
+  - Complete legal attribution bundle (`dualsense_bridge.legal`, `cli licenses` / `--licenses`, `GET /api/legal/notices`, Simple Mode Help drawer viewer, companion `LICENSE` / `NOTICE` / `THIRD_PARTY_LICENSES.txt` release files including unmodified `libffi` MIT, `libmpdec`, `mimalloc`, `HACL*`, OpenSSL, and `_pydantic_core` crates; `ucrtbase`/`api-ms-win-*` excluded) (`LEGAL-001..004`).
+- **Web UI, i18n & OBS Overlay Fixes (P1/P2):**
+  - Fixed alert/toast wrapping, complete EN/RU translation parity without overwriting dynamic updates (`BUG-023`, `UX-001`, `UX-002`, `UX-006`), `nexus:<game>/<id>` URL derivation (`UX-003`), canonical RU/EN overlay arbitration sources (`UX-005`), OBS URL Builder `show`/`show_exe` toggles (`BUG-031`), and narrow-viewport CSS polish (`UX-007`, `UX-008`).
+
+### Verified
+- `2,393` local tests (`95.34%` branch+statement coverage), `ruff=0`, `mypy --strict=0` (`291` files), `16/16` JS `node --check`, `11/11` CPython `3.13.18` standalone `.exe` packaging & live smoke tests (`0` `_MEI*` leaks).
+
+---
+
 ## [v0.8.3](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) — 2026-12-20
 
 ### Final Python Patch — Exploratory QA Fixes, Privacy & UI Polish

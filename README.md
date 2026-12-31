@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="src/dualsense_bridge/web/static/favicon.svg" width="72" height="72" alt="DS5SenseLink Logo" />
+<img src="ports/rust/assets/overlay/favicon.svg" width="72" height="72" alt="DS5SenseLink Logo" />
 
 # DS5SenseLink
 
@@ -8,19 +8,22 @@
 
 *Адаптивные курки, HD-вибрация по звуку, автопрофили игр, телеметрия гонок, гироскоп и Mod Hub для **Sony DualSense** и **DualSense Edge** на **Windows 10 / 11***
 
-[![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Release v0.8.3](https://img.shields.io/badge/Release-v0.8.3-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3)
-[![Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
-[![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/pavelcanton/DS5SenseLink/ci.yml?style=flat-square&label=CI)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
+[![Последний релиз](https://img.shields.io/github/v/release/pavelcanton/DS5SenseLink?style=flat-square&color=0070f3&label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Всего скачиваний](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?style=flat-square&color=10b981&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D0%B9)](https://github.com/pavelcanton/DS5SenseLink/releases)
+[![Звёзды на GitHub](https://img.shields.io/github/stars/pavelcanton/DS5SenseLink?style=flat-square&color=f59e0b&label=%D0%97%D0%B2%D1%91%D0%B7%D0%B4%D1%8B)](https://github.com/pavelcanton/DS5SenseLink/stargazers)
+[![Windows 10/11 · Rust Native](https://img.shields.io/badge/Windows%2010%2F11-Rust%20Native-0078D6?style=flat-square)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Лицензия: MIT](https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-6366f1?style=flat-square)](LICENSE)
 
-[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v0.8.3%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-Windows%2010%2F11%20%C2%B7%20Portable-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
 </div>
 
 <br />
 
-Подключаешь геймпад по **USB-C**, адаптеру **DS5Dongle** или **Bluetooth** — и сразу получаешь живые курки, HD-вибрацию по звуку игры, автоматическую подстройку под игры, телеметрию гонок и установку модов в 1 клик. Работает **без установки драйверов ядра**, ничего не прошивает в память геймпада и **безопасна для античитов**.
+На PS5 геймпад DualSense ощущается волшебно — но на ПК в большинстве игр курки остаются «пустыми», а вибрация сводится к обычному гулу. **DS5SenseLink** возвращает живую отдачу почти в любую игру на Windows: подключаешь геймпад по **USB-C**, адаптеру **DS5Dongle** или **Bluetooth** — и сразу получаешь упругие курки, HD-вибрацию по звуку игры, автоматическую смену профилей, телеметрию гонок, гироскоп и каталог модов в 1 клик.
+
+**v1.0.0 — полностью нативный Rust (`egui` / `wgpu` DX12):** один портативный файл **`DS5SenseLink.exe` (`~13.2 МБ`)**, без Python, без браузера и WebView, без драйверов ядра и без открытых сетевых портов по умолчанию. Открывается за ~1.2 секунды, рисует живой отклик курков в честных **60 FPS** и потребляет всего **`~0.02%–0.10%` CPU** в фоне.
 
 | ⚡ Простой режим — Тёмная тема | ☀️ Простой режим — Светлая тема |
 | :---: | :---: |
@@ -28,39 +31,40 @@
 
 ---
 
-## Быстрый старт (за 30 секунд)
+## Быстрый старт за 30 секунд
 
-1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** со страницы [Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.3) *(Python и драйверы не нужны)*.
-2. **Запусти двойным кликом** — программа тихо появится в системном трее Windows (без чёрного окна консоли) и откроется как **отдельное десктопное окно приложения** (через Edge/Chrome `--app=`, с переключением в обычный браузер в трее или настройках).
-3. **Подключи DualSense** и выбери режим (**Авто**, **Шутер**, **Гонки**, **Сюжет** или **Эко**) — дальше всё работает автоматически.
+1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** со страницы [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/latest) *(устанавливать ничего не нужно — ни Python, ни драйверов)*.
+2. **Запусти двойным кликом** — сразу откроется лёгкое нативное окно студии *(без чёрного окна консоли и без браузерных вкладок)*, а при закрытии программа тихо останется работать в системном трее Windows.
+3. **Подключи DualSense** и выбери режим ощущений (**Авто**, **Шутер**, **Гонки**, **Сюжет** или **Эко**) — дальше всё подстраивается под запущенные игры автоматически.
 
 > [!TIP]
-> **Обновляешься со старого `DualSense Bridge`?** Все прежние профили, настройки и установленные моды из `%LOCALAPPDATA%\DualSenseBridge` подхватятся автоматически.
+> **Переходишь с прежней версии `DS5SenseLink v0.8.x` или `DualSense Bridge`?** Профили, настройки, установленные моды и даже старый список своих папок (`catalogs/user_scan_dirs.json`) из `%LOCALAPPDATA%\DualSenseBridge` подхватятся и перенесутся автоматически.  
+> **Хочешь сначала просто посмотреть интерфейс без геймпада?** Запусти `.\DS5SenseLink.exe --mock` — откроется полная студия со встроенным виртуальным DualSense.
 
 ---
 
 ## Что умеет DS5SenseLink
 
-- **Простой режим, Pro-студия, отдельное окно и хоткеи (`🌐 RU / EN`)**  
-  По умолчанию открывается спокойный **Простой режим** в отдельном окне приложения (без лишних вкладок браузера; всегда можно переключить на обычный браузер через трей или вкладку «Контроллер и связь»). Доступны 5 готовых пресетов ощущений, 2 ползунка силы, живая схема геймпада, **Feel Playground**, **Pro-режим** (9 вкладок + прозрачный OBS-оверлей с опциональным мини-силуэтом DualSense `?show=...,pad`), мгновенный выбор языка **Русский ↔ English**, горячие клавиши в интерфейсе (`Shift+Esc` — мгновенный стоп, `Alt+1..9` — вкладки) и опциональные настраиваемые глобальные хоткеи Win32 `RegisterHotKey` *(выключены по умолчанию, 0 хуков клавиатуры)*.
+- **Нативная студия 60 FPS: Простой режим и Pro-студия (`RU / EN`, Тёмная и Светлая темы)**  
+  По умолчанию открывается спокойный **Простой режим**: 5 готовых ощущений, 2 ползунка силы, живая векторная схема DualSense с мгновенным 60 FPS откликом курков и стиков и песочница **Feel Playground**. В 1 клик доступна **Pro-студия (9 вкладок)**: 10-зонный редактор кривой курков с A/B-сравнением и кодами рецептов `DSB1:`/`DSB2:`, аудио-лаборатория, телеметрия, игры, моды, DSX, OBS и диагностика. Внутри окна работают быстрые клавиши: `Shift+Esc` / `Alt+0` — мгновенный стоп-сброс курков и моторов, `Alt+P` — пауза/возобновление в Простом режиме, `Alt+1..9` — вкладки Pro.
 
-- **Умная автоподстройка под твои игры**  
-  Автоматически находит установленные игры из **9 лаунчеров** (Steam, Epic Games, Xbox / Game Pass, GOG, EA App, Ubisoft Connect, Rockstar, Battle.net, Heroic) и твоих локальных папок. В каталоге **87 игр**: если у игры есть собственная поддержка DualSense по USB, программа сама вежливо уступает ей геймпад, чтобы не было конфликтов.
+- **Автоподстройка под твои игры и умная уступка (`87` игр · `9` лаунчеров)**  
+  Сам находит игры из **Steam, Epic Games, Xbox / Game Pass, GOG, EA App, Ubisoft Connect, Rockstar, Battle.net, Heroic** и твоих собственных папок *(добавляются прямо в интерфейсе)*. Если игра нативно поддерживает DualSense по USB, программа вежливо уступает ей геймпад, чтобы не было конфликтов — а при желании уступку можно переключить вручную для любой игры. Для автоматизации доступны **Per-Game Auto-Chains** (автозапуск профиля, аудио-хаптики или DSU вместе с игрой).
 
-- **HD-вибрация из звука игры**  
-  Превращает выстрелы, мотор и окружение в живую тактильную отдачу по **USB-C / DS5Dongle** и **Bluetooth**. На **Windows 11** умеет захватывать звук только самой игры — голоса из Discord и музыка в браузере не будут трясти геймпад.
+- **Живая HD-вибрация по звуку игры (USB-C, `DS5Dongle` и Bluetooth)**  
+  Превращает выстрелы, шаги, мотор и взрывы в точную тактильную отдачу через **4-канальный WASAPI** (по USB-C / `DS5Dongle`) и **Bluetooth `0x32` 3 kHz TLV**. На **Windows 11** режим *Per-Process Loopback* захватывает звук только самой игры — Discord и музыка в браузере не трясут геймпад. В Pro-вкладке доступны осциллограф VCM, 16-полосный FFT-спектр, 3-полосный эквалайзер, фильтр инфразвука 28 Гц и DSP для встроенного микрофона.
 
-- **Гоночные симуляторы и эмуляторы**  
-  Сам подключается к телеметрии популярных симуляторов (*Forza Horizon/Motorsport, F1, Assetto Corsa, BeamNG.drive, DiRT Rally 2.0, EA SPORTS WRC, Euro/American Truck Simulator*) и автоматически поднимает гироскоп для эмуляторов (*Cemu, Dolphin, Ryujinx, yuzu, RPCS3* и др.).
+- **Телеметрия гонок, гироскоп DSU и DSX UDP `6969`**  
+  Подключается к телеметрии **6 гоночных платформ** (*Forza Horizon / Motorsport, F1, Assetto Corsa / ACC / AC Evo, BeamNG.drive, DiRT Rally 2.0 / EA SPORTS WRC, Euro / American Truck Simulator*), поднимает 4-слотовый гироскоп **Cemuhook DSU** (`UDP :26760`) для эмуляторов (*Cemu, Dolphin, Ryujinx, yuzu, RPCS3*) с 2-секундной программной калибровкой покоя на столе (*Desk Stillness Gyro Tare*), а также поддерживает моды **DSX UDP `6969`** с пассивным инспектором пакетов.
 
-- **Mod Hub — проверенные DualSense-моды с откатом в 1 клик**  
-  Каталог из **25 проверенных модов** (курки, вибрация, иконки PlayStation) с автоматической проверкой контрольных сумм SHA-256, контролем после обновлений игры и мгновенным откатом — удобно отключать перед входом в онлайн.
+- **Mod Hub — `25` проверенных DualSense-модов с откатом в 1 клик**  
+  Кураторский каталог модов (адаптивные курки, вибрация, иконки PlayStation): **22 из 25** жёстко закреплены по контрольным суммам SHA-256 к конкретным релизам *(ноль плавающих `latest`)*, а для **3 модов с NexusMods** есть кнопка перехода на страницу мода и безопасная установка скачанного `.zip`. Программа проверяет целостность после патчей игры и откатывает файлы в 1 клик перед входом в онлайн.
 
-- **Диагностика ПК и тест геймпада (только чтение)**  
-  Встроенный **System Doctor** находит типичные проблемы (конфликт Steam Input, перехват звука Windows, сбитая громкость хаптики, статус `DS5Dongle`), а **Controller Health Lab** измеряет частоту опроса, дрейф и точность стиков **без единой записи в память геймпада**.
+- **Опциональный прозрачный HUD для OBS (`/overlay`)**  
+  По умолчанию полностью выключен (`0` открытых портов). При включении поднимает локальный сервер строго на `127.0.0.1` для OBS Browser Source — с темами, раскладками, конструктором URL и опциональным мини-силуэтом DualSense (`?show=...,pad`). Имена обычных программ рабочего стола на стрим не попадают *(показ имени `.exe` активной игры включается только явно флагом `?show_exe=1`)*.
 
-- **Честная безопасность и приватность**  
-  Ноль драйверов ядра, ноль записи в память контроллера, ноль перехвата процессов античитов, блокировка опасных заводских команд для моторчиков курков. Всё работает строго локально на `127.0.0.1` и никуда не отправляет твои данные.
+- **Диагностика ПК и Health Lab (строго только чтение)**  
+  **Диагностика ПК (System Doctor)** ловит частые проблемы Windows (конфликт Steam Input, перехват системного звука на динамик геймпада, тихий канал хаптики, статус `DS5Dongle`) и собирает отчёт без личных данных (*Zero-PII*). **Health Lab** измеряет частоту опроса, дрейф, округлость стиков и отскок (*snapback*) без единой записи в память контроллера.
 
 ---
 
@@ -68,44 +72,49 @@
 
 | Устройство / Подключение | Что работает |
 | --- | --- |
-| **Sony DualSense** (`BDM-010` – `BDM-060`, включая новый `CFI-ZCT2W`) | Адаптивные курки, HD-вибрация, Lightbar, гироскоп/акселерометр, 3.5 мм наушники, микрофон |
-| **DualSense Edge** (`CFI-ZCP1`) | Всё вышеперечисленное + чтение задних лепестков и кнопок `Fn` *(по стандартному HID `0x01`/`0x31`; аппаратные слоты профилей и механические упоры курков стандартным HID не отдаются)* |
-| **Кабель USB-C** | Максимальное качество: 4-канальная HD-вибрация, родная поддержка игр, 3.5 мм гарнитура |
-| **Адаптер `DS5Dongle`** *(Raspberry Pi Pico 2 W, v0.8.0)* | Беспроводной режим как по USB-C + чтение статуса/версии донгла *(проверено на реальном `BDM-060M` + `DS5Dongle v0.8.0`)* |
-| **Обычный Bluetooth** | Адаптивные курки, автопрофили, гироскоп и беспроводная аудио-вибрация |
+| **Sony DualSense** (`BDM-010` – `BDM-060`, включая `BDM-060M` / `CFI-ZCT2W`) | Адаптивные курки, HD-вибрация, Lightbar, индикаторы игрока, гироскоп/акселерометр, 3.5 мм гарнитура, микрофон *(проверено вживую на `BDM-060M` FW `0x0630`)* |
+| **DualSense Edge** (`CFI-ZCP1`) | Всё вышеперечисленное + чтение задних лепестков и кнопок `Fn` + сдвиг режима курков по лепесткам и зонам тачпада *(аппаратные слоты профилей и механические упоры курков стандартным HID `0x01`/`0x31` не отдаются)* |
+| **Кабель USB-C** | Максимальное качество: 4-канальная HD-вибрация WASAPI, нативная уступка играм, 3.5 мм гарнитура и микрофон |
+| **Адаптер `DS5Dongle` v0.8.0** *(Raspberry Pi Pico 2 W)* | Беспроводной режим класса USB-C + пассивное чтение статуса/версии (`0xF7`/`0xF8`/`0xF9`, команды прошивки и конфигурации `0xF0..0xF6, 0xFA, 0xFB` заблокированы; проверено на `BDM-060M` + `DS5Dongle v0.8.0`) |
+| **Bluetooth Classic** | Адаптивные курки (`0x31` + CRC-32), автопрофили, гироскоп и беспроводная аудио-вибрация (`0x32` 3 kHz TLV) |
 
 ---
 
-## Ещё скриншоты (Pro-режим и OBS-оверлей)
+## Честная безопасность и приватность
+
+- **Ноль драйверов ядра:** без ViGEmBus, HidHide и WinUSB — только стандартный пользовательский доступ Windows HID / WASAPI.
+- **Безопасность для античитов и железа:** ноль вызовов `OpenProcess` к играм, ноль записи в память/прошивку геймпада (NVS/EEPROM) и `DS5Dongle`, встроенный **Trigger Opcode Firewall** жёстко блокирует опасные заводские коды `0xFC–0xFE` и откладывает переключение режима курков до отпускания, чтобы беречь шестерни.
+- **Ноль открытых портов и фоновой телеметрии:** локальный пульт `ctl` работает через Windows Named Pipe с правами только текущего пользователя (SID DACL). OBS `/overlay` включается вручную на `127.0.0.1` *(порт `3240` заблокирован намертво)*. Выход в интернет возможен только по твоему действию (синхронизация каталогов или скачивание SHA-256-проверенного мода с GitHub).
+- **Zero-PII:** релизный `.exe` собран без путей разработчика, а отчёты `doctor` и резервные копии настроек автоматически вычищают имена пользователей, локальные пути и токены.
+
+---
+
+## Скриншоты Pro-студии и OBS-оверлея
 
 <details>
-<summary><strong>Показать все вкладки Pro-студии и прозрачный оверлей для стримов</strong></summary>
+<summary><strong>Показать все 9 вкладок Pro-студии и прозрачный оверлей для стримов</strong></summary>
 
 <br />
 
-| Pro: Контроллер и связь | Pro: Редактор курков (Trigger Lab) |
+| Pro 1: Контроллер и связь (Overview) | Pro 2: Редактор курков (Trigger Lab) |
 | :---: | :---: |
 | [![Pro Overview](docs/screenshots/overview.png)](docs/screenshots/overview.png) | [![Trigger Lab](docs/screenshots/trigger_lab.png)](docs/screenshots/trigger_lab.png) |
 
-| Pro: Живая аудио-хаптика | Pro: Питание, Edge и Multi-Pad |
+| Pro 3: Живая аудио-хаптика, FFT, EQ и Mic DSP | Pro 4: Телеметрия гонок и гироскоп DSU |
 | :---: | :---: |
-| [![Live Audio-to-Haptics](docs/screenshots/audio_haptics.png)](docs/screenshots/audio_haptics.png) | [![Power Deck & Multi-Pad](docs/screenshots/power_deck_multipad.png)](docs/screenshots/power_deck_multipad.png) |
+| [![Audio-to-Haptics](docs/screenshots/audio_haptics.png)](docs/screenshots/audio_haptics.png) | [![Racing Telemetry & DSU](docs/screenshots/telemetry.png)](docs/screenshots/telemetry.png) |
 
-| Pro: Audio Lab и осциллографы | Телеметрия гонок и гироскоп DSU |
+| Pro 5: Игры, профили (87 игр) и Auto-Chains | Pro 6: Mod Hub (25 модов, SHA-256) |
 | :---: | :---: |
-| [![Pro Audio Lab](docs/screenshots/pro_audio_lab.png)](docs/screenshots/pro_audio_lab.png) | [![Racing Telemetry & DSU](docs/screenshots/telemetry.png)](docs/screenshots/telemetry.png) |
+| [![Games & Profiles](docs/screenshots/games.png)](docs/screenshots/games.png) | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) |
 
-| Тест геймпада (Health Lab) | Прозрачный оверлей для OBS (`/overlay`) |
+| Pro 7: DSX UDP 6969 и инспектор пакетов | Pro 8: Конструктор OBS и гайд по железу |
 | :---: | :---: |
-| [![Controller Health Lab](docs/screenshots/health_lab.png)](docs/screenshots/health_lab.png) | [![OBS Streamer HUD Overlay](docs/screenshots/overlay.png)](docs/screenshots/overlay.png) |
+| [![DSX UDP 6969](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) | [![OBS Builder & Buyer's Guide](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png) |
 
-| DSX UDP 6969 и инспектор | Игры и профили (87 игр) |
+| Pro 9: Диагностика ПК и Health Lab | Прозрачный оверлей для OBS (`/overlay`) |
 | :---: | :---: |
-| [![DSX UDP 6969 & Wiretap](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) | [![Игры и Профили](docs/screenshots/games.png)](docs/screenshots/games.png) |
-
-| Mod Hub (25 модов) | Гайд по железу и выбору адаптера |
-| :---: | :---: |
-| [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) | [![Гайд покупки DualSense](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png) |
+| [![PC Doctor & Health Lab](docs/screenshots/health_lab.png)](docs/screenshots/health_lab.png) | [![OBS Streamer HUD Overlay](docs/screenshots/overlay.png)](docs/screenshots/overlay.png) |
 
 </details>
 
@@ -117,51 +126,75 @@
   Это известная особенность прошивки Sony DualSense. Зажми кнопку **PS на 10 секунд** до полного выключения геймпада и снова вставь USB-C — 4-канальный звук сразу вернётся.
 - **В игре из Steam странно работают курки или двоятся нажатия.**  
   Открой свойства игры в Steam → **Контроллер** → выбери **«Отключить систему ввода Steam»** (Steam Input). Также закрывай `DS4Windows` / `DualSenseX` на время работы DS5SenseLink.
-- **Где откалибровать дрейф стиков или обновить прошивку геймпада?**  
+- **Где откалибровать дрейф стиков или обновить официальную прошивку Sony?**  
   DS5SenseLink принципиально не пишет во внутреннюю память контроллера. Для калибровки стиков используй [dualshock-tools.github.io](https://dualshock-tools.github.io/), для официальной прошивки — [Sony PlayStation Accessories](https://controller.dl.playstation.net/controller/lang/en/2100004.html).
-- **Можно ли управлять режимами из Playnite, Stream Deck или скриптов?**  
-  Да, через встроенный консольный пульт (разверни блок ниже).
+- **Как настроить автозапуск с Windows, глобальные хоткеи или интеграцию со Stream Deck / Playnite?**  
+  Всё это уже работает через встроенный CLI (`autostart on`, `serve --hotkeys`, `ctl --json --soft-fail`) — разверни блок ниже. *(Графические тумблеры для автозапуска и глобальных хоткеев запланированы в следующих обновлениях после v1.0.)*
+- **Как посмотреть лицензии открытых библиотек офлайн?**  
+  Нажми кнопку **Лицензии** в верхней панели приложения или выполни `.\DS5SenseLink.exe --licenses | Out-String`.
+
+---
+
+## Stream Deck, Playnite, CLI и сборка из исходников
 
 <details>
-<summary><strong>Запуск из терминала, Stream Deck / Playnite и запуск из исходников (Python)</strong></summary>
+<summary><strong>Команды CLI, скрипты автоматизации и сборка нативного Rust из исходников</strong></summary>
 
 <br />
 
-Управление запущенным `DS5SenseLink.exe` из скриптов или Playnite:
+Пульт `DS5SenseLink.exe ctl` общается с запущенной программой через защищённый Windows Named Pipe (ноль открытых TCP-портов). Флаг `--json` всегда выводит единый JSON-конверт (`schema_version: 1`) с понятными кодами возврата: `0` — успех *(или не запущен при `--soft-fail`)*, `1` — ошибка движка, `2` — неверный аргумент / запрещённый порт `3240`, `3` — программа не запущена или таймаут.
+
+> [!NOTE]
+> Чтобы двойной клик не открывал чёрное окно консоли, `DS5SenseLink.exe` собран как GUI-приложение Windows. При интерактивном вызове CLI из PowerShell добавляй `| Out-String`, чтобы сразу увидеть вывод в терминале.
 
 ```powershell
-.\DS5SenseLink.exe ctl status
-.\DS5SenseLink.exe ctl profile select fps_shooter
-.\DS5SenseLink.exe ctl easy preset fps --triggers 85 --haptics 75
-.\DS5SenseLink.exe ctl overlay-url --layout strip --theme glass
-.\DS5SenseLink.exe doctor --markdown
+# Демо-режим без геймпада / тихий запуск в трее (добавь --hotkeys для опциональных RegisterHotKey):
+.\DS5SenseLink.exe --mock
+.\DS5SenseLink.exe serve --tray --minimized
+
+# Однострочники для Stream Deck / Playnite (--soft-fail вернёт код 0, даже если студия закрыта):
+.\DS5SenseLink.exe ctl --json --soft-fail status | Out-String
+.\DS5SenseLink.exe ctl --json --soft-fail easy preset fps | Out-String
+.\DS5SenseLink.exe ctl --json --soft-fail profile select fps_shooter | Out-String
+.\DS5SenseLink.exe ctl --json --soft-fail trigger apply --preset heavy_rifle --side right | Out-String
+.\DS5SenseLink.exe ctl --json --soft-fail toggle-pause | Out-String
+
+# Опциональный OBS-оверлей на 127.0.0.1 (порт 3240 всегда заблокирован):
+.\DS5SenseLink.exe ctl overlay on --port 8765 | Out-String
+.\DS5SenseLink.exe ctl overlay-url --layout strip --theme glass --lang ru | Out-String
+
+# Диагностика ПК (Zero-PII), автозапуск Windows и офлайн-лицензии:
+.\DS5SenseLink.exe doctor --markdown | Out-String    # также --json и --bundle
+.\DS5SenseLink.exe autostart on                      # также off и status
+.\DS5SenseLink.exe --licenses | Out-String
 ```
 
-Запуск из исходников на **Python 3.11+**:
+**Сборка нативного Rust v1.0.0 из исходников** *(подробнее в [ports/rust/README.md](ports/rust/README.md))* — требуется Rust toolchain (edition 2024) и Windows 10/11:
 
 ```powershell
 git clone https://github.com/pavelcanton/DS5SenseLink.git
-cd DS5SenseLink
-py -m pip install -e .
-py run.py serve           # добавь --mock для просмотра без физического геймпада
+cd DS5SenseLink\ports\rust
+powershell -ExecutionPolicy Bypass -File .\build_release.ps1
+.\target\release\DS5SenseLink.exe --mock
 ```
+
+*Эталонная legacy-версия на Python (`v0.8.4`) сохранена на ветке `main` (и в `src/`/`tests/` на время переходного этапа).*
 
 </details>
 
 ---
 
-## Подробная документация и для разработчиков
+## Документация и ссылки
 
-Все технические детали, тесты, метрики покрытия и полный справочник CLI вынесены в отдельные документы:
-
-- **[docs/TECHNICAL_AND_TESTING.md](docs/TECHNICAL_AND_TESTING.md)** — **тесты, метрики качества (`96%+` покрытия, CI, SAST), полный список CLI-команд, сборка `.exe` и гарантии безопасности**
-- **[docs/BUYERS_GUIDE.md](docs/BUYERS_GUIDE.md)** — сравнение ревизий DualSense (`BDM-010..060`, Edge) и выбор USB/Bluetooth/`DS5Dongle`
+- **[ports/rust/README.md](ports/rust/README.md)** — руководство по нативной Rust-студии v1.0.0, полный список CLI-команд и сборка
+- **[docs/TECHNICAL_AND_TESTING.md](docs/TECHNICAL_AND_TESTING.md)** — архитектура тестирования (`257/257` Rust-тестов, CI, SAST, гарантии безопасности)
+- **[docs/BUYERS_GUIDE.md](docs/BUYERS_GUIDE.md)** — сравнение ревизий DualSense (`BDM-010..060`, Edge) и выбор USB / Bluetooth / `DS5Dongle`
 - **[docs/WIN11_MIGRATION_AND_SETUP.md](docs/WIN11_MIGRATION_AND_SETUP.md)** — подробная настройка на Windows 11
-- **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — байтовая спецификация HID-протокола USB/BT
-- **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — архитектура проекта и планы развития
-- **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — обзор экосистемы и сравнение с альтернативами
-- **[CHANGELOG.md](CHANGELOG.md)** — история изменений всех релизов (`v0.2.0-beta` → `v0.8.3`)
-- **[SECURITY.md](SECURITY.md)** — политика безопасности, гарантии Zero-Flash / античитов и приватный репорт уязвимостей
+- **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — байтовая спецификация HID-протокола USB / BT / `DS5Dongle`
+- **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — 11-крейтовая архитектура и планы развития
+- **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — обзор экосистемы DualSense на ПК
+- **[CHANGELOG.md](CHANGELOG.md)** — полная история релизов (`v0.2.0-beta` → `v1.0.0`)
+- **[SECURITY.md](SECURITY.md)** и **[ports/rust/SECURITY.md](ports/rust/SECURITY.md)** — политика безопасности, Zero-Flash / античит-гарантии и модель угроз
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — руководство для контрибьюторов *(на английском)*
 
 ---
