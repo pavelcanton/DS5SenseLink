@@ -1,10 +1,10 @@
-# Архитектура DS5SenseLink (`v1.0.0` Native Rust + эталон Python `v0.8.4`) и дорожная карта
+# Архитектура DS5SenseLink (`v1.0.0` Native Rust + эталон Python `v0.8.3` в дереве / `v0.8.4` на `main`) и дорожная карта
 
 Проект спроектирован по принципам **deep modules, narrow interfaces** (*A Philosophy of Software Design*): строго ацикличный граф слоёв (`0` циклов зависимостей по `deslop-please`), неизменяемые доменные модели и снимки состояния, fail-closed проверки файловой системы и сети, а также Zero-Driver / Zero-Flash / Zero-PII / Anti-Cheat hardening.
 
 В репозитории сосуществуют два поколения архитектуры:
 - **Основное приложение — `v1.0.0` Native Rust (`ports/rust/`, 11 крейтов, `13.20 MiB` Zero-PII `DS5SenseLink.exe`, `257` тестов):** нативная Windows-студия на `egui 0.38.1` (`wgpu` DX12 → `glow` → WARP), 60 FPS event-driven отрисовка, `<= 64`-пакетный слив HID-бурстов, **0 открытых TCP-портов в простое** (SID-DACL Named Pipe IPC), opt-in OBS `/overlay`, 3-полосный VCM EQ + 28 Гц Subsonic HPF + 16-полосный FFT, Edge/тачпад shift, программная 2-секундная тара гироскопа, MSVC `/GUARD:CF` + `/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories`.
-- **Поведенческий эталон (Parity Oracle) — Legacy Python `v0.8.4` (`src/dualsense_bridge/`, `2 217` тестов, `96.23%` coverage):** сохранён рядом нетронутым и используется для 388-кейсового дифференциального оракула (`DS5SenseLink.exe oracle`) и проверки протокольного паритета.
+- **Поведенческий эталон (Parity Oracle) — снимок Legacy Python `v0.8.3` в дереве (`src/dualsense_bridge/`, `2 217` тестов, `96.23%` coverage):** сохранён на этой ветке нетронутым и используется для 388-кейсового дифференциального оракула (`DS5SenseLink.exe oracle`) и проверки протокольного паритета *(финальный Python-релиз `v0.8.4` с `2 393` тестами и `95.34%` coverage находится на ветке `main`)*.
 
 ---
 
@@ -83,13 +83,13 @@
 
 ---
 
-## 2. Историческая / эталонная архитектура Python `v0.8.4` (`src/dualsense_bridge/`)
+## 2. Историческая / эталонная архитектура Python (`v0.8.3` в `src/dualsense_bridge/`, релиз `v0.8.4` на `main`)
 
-Эталонная реализация на Python (`v0.2.0` → `v0.8.4`) сохранена в репозитории нетронутой как поведенческий и протокольный оракул (`2 217` тестов, `96.23%` coverage, `0` runtime-циклов импорта):
+В дереве этой ветки (`src/dualsense_bridge/`) сохранён эталонный снимок Python **`v0.8.3`** как поведенческий и протокольный оракул (`2 217` тестов, `96.23%` coverage, `0` runtime-циклов импорта), а финальный Python-релиз **`v0.8.4`** (`2 393` теста, `95.34%` coverage) хранится на ветке `main`:
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ Layer 4: Presentation & CLI (Python v0.8.4 Reference)                        │
+│ Layer 4: Presentation & CLI (Python v0.8.3 Parity Oracle)                    │
 │   cli.py, _cli_runtime.py (SingleInstanceMutex, AttachConsole, Tray wiring)  │
 │   web/{client,_client_discovery,server,http_utils,routes_live,routes_mods,   │
 │        routes_catalog,routes_features,routes_fw2,routes_fw3,routes_easy,     │
@@ -165,8 +165,8 @@
 
 ## 4. Дорожная карта и статус вех
 
-- [x] **Веха 1 — Python-поколение `v0.2.0` → `v0.8.4` (Завершена; сохранена как Parity Oracle):**
-  - Полный стек USB/BT HID + read-only `DS5Dongle` (`0xF7`/`0xF8`/`0xF9`), Win11 Per-Process WASAPI Loopback без `OpenProcess`, 4-слотовый DSU `:26760`, 6 симуляторов телеметрии, DSX Legacy UDP `:6969`, двуязычный `RU / EN` Simple/Pro Web UI (`--app=`) + OBS `/overlay`, `87` игр / `25` модов, `2 217` тестов (`96.23%` coverage), живая проверка на `BDM-060M` + `DS5Dongle v0.8.0`.
+- [x] **Веха 1 — Python-поколение `v0.2.0` → `v0.8.4` (Завершена; финальный релиз `v0.8.4` на `main`, снимок `v0.8.3` в дереве как Parity Oracle):**
+  - Полный стек USB/BT HID + read-only `DS5Dongle` (`0xF7`/`0xF8`/`0xF9`), Win11 Per-Process WASAPI Loopback без `OpenProcess`, 4-слотовый DSU `:26760`, 6 симуляторов телеметрии, DSX Legacy UDP `:6969`, двуязычный `RU / EN` Simple/Pro Web UI (`--app=`) + OBS `/overlay`, `87` игр / `25` модов, **`2 393` теста (`95.34%` coverage)** в финальном релизе `v0.8.4` на `main` (и **`2 217` тестов / `96.23%` coverage** в снимке `v0.8.3` в `src/`/`tests/` на этой ветке), живая проверка на `BDM-060M` + `DS5Dongle v0.8.0`.
 - [x] **Веха 2 — `v1.0.0` Native Rust Studio (`ports/rust/`, Завершена):**
   - Полный 11-крейтовый порт на Rust (`edition 2024`) без Python и без браузера: `13.20 MiB` Zero-PII `DS5SenseLink.exe`, 60 FPS event-driven `egui 0.38.1` (`wgpu` DX12 → `glow` → WARP), 15-файловый `ds5-gui`, ацикличный 5-модульный `ds5-core/src/engine/`, `<= 64`-пакетный слив HID-бурстов, SID-DACL Named Pipe IPC (`0` открытых TCP-портов в простое), 3-полосный VCM EQ + 28 Гц Subsonic HPF + 16-полосный FFT (`QW-FEAT-01`), Edge/тачпад shift (`QW-FEAT-02`), программная 2-секундная Desk Stillness Gyro Tare (`QW-FEAT-03`), `22/25` SHA-256 закреплённых модов, автомиграция `user_scan_dirs.json` → `custom_scan_dirs`, MSVC `/GUARD:CF` + `/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories`, `257` workspace-тестов + 388-кейсовый дифференциальный оракул + Semgrep Rust + `cargo deny` + `deslop-please`.
 - [ ] **Веха 3 (Опциональная Фаза 2) — Программный мост BT → Virtual USB Composite DualSense (`.NET 10` + `HIDMaestro.Core` + `usbip-win2`):**

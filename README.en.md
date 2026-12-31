@@ -178,7 +178,7 @@ powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 .\target\release\DS5SenseLink.exe --mock
 ```
 
-*The legacy Python reference release (`v0.8.4`) remains preserved on the `main` branch (and in `src/`/`tests/` during the cutover period).*
+*The final legacy Python release (`v0.8.4`) remains preserved on the `main` branch, while the `v0.8.3` parity oracle snapshot stays in `src/`/`tests/` on this branch until final cutover.*
 
 </details>
 

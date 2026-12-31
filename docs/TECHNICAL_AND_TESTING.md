@@ -1,10 +1,10 @@
 # Технический справочник, тесты и безопасность DS5SenseLink (`v1.0.0`)
 
-Этот документ содержит инженерные подробности, полный справочник CLI, матрицу тестирования для **Native Rust `v1.0.0`** (`ports/rust/`) и эталонного **Python `v0.8.4`** (`src/`), а также описание архитектуры безопасности, вынесенные из главного [README.md](../README.md) и [ports/rust/README.md](../ports/rust/README.md).
+Этот документ содержит инженерные подробности, полный справочник CLI, матрицу тестирования для **Native Rust `v1.0.0`** (`ports/rust/`) и эталонного **Python-снимка `v0.8.3`** в `src/` *(финальный Python-релиз **`v0.8.4`** находится на ветке `main`)*, а также описание архитектуры безопасности, вынесенные из главного [README.md](../README.md) и [ports/rust/README.md](../ports/rust/README.md).
 
 ---
 
-## 1. Инженерные подсистемы (`v1.0.0` Native Rust + `v0.8.4` Parity Oracle)
+## 1. Инженерные подсистемы (`v1.0.0` Native Rust + `v0.8.3` Parity Oracle / `v0.8.4` на `main`)
 
 ### Протокол HID и железо
 - **USB и Bluetooth:** байтовая реализация отчётов USB `0x01` (**64 B** input) / `0x02` (**48 B** output) и Bluetooth `0x31`/`0x32`/`0x36`/`0x39` (`78 B` / `142 B` / `398 B` / `547 B`) с sized TLV (`0x10..0x16`), IEEE 802.3 CRC-32 (`0xA1`/`0xA2`/`0xA3`/`0x53`) и сохранением флагов аудио-хаптики (`valid_flag0 = 0x01|0x02`, `valid_flag2 = 0x04`).
@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 # Результат: .\target\release\DS5SenseLink.exe (13.20 MiB, Zero-PII, MSVC /GUARD:CF + /DEPENDENTLOADFLAG:0x800)
 ```
 
-### 2.2 Эталонный Python CLI (`v0.8.4`, `src/` / `py run.py`)
+### 2.2 Эталонный Python CLI (`v0.8.3` в `src/` / `py run.py`; финальный релиз `v0.8.4` на `main`)
 
 После `py -m pip install -e .` доступны команды `ds5-senselink` / `dualsense-bridge` и `py run.py`:
 
@@ -111,7 +111,7 @@ python scripts/build_exe.py --smoke-only
 | **Workspace тесты (`cargo test`)** | **`257` тестов** (`0` failed): protocol/safety/audio/transport/telemetry/mods/core/doctor/overlay/gui/app | `cargo test --workspace --locked` |
 | **GUI + AccessKit + `wgpu` (`egui_kittest`)** | Включены в workspace suite (`ds5-gui/tests/`: `ui_kittest_and_screenshots`, `i18n_contract`, `v1_responsiveness_and_parity`, `wave_d_l7_gui_hardening`) | `cargo test --locked -p ds5-gui` |
 | **OBS Overlay DOM / WS / Canvas (`Node/V8`)** | Автотест CSP, CSS specificity, WS reconnect и Canvas (`ds5-overlay/tests/overlay_js_dom_suite.rs`) | `cargo test --locked -p ds5-overlay` |
-| **388-кейсовый Differential Oracle** | 26 детерминированных операций (`DS5SenseLink.exe oracle`) со сверкой 1:1 с эталоном Python `v0.8.4` (`wave_d_oracle_and_math.rs`) | `cargo test --locked -p ds5-app --test wave_d_oracle_and_math` |
+| **388-кейсовый Differential Oracle** | 26 детерминированных операций (`DS5SenseLink.exe oracle`) со сверкой 1:1 с эталонным снимком Python `v0.8.3` в `src/` (`wave_d_oracle_and_math.rs`) | `cargo test --locked -p ds5-app --test wave_d_oracle_and_math` |
 | **Контрактные TDD-тесты L0 (`cc7_l0_contracts_tdd`)** | `LEGAL-001..003`, `ARCH-003`, `SEC-023`, `HW-011`, `BUG-032` (`22/25` SHA-256), `PERF-007` | `cargo test --locked -p ds5-protocol --test cc7_l0_contracts_tdd` |
 | **Clippy (`-D warnings`)** | **0 предупреждений** (`unwrap_used`/`expect_used`/`panic`/`todo` = `deny`) | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | **Supply-chain (`cargo deny`)** | **4/4 ok** (`advisories`, `bans`, `licenses`, `sources`; запрещены `legacy-zip` и `monochrome_emoji_fonts`) | `cargo deny --offline check` |
@@ -119,11 +119,11 @@ python scripts/build_exe.py --smoke-only
 | **Архитектура (`deslop-please`)** | **ok** (`0` циклов, соблюдены лимиты модульности `ds5-core`/`ds5-gui`) | `deslop-please` |
 | **Портативная Zero-PII сборка** | **`13.20 MiB`**, MSVC `/GUARD:CF` + `/DEPENDENTLOADFLAG:0x800`, `0` утечек PII | `powershell -ExecutionPolicy Bypass -File .\build_release.ps1` |
 
-### 3.2 Эталонный Python `v0.8.4` Parity Suite (`src/` + `tests/` + [`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
+### 3.2 Эталонный Python `v0.8.3` Parity Oracle Suite (`src/` + `tests/` + [`.github/workflows/ci.yml`](../.github/workflows/ci.yml); `v0.8.4` на `main`)
 
-| Проверка | Показатель (`v0.8.4` Reference) | Команда (из корня репозитория) |
+| Проверка | Показатель (`v0.8.3` Parity Oracle в дереве) | Команда (из корня репозитория) |
 | --- | --- | --- |
-| **Полный `pytest` + ветвление** | **2 217 тестов** (`2 170+` в CI), **96.23%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
+| **Полный `pytest` + ветвление** | **2 217 тестов** (`2 170+` в CI), **96.23%** branch+statement coverage (порог `>= 95%`; финальный релиз `v0.8.4` на `main`: **2 393 теста**, **95.34%**) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
 | **Фаззинг (`Hypothesis`)** | **7 205** проверок (stateful + экстремальные числа, пути, HID, JSON) | `python -m pytest -q --no-cov tests/test_fuzz_properties.py tests/test_v064_hypothesis_stateful.py` |
 | **Многопоточный стресс & AST-мутации** | `0%` flake, **97.2%** mutation score (`35/36`) | `python -m pytest -q --no-cov tests/test_v064_concurrency_chaos.py tests/test_w5_r2_cov_and_mutants.py` |
 | **Сборка и smoke-тест `.exe`** | **11/11** (`0` утечек Win32 / `_MEI*`) | `python -m pytest -v --no-cov tests/test_exe_packaging.py` |

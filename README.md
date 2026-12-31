@@ -178,7 +178,7 @@ powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 .\target\release\DS5SenseLink.exe --mock
 ```
 
-*Эталонная legacy-версия на Python (`v0.8.4`) сохранена на ветке `main` (и в `src/`/`tests/` на время переходного этапа).*
+*Финальный legacy-релиз на Python (`v0.8.4`) сохранён на ветке `main`, а эталонный снимок паритета (`v0.8.3`) остаётся в `src/`/`tests/` на этой ветке до финального перехода.*
 
 </details>
 

@@ -24,7 +24,7 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 - **Crystal Clean v7 Hardening (`177/177` Audit Defects Closed):**
   - Protocol & hardware safety: USB `0x02` 48-byte framing, BT `0x31` 78-byte / `0x32` 142-byte CRC-32, `BDM-010`–`BDM-060` (incl. `BDM-060M` FW `0x0630`) + `DualSense Edge` (`CFI-ZCP1`), strictly read-only `DS5Dongle v0.8.0` (`0xF7`/`0xF8`/`0xF9` allowed; `0xF0..0xF6, 0xFA, 0xFB` blocked), Trigger Opcode Firewall (`0xFC–0xFE`).
   - Security & privacy: structural nested-JSON/URL/path Zero-PII scrubber charged against `MAX_SCRUB_NODES` (`PERF-009`), reparse/symlink-safe transactional config & mod storage, DNS-pinned allowlisted `rustls` HTTPS fetcher (`Policy::none()`, `.no_proxy()`), zero `OpenProcess` anti-cheat probing, and OBS `/overlay` WCAG contrast + strict `Host`/`Origin`/CSP validation (`QW-UI-01`).
-- **Legacy Python Reference:** `src/` and `tests/` (`v0.8.4` parity reference) remain untouched on this branch until final post-release cutover.
+- **Legacy Python Reference:** `src/` and `tests/` (`v0.8.3` parity oracle snapshot; `v0.8.4` lives on `main`) remain untouched on this branch until final post-release cutover.
 
 ### Verified
 - `257/257` Rust workspace tests PASS (`0` failed, `0` ignored), `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo deny --offline` (`ok`), `deslop-please: ok`, `177/177` CC7 audit defects + `10/10` Quick Wins closed, Zero-PII `DS5SenseLink.exe` (`13.20 MiB`, `0` PII hits), and live DX12 Studio verification (`~1.2 s` launch, `0.02%–0.10%` idle CPU, `137–147 MB` RAM, 60 FPS trigger UI, clean `ctl stop` exit).

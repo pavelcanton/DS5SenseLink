@@ -4,7 +4,7 @@ Thank you for helping improve **DS5SenseLink**! Hardware test reports (especiall
 
 DS5SenseLink maintains two codebases in this repository:
 1. **Primary Application (`v1.0.0`, Native Rust):** [`ports/rust/`](ports/rust/README.md) — 11-crate pure-native Windows Studio (`egui 0.38.1`, `13.20 MiB` Zero-PII binary, `257` workspace tests).
-2. **Legacy Parity Oracle (`v0.8.4`, Python):** `src/` and `tests/` (`2,217` tests, `96.23%` branch+statement coverage) — preserved intact as a behavioral and protocol reference alongside the 388-case differential oracle.
+2. **Legacy Parity Oracle (`v0.8.3` snapshot, Python):** `src/` and `tests/` (`2,217` tests, `96.23%` branch+statement coverage; final Python release `v0.8.4` with `2,393` tests is on `main`) — preserved intact on this branch as a behavioral and protocol reference alongside the 388-case differential oracle.
 
 ---
 
@@ -32,7 +32,7 @@ Build the portable Zero-PII release binary (`target\release\DS5SenseLink.exe`, `
 powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 ```
 
-### B. Legacy Python Parity Oracle (`v0.8.4`, `src/` & `tests/`)
+### B. Legacy Python Parity Oracle (`v0.8.3` snapshot in `src/` & `tests/`; `v0.8.4` on `main`)
 
 Requires **Python 3.11+** (CI runs on **Python 3.13 + Node 24**):
 
