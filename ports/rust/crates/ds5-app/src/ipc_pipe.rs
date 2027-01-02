@@ -46,6 +46,8 @@ pub struct IpcResponse {
     pub message: String,
     #[serde(default)]
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl IpcResponse {
@@ -54,6 +56,7 @@ impl IpcResponse {
             ok: true,
             message: message.into(),
             data,
+            error_code: None,
         }
     }
 
@@ -62,6 +65,16 @@ impl IpcResponse {
             ok: false,
             message: scrub_pii(&message.into()),
             data: Value::Null,
+            error_code: None,
+        }
+    }
+
+    pub fn invalid_arg(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: scrub_pii(&message.into()),
+            data: Value::Null,
+            error_code: Some("invalid_argument".into()),
         }
     }
 }
@@ -88,7 +101,7 @@ pub struct IpcDispatchContext<'a> {
 #[derive(Clone, Default)]
 pub struct IpcRuntimeHooks {
     pub hotkey_status: Option<Arc<RwLock<HotkeyStatus>>>,
-    pub hotkey_reload: Option<Arc<dyn Fn() -> HotkeyStatus + Send + Sync>>,
+    pub hotkey_reload: Option<Arc<dyn Fn(bool) -> HotkeyStatus + Send + Sync>>,
     pub autostart_controller: Option<Arc<dyn AutostartController>>,
 }
 
@@ -1098,7 +1111,9 @@ fn dispatch_wave3_op(
                 None | Some(Value::Null) => None,
                 Some(Value::Bool(b)) => Some(*b),
                 Some(_) => {
-                    return Some(IpcResponse::err("hotkeys_set 'enabled' must be a boolean"));
+                    return Some(IpcResponse::invalid_arg(
+                        "hotkeys_set 'enabled' must be a boolean",
+                    ));
                 }
             };
             let cycle_opt = match args.get("cycle") {
@@ -1106,12 +1121,16 @@ fn dispatch_wave3_op(
                 Some(Value::String(s)) => {
                     let trimmed = s.trim();
                     if let Err(e) = parse_hotkey_binding(trimmed) {
-                        return Some(IpcResponse::err(format!("invalid 'cycle' hotkey: {e}")));
+                        return Some(IpcResponse::invalid_arg(format!(
+                            "invalid 'cycle' hotkey: {e}"
+                        )));
                     }
                     Some(trimmed.to_string())
                 }
                 Some(_) => {
-                    return Some(IpcResponse::err("hotkeys_set 'cycle' must be a string"));
+                    return Some(IpcResponse::invalid_arg(
+                        "hotkeys_set 'cycle' must be a string",
+                    ));
                 }
             };
             let pause_opt = match args.get("pause") {
@@ -1119,16 +1138,20 @@ fn dispatch_wave3_op(
                 Some(Value::String(s)) => {
                     let trimmed = s.trim();
                     if let Err(e) = parse_hotkey_binding(trimmed) {
-                        return Some(IpcResponse::err(format!("invalid 'pause' hotkey: {e}")));
+                        return Some(IpcResponse::invalid_arg(format!(
+                            "invalid 'pause' hotkey: {e}"
+                        )));
                     }
                     Some(trimmed.to_string())
                 }
                 Some(_) => {
-                    return Some(IpcResponse::err("hotkeys_set 'pause' must be a string"));
+                    return Some(IpcResponse::invalid_arg(
+                        "hotkeys_set 'pause' must be a string",
+                    ));
                 }
             };
             if enabled_opt.is_none() && cycle_opt.is_none() && pause_opt.is_none() {
-                return Some(IpcResponse::err(
+                return Some(IpcResponse::invalid_arg(
                     "hotkeys_set requires at least one of 'enabled', 'cycle', or 'pause'",
                 ));
             }
@@ -1144,8 +1167,29 @@ fn dispatch_wave3_op(
             if let Some(p) = pause_opt {
                 next.hotkey_toggle_pause = p;
             }
+            match (
+                parse_hotkey_binding(&next.hotkey_cycle_preset),
+                parse_hotkey_binding(&next.hotkey_toggle_pause),
+            ) {
+                (Ok(cyc), Ok(pau)) if cyc == pau => {
+                    return Some(IpcResponse::invalid_arg(
+                        "hotkey 'cycle' and 'pause' must not use the same key combination",
+                    ));
+                }
+                (Err(e), _) => {
+                    return Some(IpcResponse::invalid_arg(format!(
+                        "invalid 'cycle' hotkey: {e}"
+                    )));
+                }
+                (_, Err(e)) => {
+                    return Some(IpcResponse::invalid_arg(format!(
+                        "invalid 'pause' hotkey: {e}"
+                    )));
+                }
+                _ => {}
+            }
             if let Err(e) = next.validate() {
-                return Some(IpcResponse::err(e.to_string()));
+                return Some(IpcResponse::invalid_arg(e.to_string()));
             }
             if let Err(e) = engine.request(|reply| EngineCommand::UpdateSettings {
                 settings: Box::new(next.clone()),
@@ -1154,7 +1198,7 @@ fn dispatch_wave3_op(
                 return Some(IpcResponse::err(e.to_string()));
             }
             let hk = if let Some(ref reload) = hooks.hotkey_reload {
-                reload()
+                reload(enabled_opt.is_some())
             } else {
                 read_live_hotkey_status(hooks, next.hotkeys_enabled)
             };

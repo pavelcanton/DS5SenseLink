@@ -1280,7 +1280,7 @@ impl GamesModsState {
                         .spawn(ui.ctx(), "ds5-save-backup-json", move |_| {
                             match eng.request(|reply| EngineCommand::ExportConfigBackup { reply }) {
                                 Ok(json) => match picker("ds5senselink_backup.json") {
-                                    Some(path) => match write_bounded_backup_json(&path, &json) {
+                                    Some(path) => match write_bounded_backup_json(&path, &json, lang) {
                                         Ok(leaf) => ModJobOutcome::Message(match lang {
                                             Lang::Ru => format!("Бэкап сохранён в файл: {leaf}"),
                                             Lang::En => format!("Backup saved to file: {leaf}"),

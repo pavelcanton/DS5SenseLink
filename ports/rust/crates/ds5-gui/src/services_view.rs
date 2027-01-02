@@ -751,10 +751,10 @@ fn lookup_bdm_from_serial(serial: &str, lang: Lang) -> Option<(bool, String)> {
     };
     let info = decode_board_revision(hw_code << 8, DUALSENSE_PID, 0x0402);
     let led_layout_txt = match (info.player_led_layout, lang) {
-        (PlayerLedLayout::Full, Lang::Ru) => "Стандартный (BDM-010/020)",
-        (PlayerLedLayout::Full, Lang::En) => "Standard (BDM-010/020)",
-        (PlayerLedLayout::Mirrored, Lang::Ru) => "Зеркальный (BDM-030+)",
-        (PlayerLedLayout::Mirrored, Lang::En) => "Mirrored (BDM-030+)",
+        (PlayerLedLayout::Full, Lang::Ru) => "Стандартный (BDM-010 / Edge)",
+        (PlayerLedLayout::Full, Lang::En) => "Standard (BDM-010 / Edge)",
+        (PlayerLedLayout::Mirrored, Lang::Ru) => "Зеркальный (BDM-020..060)",
+        (PlayerLedLayout::Mirrored, Lang::En) => "Mirrored (BDM-020..060)",
     };
     Some((
         true,

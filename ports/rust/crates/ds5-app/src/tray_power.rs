@@ -401,17 +401,22 @@ impl TrayPowerHandle {
 
     /// Returns an `Arc` hook callable by `NamedPipeServer` to synchronously reload hotkeys
     /// after `ctl hotkeys set` without retaining ownership of `TrayPowerHandle`.
-    pub fn hotkey_reload_hook(&self) -> Arc<dyn Fn() -> HotkeyStatus + Send + Sync> {
+    /// Passing `adopt_enabled = false` preserves `--hotkeys` CLI boot mode when `--enabled` was omitted.
+    pub fn hotkey_reload_hook(&self) -> Arc<dyn Fn(bool) -> HotkeyStatus + Send + Sync> {
         let live = Arc::clone(&self.live_hotkey_status);
         #[cfg(windows)]
         {
             let hwnd_slot = Arc::clone(&self.hwnd_raw);
             let reload_sync = Arc::clone(&self.reload_sync);
-            Arc::new(move || reload_hotkeys_via_handles(&hwnd_slot, &live, &reload_sync, true))
+            Arc::new(move |adopt_enabled| {
+                reload_hotkeys_via_handles(&hwnd_slot, &live, &reload_sync, adopt_enabled)
+            })
         }
         #[cfg(not(windows))]
         {
-            Arc::new(move || live.read().unwrap_or_else(|p| p.into_inner()).clone())
+            Arc::new(move |_adopt_enabled| {
+                live.read().unwrap_or_else(|p| p.into_inner()).clone()
+            })
         }
     }
 
@@ -549,7 +554,7 @@ impl Drop for TrayPowerHandle {
 #[cfg(windows)]
 mod win32_sta {
     use std::mem::size_of;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -1016,10 +1021,12 @@ mod win32_sta {
         };
 
         // Unique per-instance class name so parallel STA tests or restarts never collide on `UnregisterClassW`.
+        static NEXT_WNDCLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+        let wndclass_seq = NEXT_WNDCLASS_SEQ.fetch_add(1, Ordering::Relaxed);
         let class_str = format!(
             "DS5SenseLinkStaWnd_{}_{}\0",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
+            wndclass_seq
         );
         let class_wide: Vec<u16> = class_str.encode_utf16().collect();
         let class_name = PCWSTR(class_wide.as_ptr());

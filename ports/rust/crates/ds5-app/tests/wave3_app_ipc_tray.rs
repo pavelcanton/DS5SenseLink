@@ -184,6 +184,7 @@ fn wave3_autostart_controller_mock_backend_and_json_dialog_hooks() -> TestResult
     assert_ne!(save_opts & 0x0000_0040, 0, "FOS_FORCEFILESYSTEM required");
     assert_ne!(save_opts & 0x0000_0002, 0, "FOS_OVERWRITEPROMPT required");
     assert_ne!(save_opts & 0x0000_0800, 0, "FOS_PATHMUSTEXIST required");
+    assert_ne!(save_opts & 0x0010_0000, 0, "FOS_NODEREFERENCELINKS required");
 
     let open_opts = backup_json_open_dialog_options();
     assert_ne!(open_opts & 0x0000_0040, 0, "FOS_FORCEFILESYSTEM required");
@@ -696,6 +697,17 @@ fn wave3_cli_ctl_json_envelopes_exit_codes_and_help_contracts() -> TestResult {
         &["DS5SenseLink", "ctl", "--json", "hotkeys", "set"][..],
         &["DS5SenseLink", "ctl", "--json", "hotkeys", "set", "--cycle", "F9"][..],
         &["DS5SenseLink", "ctl", "--json", "hotkeys", "set", "--pause", "NotAKey"][..],
+        &[
+            "DS5SenseLink",
+            "ctl",
+            "--json",
+            "hotkeys",
+            "set",
+            "--cycle",
+            "Ctrl+Alt+F9",
+            "--pause",
+            "alt+control+f9",
+        ][..],
         &["DS5SenseLink", "ctl", "--json", "profile", "save-current", "   "][..],
         &["DS5SenseLink", "ctl", "--json", "mod", "plan", "   "][..],
         &[
@@ -827,6 +839,32 @@ fn wave3_cli_ctl_json_envelopes_exit_codes_and_help_contracts() -> TestResult {
     let hk2_json: Value = serde_json::from_slice(&hk2.stdout)?;
     assert_eq!(hk2_json["data"]["enabled"], false);
 
+    // Server-side duplicate hotkey check (setting --cycle to current --pause in different case/order) -> rc=2 + invalid_argument
+    let dup_hk = cmd_in_sandbox()
+        .args([
+            "ctl",
+            "--pipe-name",
+            &unique_pipe,
+            "--json",
+            "hotkeys",
+            "set",
+            "--cycle",
+            "shift+alt+control+f22",
+        ])
+        .output()?;
+    assert_eq!(
+        dup_hk.status.code(),
+        Some(2),
+        "duplicate normalized hotkey combo must exit with semantic rc=2, stdout={}, stderr={}",
+        String::from_utf8_lossy(&dup_hk.stdout),
+        String::from_utf8_lossy(&dup_hk.stderr)
+    );
+    assert!(dup_hk.stderr.is_empty());
+    let dup_hk_json: Value = serde_json::from_slice(&dup_hk.stdout)?;
+    assert_eq!(dup_hk_json["schema_version"], 1);
+    assert_eq!(dup_hk_json["ok"], false);
+    assert_eq!(dup_hk_json["error_code"], "invalid_argument");
+
     // `ctl --json mod plan oldkrab_rdr2_dualsense`
     let plan = cmd_in_sandbox()
         .args([
@@ -895,5 +933,140 @@ fn wave3_cli_ctl_json_envelopes_exit_codes_and_help_contracts() -> TestResult {
         let _ = c.kill();
         let _ = c.wait();
     }
+    Ok(())
+}
+
+#[test]
+fn wave3_hotkeys_boot_mode_preserved_on_cycle_update_and_duplicate_combo_rejected() -> TestResult {
+    let tmp = TempDirGuard::new("ds5_w3_hk_boot_dup");
+    let mock = Arc::new(MockTransport::new(ConnectionMode::Usb));
+    let mut rt = EngineRuntime::start(
+        mock,
+        EngineConfig {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..EngineConfig::default()
+        },
+        Some(Box::new(MockProcessWindowProbe::default())),
+        None,
+    )?;
+    let handle = rt.handle();
+    let overlay = OverlayServerHandle::new();
+    let show_req = Arc::new(AtomicBool::new(false));
+    let shut_req = Arc::new(AtomicBool::new(false));
+    let wakeup = Arc::new((Mutex::new(()), Condvar::new()));
+
+    // Ensure settings.hotkeys_enabled is false, with rare non-colliding initial bindings
+    let mut init_settings = handle.snapshot().settings.clone();
+    init_settings.hotkeys_enabled = false;
+    init_settings.hotkey_cycle_preset = "Ctrl+Alt+Shift+F19".into();
+    init_settings.hotkey_toggle_pause = "Ctrl+Alt+Shift+F20".into();
+    handle.request(|reply| EngineCommand::UpdateSettings {
+        settings: Box::new(init_settings),
+        reply: Some(reply),
+    })?;
+
+    // Boot STA with `--hotkeys` CLI mode enabled while settings.hotkeys_enabled == false
+    let tray = TrayPowerHandle::start(TrayPowerConfig {
+        enable_tray_icon: false,
+        enable_hotkeys: true,
+        engine: handle.clone(),
+        overlay: overlay.clone(),
+        show_request: Arc::clone(&show_req),
+        shutdown_request: Arc::clone(&shut_req),
+        wakeup: Some(Arc::clone(&wakeup)),
+    })?;
+    let boot_hk = tray.get_hotkey_status(2.0)?;
+    assert!(
+        boot_hk.enabled,
+        "CLI --hotkeys boot mode must start with hotkeys enabled: {boot_hk:?}"
+    );
+
+    // Concurrent second STA pump starts cleanly with unique monotonic WNDCLASS suffix
+    let tray2 = TrayPowerHandle::start(TrayPowerConfig {
+        enable_tray_icon: false,
+        enable_hotkeys: false,
+        engine: handle.clone(),
+        overlay: overlay.clone(),
+        show_request: Arc::clone(&show_req),
+        shutdown_request: Arc::clone(&shut_req),
+        wakeup: None,
+    })?;
+    let _ = tray2.get_hotkey_status(2.0)?;
+    tray2.stop();
+
+    let hooks = IpcRuntimeHooks {
+        hotkey_status: Some(tray.shared_hotkey_status()),
+        hotkey_reload: Some(tray.hotkey_reload_hook()),
+        autostart_controller: None,
+    };
+    let call = |op: &str, args: Value| {
+        let ctx = IpcDispatchContext {
+            engine: &handle,
+            overlay: &overlay,
+            show_request: &show_req,
+            wakeup: Some(&wakeup),
+            headless: true,
+        };
+        dispatch_ipc_request_with_hooks(
+            IpcRequest {
+                op: op.into(),
+                args,
+            },
+            &ctx,
+            &hooks,
+        )
+        .0
+    };
+
+    // 1. Updating --cycle WITHOUT --enabled MUST preserve `--hotkeys` boot mode (`enabled == true`)!
+    let updated = call("hotkeys_set", json!({"cycle": "Ctrl+Alt+Shift+F21"}));
+    assert!(updated.ok, "cycle update failed: {}", updated.message);
+    assert_eq!(
+        updated.data["enabled"], true,
+        "updating --cycle without --enabled must NOT overwrite --hotkeys boot mode: {updated:?}"
+    );
+    assert_eq!(updated.data["cycle_preset"], "Ctrl+Alt+Shift+F21");
+    #[cfg(windows)]
+    {
+        assert_eq!(updated.data["cycle_preset_registered"], true);
+        assert_eq!(updated.data["toggle_pause_registered"], true);
+    }
+
+    // 2. Reject duplicate normalized (mods, vk) combos via both explicit pair and against current binding
+    let dup_both = call(
+        "hotkeys_set",
+        json!({
+            "cycle": "Ctrl+Alt+Shift+F23",
+            "pause": "shift+control+alt+f23"
+        }),
+    );
+    assert!(!dup_both.ok, "equal normalized cycle/pause must be rejected");
+    assert_eq!(dup_both.error_code.as_deref(), Some("invalid_argument"));
+
+    let dup_against_existing = call("hotkeys_set", json!({"pause": "alt+shift+control+f21"}));
+    assert!(
+        !dup_against_existing.ok,
+        "setting pause equal to existing normalized cycle must be rejected"
+    );
+    assert_eq!(
+        dup_against_existing.error_code.as_deref(),
+        Some("invalid_argument")
+    );
+    // Existing settings & boot mode untouched after rejected call
+    assert_eq!(
+        handle.snapshot().settings.hotkey_toggle_pause,
+        "Ctrl+Alt+Shift+F20"
+    );
+
+    // 3. Explicit `--enabled false` still cleanly disables hotkeys even when settings.hotkeys_enabled was already false
+    let disabled = call("hotkeys_set", json!({"enabled": false}));
+    assert!(disabled.ok, "explicit disable failed: {}", disabled.message);
+    assert_eq!(disabled.data["enabled"], false);
+    assert_eq!(disabled.data["cycle_preset_registered"], false);
+    assert_eq!(disabled.data["toggle_pause_registered"], false);
+
+    tray.stop();
+    overlay.stop();
+    rt.stop();
     Ok(())
 }

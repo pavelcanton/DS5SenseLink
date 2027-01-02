@@ -1361,13 +1361,26 @@ pub fn run_ctl(params: CtlInvokeParams) -> Result<(), CliError> {
                             "specify at least one of --enabled, --cycle, or --pause",
                         ));
                     }
-                    if let Some(ref c) = cycle {
-                        tray_power::parse_hotkey_binding(c)
-                            .map_err(|e| CliError::invalid_arg(format!("invalid --cycle: {e}")))?;
-                    }
-                    if let Some(ref p) = pause {
-                        tray_power::parse_hotkey_binding(p)
-                            .map_err(|e| CliError::invalid_arg(format!("invalid --pause: {e}")))?;
+                    let parsed_cycle = cycle
+                        .as_deref()
+                        .map(|c| {
+                            tray_power::parse_hotkey_binding(c)
+                                .map_err(|e| CliError::invalid_arg(format!("invalid --cycle: {e}")))
+                        })
+                        .transpose()?;
+                    let parsed_pause = pause
+                        .as_deref()
+                        .map(|p| {
+                            tray_power::parse_hotkey_binding(p)
+                                .map_err(|e| CliError::invalid_arg(format!("invalid --pause: {e}")))
+                        })
+                        .transpose()?;
+                    if let (Some(c), Some(p)) = (parsed_cycle, parsed_pause)
+                        && c == p
+                    {
+                        return Err(CliError::invalid_arg(
+                            "hotkey --cycle and --pause must not use the same key combination",
+                        ));
                     }
                     IpcRequest {
                         op: "hotkeys_set".into(),
@@ -1521,8 +1534,14 @@ pub fn run_ctl(params: CtlInvokeParams) -> Result<(), CliError> {
         return emit_ctl_client_error(json_out, write_err);
     }
 
+    let is_invalid_arg_resp = !resp.ok && resp.error_code.as_deref() == Some("invalid_argument");
     if json_out {
-        emit_ctl_json_response(&resp, (!resp.ok).then_some("ipc_error"));
+        let code = if is_invalid_arg_resp {
+            Some("invalid_argument")
+        } else {
+            (!resp.ok).then_some("ipc_error")
+        };
+        emit_ctl_json_response(&resp, code);
     } else if resp.ok {
         if is_overlay_url && resp.data.get("overlay_running") == Some(&Value::Bool(false)) {
             eprintln!(
@@ -1542,6 +1561,13 @@ pub fn run_ctl(params: CtlInvokeParams) -> Result<(), CliError> {
 
     if resp.ok {
         Ok(())
+    } else if is_invalid_arg_resp {
+        let err = CliError::invalid_arg(resp.message);
+        Err(if json_out {
+            err.with_json_emitted()
+        } else {
+            err
+        })
     } else if json_out {
         // CONCURRENCY-015: JSON error already emitted on stdout; avoid double-printing on stderr!
         Err(CliError::runtime(resp.message).with_json_emitted())

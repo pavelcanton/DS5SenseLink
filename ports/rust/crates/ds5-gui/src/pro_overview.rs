@@ -372,7 +372,7 @@ impl ProOverviewState {
                 let is_bt_mode = snap.device.connection_mode == ConnectionMode::Bluetooth
                     || (snap.device.connection_mode == ConnectionMode::Mock
                         && snap.device.path.ends_with("/bluetooth"));
-                let can_disconnect_bt = is_bt_mode && !snap.bt_disconnect_busy;
+                let can_disconnect_bt = is_bt_mode && snap.connected && !snap.bt_disconnect_busy;
                 if ui
                     .add_enabled(
                         can_disconnect_bt,

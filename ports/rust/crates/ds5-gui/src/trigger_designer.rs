@@ -1138,10 +1138,10 @@ impl TriggerDesignerState {
                         }
                         DeckBindKind::CycleTriggerPreset => DeckAction::CycleTriggerPreset {
                             presets: vec![
-                                "off".into(),
-                                "light_trigger".into(),
-                                "heavy_rifle".into(),
-                                "bow_draw".into(),
+                                "default".into(),
+                                "fps_shooter".into(),
+                                "racing_sim".into(),
+                                "bow_adventure".into(),
                             ],
                         },
                         DeckBindKind::Clear => DeckAction::None,

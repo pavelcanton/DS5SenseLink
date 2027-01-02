@@ -2,10 +2,10 @@
 //! severity-typed toast banners (`QW-UI-05`), and RAII-joined background workers (`CONCURRENCY-012`).
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Component, Path};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use ds5_doctor::{CheckStatus, DoctorActionId};
 use ds5_mods::{ModCatalogEntry, ModOpErrorCode, ModsError, resolve_mod_page_url};
 use ds5_overlay::OverlayError;
 use ds5_protocol::recipes::DecodedRecipe;
+use ds5_safety::paths::{is_windows_reserved_filename, rename_with_retry};
 use ds5_safety::pii::scrub_pii;
 use ds5_safety::reparse::refuse_symlink_or_reparse;
 use ds5_transport::ConnectionMode;
@@ -857,22 +858,89 @@ impl<T: Send + 'static> ManagedWorker<T> {
     }
 }
 
-pub(crate) fn write_bounded_backup_json(path: &Path, json: &str) -> Result<String, String> {
+pub fn write_bounded_backup_json(path: &Path, json: &str, lang: Lang) -> Result<String, String> {
+    static BACKUP_WRITE_NONCE: AtomicU64 = AtomicU64::new(1);
+
     if json.len() > MAX_BACKUP_JSON_FILE_BYTES {
-        return Err("Backup JSON exceeds 2 MiB limit".into());
+        return Err(match lang {
+            Lang::Ru => "Резервная копия JSON превышает лимит безопасности 2 МБ".to_string(),
+            Lang::En => "Backup JSON exceeds 2 MiB safety limit".to_string(),
+        });
     }
-    if let Some(parent) = path.parent() {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.contains('\0')) {
+        return Err(match lang {
+            Lang::Ru => "Некорректный путь для сохранения резервной копии".to_string(),
+            Lang::En => "Invalid backup destination path".to_string(),
+        });
+    }
+    let Some(leaf_raw) = path.file_name().and_then(|s| s.to_str()) else {
+        return Err(match lang {
+            Lang::Ru => "Некорректное имя файла резервной копии".to_string(),
+            Lang::En => "Invalid backup destination filename".to_string(),
+        });
+    };
+    if is_windows_reserved_filename(leaf_raw)
+        || path.components().any(|comp| {
+            matches!(comp, Component::Normal(seg) if is_windows_reserved_filename(&seg.to_string_lossy()))
+        })
+    {
+        return Err(match lang {
+            Lang::Ru => "Зарезервированное имя устройства Windows запрещено".to_string(),
+            Lang::En => "Refusing Windows reserved device filename for backup JSON".to_string(),
+        });
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         refuse_symlink_or_reparse(parent).map_err(|e| sanitize_ui_message(&e.to_string()))?;
     }
-    if path.exists() {
-        refuse_symlink_or_reparse(path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    // Unconditional symlink/reparse check so dangling symlinks are always refused.
+    refuse_symlink_or_reparse(path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(match lang {
+                    Lang::Ru => "Запись резервной копии по символьной ссылке запрещена".to_string(),
+                    Lang::En => "Refusing to write backup JSON through a symlink".to_string(),
+                });
+            }
+            if !meta.is_file() {
+                return Err(match lang {
+                    Lang::Ru => "Выбранный путь не является обычным файлом".to_string(),
+                    Lang::En => "Selected backup destination is not a regular file".to_string(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(sanitize_ui_message(&e.to_string())),
     }
-    std::fs::write(path, json.as_bytes()).map_err(|e| sanitize_ui_message(&e.to_string()))?;
-    let leaf = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("backup.json");
-    Ok(sanitize_ui_message(leaf))
+
+    let pid = std::process::id();
+    let seq = BACKUP_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".ds5_backup.{pid}.{seq}.tmp"));
+    refuse_symlink_or_reparse(&tmp_path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+
+    let mut fh = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    if let Err(e) = fh.write_all(json.as_bytes()).and_then(|()| fh.sync_all()) {
+        drop(fh);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(sanitize_ui_message(&e.to_string()));
+    }
+    drop(fh);
+
+    if let Err(e) = refuse_symlink_or_reparse(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(sanitize_ui_message(&e.to_string()));
+    }
+    if let Err(e) = rename_with_retry(&tmp_path, path, 6) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(sanitize_ui_message(&e.to_string()));
+    }
+    Ok(sanitize_ui_message(leaf_raw))
 }
 
 pub(crate) fn read_bounded_backup_json(path: &Path, lang: Lang) -> Result<(String, String), String> {

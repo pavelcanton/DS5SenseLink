@@ -18,7 +18,7 @@ use ds5_transport::{
     BtDisconnectBackend, BtDisconnectError, BtDisconnectOutcome, ConnectionMode, MockTransport,
 };
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -308,6 +308,8 @@ fn wave3_pro_overview_bt_disconnect_power_hotkeys_and_no_empty_dongle_frame() ->
         snap_after_bt.last_bt_disconnect_status.is_some(),
         "DisconnectBluetooth should populate last_bt_disconnect_status"
     );
+    // Re-layout after `last_bt_disconnect_status` banner renders so subsequent click coords stay aligned.
+    harness.run_steps(2);
 
     // Toggle Power & Battery LED settings
     for lbl in [
@@ -555,11 +557,26 @@ fn wave3_trigger_lab_galloping_machine_and_all_four_deck_zones() -> TestResult {
         .cloned()
         .ok_or("deck_zones_test missing")?;
     let ov = prof.deck_overrides.ok_or("deck_overrides missing")?;
-    assert!(
-        matches!(ov.touchpad_left_zone, DeckAction::CycleTriggerPreset { .. }),
-        "Touchpad Left should be bound to CycleTriggerPreset, got {:?}",
-        ov.touchpad_left_zone
+    let expected_presets: Vec<String> = vec![
+        "default".into(),
+        "fps_shooter".into(),
+        "racing_sim".into(),
+        "bow_adventure".into(),
+    ];
+    assert_eq!(
+        ov.touchpad_left_zone,
+        DeckAction::CycleTriggerPreset {
+            presets: expected_presets.clone(),
+        },
+        "Touchpad Left should be bound to CycleTriggerPreset with real curated profile IDs"
     );
+    let snap = engine.snapshot();
+    for preset_id in &expected_presets {
+        assert!(
+            snap.profiles.iter().any(|p| p.id == *preset_id),
+            "CycleTriggerPreset entry '{preset_id}' must match a real curated profile"
+        );
+    }
 
     rt.stop();
     Ok(())
@@ -834,6 +851,323 @@ fn wave3_mod_hub_badges_bundle_preview_and_ru_en_parity() -> TestResult {
         firmware_advisory: None,
     });
     assert!(snapshot_ui_changed(&base, &bdm_no_adv));
+
+    rt.stop();
+    Ok(())
+}
+
+#[test]
+fn wave3_write_bounded_backup_json_atomic_reserved_symlink_and_ru_limit() -> TestResult {
+    use ds5_gui::human_error::write_bounded_backup_json;
+
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("backup.json");
+
+    // 1. Atomic write to new file and atomic overwrite of existing file (no leftover sibling .tmp)
+    let leaf1 = write_bounded_backup_json(&dest, "{\"version\":1}", Lang::En)
+        .map_err(|e| format!("initial atomic write failed: {e}"))?;
+    assert_eq!(leaf1, "backup.json");
+    assert_eq!(std::fs::read_to_string(&dest)?, "{\"version\":1}");
+
+    let leaf2 = write_bounded_backup_json(&dest, "{\"version\":2}", Lang::Ru)
+        .map_err(|e| format!("overwrite atomic write failed: {e}"))?;
+    assert_eq!(leaf2, "backup.json");
+    assert_eq!(std::fs::read_to_string(&dest)?, "{\"version\":2}");
+
+    let leftover_tmps: Vec<_> = std::fs::read_dir(tmp.path())?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "atomic write must not leave sibling temp files behind: {leftover_tmps:?}"
+    );
+
+    // 2. Oversized > 2 MiB payload rejected with localized RU & EN messages
+    let oversized = "x".repeat((2 * 1024 * 1024) + 1);
+    let Err(err_en) = write_bounded_backup_json(&dest, &oversized, Lang::En) else {
+        return Err("oversized EN backup must be rejected".into());
+    };
+    assert!(err_en.contains("2 MiB"), "unexpected EN limit error: {err_en}");
+    let Err(err_ru) = write_bounded_backup_json(&dest, &oversized, Lang::Ru) else {
+        return Err("oversized RU backup must be rejected".into());
+    };
+    assert!(
+        has_cyrillic(&err_ru) && err_ru.contains("2 МБ"),
+        "RU 2 MiB limit error must be localized in Russian: {err_ru}"
+    );
+    // Original file content preserved intact on rejected write
+    assert_eq!(std::fs::read_to_string(&dest)?, "{\"version\":2}");
+
+    // 3. Windows reserved device filenames refused
+    for reserved in [
+        tmp.path().join("CON"),
+        tmp.path().join("CON.json"),
+        tmp.path().join("NUL.json"),
+        tmp.path().join("COM1.json"),
+        tmp.path().join("LPT1.json"),
+        tmp.path().join("aux.json"),
+        tmp.path().join("CON").join("backup.json"),
+    ] {
+        assert!(
+            write_bounded_backup_json(&reserved, "{}", Lang::En).is_err(),
+            "reserved filename must be refused: {}",
+            reserved.display()
+        );
+    }
+
+    // 4. Existing directory refused
+    assert!(write_bounded_backup_json(tmp.path(), "{}", Lang::En).is_err());
+
+    // 5. Reparse point (NTFS directory junction) and dangling symlink refusal
+    #[cfg(windows)]
+    {
+        let real_dir = tmp.path().join("real_target_dir");
+        std::fs::create_dir_all(&real_dir)?;
+        let junction_dir = tmp.path().join("junction_dir");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .output()?;
+        assert!(
+            mk.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+        let escaped = junction_dir.join("escaped.json");
+        let res = write_bounded_backup_json(&escaped, "{\"escaped\":true}", Lang::En);
+        let _ = std::fs::remove_dir(&junction_dir);
+        assert!(
+            res.is_err(),
+            "write through NTFS junction reparse point must be refused"
+        );
+        assert!(
+            !real_dir.join("escaped.json").exists(),
+            "no file may be written into junction target"
+        );
+
+        let dangling_target = tmp.path().join("never_create_me.json");
+        let dangling_link = tmp.path().join("dangling_backup.json");
+        if std::os::windows::fs::symlink_file(&dangling_target, &dangling_link).is_ok() {
+            let sym_res = write_bounded_backup_json(&dangling_link, "{\"pwn\":true}", Lang::En);
+            let _ = std::fs::remove_file(&dangling_link);
+            assert!(
+                sym_res.is_err(),
+                "write through dangling symlink must be refused"
+            );
+            assert!(
+                !dangling_target.exists(),
+                "dangling symlink target must never be created"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let dangling_target = tmp.path().join("never_create_me.json");
+        let dangling_link = tmp.path().join("dangling_backup.json");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link)?;
+        assert!(write_bounded_backup_json(&dangling_link, "{\"pwn\":true}", Lang::En).is_err());
+        assert!(!dangling_target.exists());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn wave3_bt_disconnect_disabled_when_disconnected_and_bdm020_led_layout_labels() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    // 1. After Bluetooth disconnects (`snap.connected == false`, `bt_disconnect_busy == false`),
+    //    Disconnect BT button must become disabled in Pro Overview (matching tray_power.rs).
+    let mock_bt = Arc::new(MockTransport::new(ConnectionMode::Bluetooth).with_synthetic_bt_mac());
+    let mut rt = EngineRuntime::start_with_bt_backend(
+        mock_bt,
+        EngineConfig {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..EngineConfig::default()
+        },
+        None,
+        None,
+        Arc::new(MockBtBackend),
+    )?;
+    let engine = rt.handle();
+    let init_ctx = egui::Context::default();
+    let app = StudioApp::new_with_hooks(
+        &init_ctx,
+        StudioLaunchConfig {
+            engine: engine.clone(),
+            overlay: OverlayServerHandle::new(),
+            show_request: Arc::new(AtomicBool::new(false)),
+            shutdown_request: Arc::new(AtomicBool::new(false)),
+            renderer: RendererChoice::Auto,
+            zip_picker: None,
+        },
+        None,
+        GuiEnv {
+            data_dir: Some(tmp.path().to_path_buf()),
+            http_fetcher: None,
+            tray_close_to_background: false,
+        },
+        StudioPlatformHooks::default(),
+    );
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1280.0, 960.0))
+        .with_context_setup(configure_cyrillic_fonts)
+        .build_ui_state(|ui, state: &mut StudioApp| state.render_ui(ui), app);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().configure_view(
+        &ctx,
+        StudioTheme::Ps5Dark,
+        Lang::En,
+        UiMode::Pro,
+        StudioTab::Overview,
+    );
+    harness.run_steps(2);
+
+    assert!(engine.snapshot().connected);
+    let disc_btn_connected = harness
+        .query_by_label(Tr::DisconnectBtBtn.get(Lang::En))
+        .ok_or("Disconnect BT button missing in Pro Overview")?;
+    assert!(
+        !disc_btn_connected.accesskit_node().is_disabled(),
+        "Disconnect BT button should be enabled while connected over Bluetooth"
+    );
+
+    // Disconnect Bluetooth and wait for snap.connected == false && !snap.bt_disconnect_busy
+    let _ = engine.send(EngineCommand::DisconnectBluetooth { reply: None });
+    let snap_after = wait_until(&engine, |s| !s.connected && !s.bt_disconnect_busy);
+    assert!(!snap_after.connected && !snap_after.bt_disconnect_busy);
+    harness.run_steps(2);
+
+    let disc_btn_disconnected = harness
+        .query_by_label(Tr::DisconnectBtBtn.get(Lang::En))
+        .ok_or("Disconnect BT button missing after disconnect")?;
+    assert!(
+        disc_btn_disconnected.accesskit_node().is_disabled(),
+        "Disconnect BT button must be disabled when snap.connected == false"
+    );
+
+    // 2. Services/Guide view serial lookup labels match ds5-protocol::hardware::decode_board_revision:
+    //    BDM-010 -> Standard (BDM-010 / Edge), BDM-020..060 -> Mirrored (BDM-020..060)
+    harness.state_mut().configure_view(
+        &ctx,
+        StudioTheme::Ps5Dark,
+        Lang::En,
+        UiMode::Pro,
+        StudioTab::OverlayGuide,
+    );
+    harness.run_steps(2);
+
+    {
+        let ser_box = harness
+            .query_by_label_contains("Board Revision")
+            .ok_or("Serial lookup TextEdit missing")?;
+        ser_box.scroll_to_me();
+    }
+    harness.run_steps(2);
+    {
+        let ser_box = harness
+            .query_by_label_contains("Board Revision")
+            .ok_or("Serial lookup TextEdit missing after scroll")?;
+        ser_box.click();
+        ser_box.type_text("F1323001A12345678");
+    }
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("BDM-010 · Player LEDs: Standard (BDM-010 / Edge)")
+            .is_some(),
+        "BDM-010 must report Standard (BDM-010 / Edge)"
+    );
+
+    // Switch to BDM-010 in RU -> Стандартный (BDM-010 / Edge)
+    harness.state_mut().configure_view(
+        &ctx,
+        StudioTheme::Ps5Dark,
+        Lang::Ru,
+        UiMode::Pro,
+        StudioTab::OverlayGuide,
+    );
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("BDM-010 · Индикаторы LED: Стандартный (BDM-010 / Edge)")
+            .is_some(),
+        "BDM-010 RU label must report Стандартный (BDM-010 / Edge)"
+    );
+
+    // Now test BDM-020 (2nd char '2') in a fresh StudioApp -> Mirrored (BDM-020..060) in EN and RU
+    let app_bdm20 = StudioApp::new_with_hooks(
+        &init_ctx,
+        StudioLaunchConfig {
+            engine: rt.handle(),
+            overlay: OverlayServerHandle::new(),
+            show_request: Arc::new(AtomicBool::new(false)),
+            shutdown_request: Arc::new(AtomicBool::new(false)),
+            renderer: RendererChoice::Auto,
+            zip_picker: None,
+        },
+        None,
+        GuiEnv {
+            data_dir: Some(tmp.path().to_path_buf()),
+            http_fetcher: None,
+            tray_close_to_background: false,
+        },
+        StudioPlatformHooks::default(),
+    );
+    let mut harness2 = Harness::builder()
+        .with_size(egui::vec2(1280.0, 960.0))
+        .with_context_setup(configure_cyrillic_fonts)
+        .build_ui_state(|ui, state: &mut StudioApp| state.render_ui(ui), app_bdm20);
+    let ctx2 = harness2.ctx.clone();
+    harness2.state_mut().configure_view(
+        &ctx2,
+        StudioTheme::Ps5Dark,
+        Lang::En,
+        UiMode::Pro,
+        StudioTab::OverlayGuide,
+    );
+    harness2.run_steps(2);
+    {
+        let ser_box = harness2
+            .query_by_label_contains("Board Revision")
+            .ok_or("Serial lookup TextEdit missing for BDM-020")?;
+        ser_box.scroll_to_me();
+    }
+    harness2.run_steps(2);
+    {
+        let ser_box = harness2
+            .query_by_label_contains("Board Revision")
+            .ok_or("Serial lookup TextEdit missing for BDM-020 after scroll")?;
+        ser_box.click();
+        ser_box.type_text("F2323001A12345678");
+    }
+    harness2.run_steps(2);
+    assert!(
+        harness2
+            .query_by_label_contains("BDM-020 · Player LEDs: Mirrored (BDM-020..060)")
+            .is_some(),
+        "BDM-020 EN label must report Mirrored (BDM-020..060)"
+    );
+    harness2.state_mut().configure_view(
+        &ctx2,
+        StudioTheme::Ps5Dark,
+        Lang::Ru,
+        UiMode::Pro,
+        StudioTab::OverlayGuide,
+    );
+    harness2.run_steps(2);
+    assert!(
+        harness2
+            .query_by_label_contains("BDM-020 · Индикаторы LED: Зеркальный (BDM-020..060)")
+            .is_some(),
+        "BDM-020 RU label must report Зеркальный (BDM-020..060)"
+    );
 
     rt.stop();
     Ok(())
