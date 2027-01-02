@@ -24,21 +24,23 @@ use ds5_core::{
     ProfileConfig, derive_unique_profile_slug,
 };
 use ds5_mods::{
-    CatalogGame, CatalogManager, DetectedGameInstall, HttpFetcher, InstalledModManifest,
-    ModCatalogEntry, ModHealthStatus, ModInstaller, SafeRustlsFetcher,
-    is_floating_latest_release_url, sanitize_mod_id, scan_installed_games,
+    BundleInstallReport, CatalogGame, CatalogManager, DetectedGameInstall, HttpFetcher,
+    InstalledModManifest, ModCatalogEntry, ModHealthStatus, ModInstallPlan, ModInstaller,
+    SafeRustlsFetcher, is_floating_latest_release_url, sanitize_mod_id, scan_installed_games,
     sync_catalogs_from_github, validate_allowlisted_https_url,
 };
 use ds5_safety::paths::{is_windows_reserved_filename, resolve_user_data_dir, validate_safe_game_dir};
 use ds5_safety::reparse::refuse_symlink_or_reparse;
-use egui::{RichText, Ui};
+use egui::{Key, RichText, Ui};
 
+use crate::audio_view::is_system_noise_exe;
 use crate::human_error::{
     ManagedWorker, WorkerPoll, dispatch_settings_preserving_safety, humanize_core_error,
-    humanize_mods_error, sanitize_ui_message,
+    humanize_mods_error, read_bounded_backup_json, sanitize_ui_message, write_bounded_backup_json,
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{Palette, inner_frame, pill_badge, show_full_width_card};
+use crate::{JsonOpenPickerFn, JsonSavePickerFn};
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstalledModEntry {
@@ -108,9 +110,18 @@ pub(crate) enum ModJobOutcome {
         raw_json: String,
         res: Result<BackupImportDiff, ds5_core::CoreError>,
     },
+    BackupFileLoaded {
+        raw_json: String,
+        leaf: String,
+        res: Result<BackupImportDiff, ds5_core::CoreError>,
+    },
     BackupImported(Result<(), ds5_core::CoreError>),
     ProfileSaved {
         slug: String,
+        res: Result<(), ds5_core::CoreError>,
+    },
+    CurrentSavedToProfile {
+        profile_id: String,
         res: Result<(), ds5_core::CoreError>,
     },
     ProfileDeleted {
@@ -118,6 +129,12 @@ pub(crate) enum ModJobOutcome {
         res: Result<(), ds5_core::CoreError>,
     },
     AutoChainsSaved(Result<(), ds5_core::CoreError>),
+    BundlePlanReady(Result<ModInstallPlan, ds5_core::CoreError>),
+    BundleInstalled {
+        mods: Vec<InstalledModEntry>,
+        has_pending_tx: bool,
+        res: Result<BundleInstallReport, ds5_core::CoreError>,
+    },
     Message(String),
 }
 
@@ -131,10 +148,10 @@ pub(crate) struct GamesModsState {
     chain_haptics: bool,
     chain_dsu: bool,
     chain_dsx: bool,
-    games: Vec<CatalogGame>,
+    pub(crate) games: Vec<CatalogGame>,
     pub(crate) mods: Vec<ModCatalogEntry>,
     builtins_map: BTreeMap<String, ProfileConfig>,
-    detected_installs: Vec<DetectedGameInstall>,
+    pub(crate) detected_installs: Vec<DetectedGameInstall>,
     pub(crate) installed_mods: Vec<InstalledModEntry>,
     pub(crate) has_pending_tx: bool,
     backup_json_buf: String,
@@ -145,18 +162,22 @@ pub(crate) struct GamesModsState {
     pub(crate) selected_zip_path: Option<PathBuf>,
     pub(crate) staged_meta: Option<StagedZipMeta>,
     pub(crate) target_game_dir_buf: String,
+    pub(crate) selected_target_game_id: Option<String>,
+    pub(crate) active_bundle_plan: Option<ModInstallPlan>,
     pub(crate) status_msg: String,
     pub(crate) worker: ManagedWorker<ModJobOutcome>,
     pub(crate) installed_loaded: bool,
     data_dir_override: Option<PathBuf>,
     pub(crate) fetcher_override: Option<Arc<dyn HttpFetcher>>,
+    json_save_picker: Option<JsonSavePickerFn>,
+    json_open_picker: Option<JsonOpenPickerFn>,
     shared_installer: Option<Arc<ModInstaller>>,
 }
 
 impl Default for GamesModsState {
     fn default() -> Self {
         let data_dir = resolve_user_data_dir(false).ok();
-        Self::new_with_env(data_dir, None)
+        Self::new_with_hooks(data_dir, None, None, None)
     }
 }
 
@@ -240,9 +261,11 @@ pub(crate) fn load_installed_entries(
 }
 
 impl GamesModsState {
-    pub(crate) fn new_with_env(
+    pub(crate) fn new_with_hooks(
         data_dir_override: Option<PathBuf>,
         fetcher_override: Option<Arc<dyn HttpFetcher>>,
+        json_save_picker: Option<JsonSavePickerFn>,
+        json_open_picker: Option<JsonOpenPickerFn>,
     ) -> Self {
         let catalogs_dir = data_dir_override.as_ref().map(|d| d.join("catalogs"));
         let (games, mods) = CatalogManager::load_bundled(catalogs_dir.as_deref())
@@ -272,11 +295,15 @@ impl GamesModsState {
             selected_zip_path: None,
             staged_meta: None,
             target_game_dir_buf: String::new(),
+            selected_target_game_id: None,
+            active_bundle_plan: None,
             status_msg: String::new(),
             worker: ManagedWorker::default(),
             installed_loaded: false,
             data_dir_override,
             fetcher_override,
+            json_save_picker,
+            json_open_picker,
             shared_installer: None,
         }
     }
@@ -402,6 +429,26 @@ impl GamesModsState {
                 ModJobOutcome::BackupPreviewed { res: Err(e), .. } => {
                     self.status_msg = humanize_core_error(lang, &e);
                 }
+                ModJobOutcome::BackupFileLoaded {
+                    raw_json,
+                    leaf,
+                    res: Ok(diff),
+                } => {
+                    self.backup_json_buf = raw_json.clone();
+                    self.pending_backup_diff = Some((diff, raw_json));
+                    self.status_msg = match lang {
+                        Lang::Ru => format!("Загружен файл бэкапа: {}", sanitize_ui_message(&leaf)),
+                        Lang::En => format!("Loaded backup file: {}", sanitize_ui_message(&leaf)),
+                    };
+                }
+                ModJobOutcome::BackupFileLoaded {
+                    raw_json,
+                    res: Err(e),
+                    ..
+                } => {
+                    self.backup_json_buf = raw_json;
+                    self.status_msg = humanize_core_error(lang, &e);
+                }
                 ModJobOutcome::BackupImported(Ok(())) => {
                     self.status_msg = match lang {
                         Lang::Ru => "Резервная копия конфига успешно применена".into(),
@@ -415,8 +462,60 @@ impl GamesModsState {
                         Lang::En => format!("Saved profile '{slug}'"),
                     };
                 }
-                ModJobOutcome::ProfileSaved { res: Err(e), .. } => {
+                ModJobOutcome::ProfileSaved { res: Err(e), .. }
+                | ModJobOutcome::CurrentSavedToProfile { res: Err(e), .. } => {
                     self.status_msg = humanize_core_error(lang, &e);
+                }
+                ModJobOutcome::CurrentSavedToProfile {
+                    profile_id,
+                    res: Ok(()),
+                } => {
+                    self.status_msg = match lang {
+                        Lang::Ru => format!("Текущие курки/LED/LPF сохранены в «{profile_id}»"),
+                        Lang::En => format!("Saved current triggers/LED/LPF into '{profile_id}'"),
+                    };
+                }
+                ModJobOutcome::BundlePlanReady(Ok(plan)) => {
+                    let steps_n = plan.steps.len();
+                    let target = sanitize_ui_message(&plan.target_mod_id);
+                    self.active_bundle_plan = Some(plan);
+                    self.status_msg = match lang {
+                        Lang::Ru => format!("План установки «{target}»: шагов {steps_n}"),
+                        Lang::En => format!("Install plan for '{target}': {steps_n} step(s)"),
+                    };
+                }
+                ModJobOutcome::BundlePlanReady(Err(e)) => {
+                    self.status_msg = humanize_core_error(lang, &e);
+                }
+                ModJobOutcome::BundleInstalled {
+                    mods,
+                    has_pending_tx,
+                    res,
+                } => {
+                    self.installed_mods = mods;
+                    self.has_pending_tx = has_pending_tx;
+                    match res {
+                        Ok(rep) => {
+                            self.active_bundle_plan = None;
+                            self.status_msg = match lang {
+                                Lang::Ru => format!(
+                                    "Пакет «{}» установлен (установлено: {}, уже было: {})",
+                                    sanitize_ui_message(&rep.target_mod_id),
+                                    rep.installed.len(),
+                                    rep.skipped_already_installed.len()
+                                ),
+                                Lang::En => format!(
+                                    "Installed bundle '{}' ({} installed, {} skipped)",
+                                    sanitize_ui_message(&rep.target_mod_id),
+                                    rep.installed.len(),
+                                    rep.skipped_already_installed.len()
+                                ),
+                            };
+                        }
+                        Err(e) => {
+                            self.status_msg = humanize_core_error(lang, &e);
+                        }
+                    }
                 }
                 ModJobOutcome::ProfileDeleted { deleted, res: Ok(()) } => {
                     self.last_undo = Some(UndoToken::RestoreProfile(deleted));
@@ -572,13 +671,16 @@ impl GamesModsState {
                 ui.horizontal_wrapped(|ui| {
                     let scan_dir_lbl = ui.label(Tr::CustomScanDirsLabel.get(lang));
                     let max_w = (ui.available_width() - 180.0).clamp(130.0, 280.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.custom_scan_dir_input)
-                            .desired_width(max_w)
-                            .char_limit(260)
-                            .hint_text(r"D:\Games"),
-                    )
-                    .labelled_by(scan_dir_lbl.id);
+                    let scan_dir_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.custom_scan_dir_input)
+                                .desired_width(max_w)
+                                .char_limit(260)
+                                .hint_text(r"D:\Games"),
+                        )
+                        .labelled_by(scan_dir_lbl.id);
+                    let scan_dir_enter =
+                        scan_dir_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let can_add = !busy && !self.custom_scan_dir_input.trim().is_empty();
                     if ui
                         .add_enabled(
@@ -586,6 +688,7 @@ impl GamesModsState {
                             egui::Button::new(Tr::AddScanDirBtn.get(lang)).small(),
                         )
                         .clicked()
+                        || (can_add && scan_dir_enter)
                     {
                         let trimmed = self.custom_scan_dir_input.trim().to_string();
                         if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
@@ -775,13 +878,16 @@ impl GamesModsState {
 
             ui.horizontal_wrapped(|ui| {
                 let exe_lbl = ui.label(".exe:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.chain_exe_input)
-                        .desired_width(145.0)
-                        .char_limit(120)
-                        .hint_text("MyGame-Win64.exe"),
-                )
-                .labelled_by(exe_lbl.id);
+                let chain_exe_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.chain_exe_input)
+                            .desired_width(145.0)
+                            .char_limit(120)
+                            .hint_text("MyGame-Win64.exe"),
+                    )
+                    .labelled_by(exe_lbl.id);
+                let chain_enter =
+                    chain_exe_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
                 let pick_w = 155.0_f32.min((ui.available_width() - 40.0).max(100.0));
                 egui::ComboBox::from_id_salt("auto_chain_pick_running_exe")
@@ -790,24 +896,11 @@ impl GamesModsState {
                     .show_ui(ui, |ui| {
                         let mut seen = std::collections::HashSet::new();
                         for (pid, exe) in snap.running_exes.iter() {
-                            if *pid <= 4 || !exe.to_ascii_lowercase().ends_with(".exe") {
+                            if *pid <= 4 || is_system_noise_exe(exe) {
                                 continue;
                             }
-                            let low = exe.to_ascii_lowercase();
-                            if matches!(
-                                low.as_str(),
-                                "svchost.exe"
-                                    | "csrss.exe"
-                                    | "smss.exe"
-                                    | "lsass.exe"
-                                    | "services.exe"
-                                    | "wininit.exe"
-                                    | "winlogon.exe"
-                                    | "dwm.exe"
-                                    | "conhost.exe"
-                                    | "runtimebroker.exe"
-                            ) || !seen.insert(low)
-                            {
+                            let low = exe.trim().to_ascii_lowercase();
+                            if !seen.insert(low) {
                                 continue;
                             }
                             let clean = sanitize_ui_message(exe);
@@ -845,6 +938,7 @@ impl GamesModsState {
                 if ui
                     .add_enabled(can_add, egui::Button::new(Tr::AddAutoChainBtn.get(lang)).small())
                     .clicked()
+                    || (can_add && chain_enter)
                 {
                     let raw_exe = self.chain_exe_input.trim().to_string();
                     let existing_ids: Vec<String> =
@@ -1048,6 +1142,38 @@ impl GamesModsState {
                                             reply: None,
                                         });
                                     }
+                                    // Save Current to Profile (enabled on user-editable profiles; built-ins are read-only)
+                                    if active {
+                                        let save_resp = ui
+                                            .add_enabled(
+                                                !busy && deletable,
+                                                egui::Button::new(
+                                                    Tr::SaveCurrentToProfileBtn.get(lang),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_text(Tr::SaveCurrentToProfileHint.get(lang))
+                                            .on_disabled_hover_text(
+                                                Tr::SaveCurrentToProfileBuiltinHint.get(lang),
+                                            );
+                                        if save_resp.clicked() {
+                                            let pid = prof.id.clone();
+                                            let eng = engine.clone();
+                                            let _ = self.worker.spawn(
+                                                ui.ctx(),
+                                                "ds5-save-current-prof",
+                                                move |_| ModJobOutcome::CurrentSavedToProfile {
+                                                    profile_id: pid.clone(),
+                                                    res: eng.request(|reply| {
+                                                        EngineCommand::SaveCurrentToProfile {
+                                                            profile_id: pid,
+                                                            reply: Some(reply),
+                                                        }
+                                                    }),
+                                                },
+                                            );
+                                        }
+                                    }
                                     // BUG-031 + QW-UI-05: Render Delete ONLY for custom/overridden profiles, with confirmation!
                                     if deletable
                                         && ui
@@ -1082,45 +1208,47 @@ impl GamesModsState {
             ui.horizontal_wrapped(|ui| {
                 let np_lbl = ui.label(Tr::NewCloneProfileLabel.get(lang));
                 let max_w = (ui.available_width() - 150.0).clamp(110.0, 220.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_profile_name)
-                        .desired_width(max_w)
-                        .char_limit(80)
-                        .hint_text("custom_profile"),
-                )
-                .labelled_by(np_lbl.id);
-                if ui
+                let np_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.new_profile_name)
+                            .desired_width(max_w)
+                            .char_limit(80)
+                            .hint_text("custom_profile"),
+                    )
+                    .labelled_by(np_lbl.id);
+                let np_enter = np_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let can_clone = !busy && !self.new_profile_name.trim().is_empty();
+                if (ui
                     .add_enabled(
-                        !busy && !self.new_profile_name.trim().is_empty(),
+                        can_clone,
                         egui::Button::new(Tr::CloneActiveBtn.get(lang)).small(),
                     )
                     .clicked()
-                {
-                    let raw = self.new_profile_name.trim().to_string();
-                    if let Some(mut base) = snap
+                    || (can_clone && np_enter))
+                    && let Some(mut base) = snap
                         .profiles
                         .iter()
                         .find(|p| p.id == snap.selected_profile_id)
                         .cloned()
-                    {
-                        let existing_ids: Vec<String> =
-                            snap.profiles.iter().map(|p| p.id.clone()).collect();
-                        let slug = derive_unique_profile_slug(&raw, &existing_ids);
-                        base.id = slug.clone();
-                        base.name = raw;
-                        let eng = engine.clone();
-                        let _ =
-                            self.worker
-                                .spawn(ui.ctx(), "ds5-clone-profile", move |_| {
-                                    ModJobOutcome::ProfileSaved {
-                                        slug,
-                                        res: eng.request(|reply| EngineCommand::SaveProfile {
-                                            profile: Box::new(base),
-                                            reply: Some(reply),
-                                        }),
-                                    }
-                                });
-                    }
+                {
+                    let raw = self.new_profile_name.trim().to_string();
+                    let existing_ids: Vec<String> =
+                        snap.profiles.iter().map(|p| p.id.clone()).collect();
+                    let slug = derive_unique_profile_slug(&raw, &existing_ids);
+                    base.id = slug.clone();
+                    base.name = raw;
+                    let eng = engine.clone();
+                    let _ =
+                        self.worker
+                            .spawn(ui.ctx(), "ds5-clone-profile", move |_| {
+                                ModJobOutcome::ProfileSaved {
+                                    slug,
+                                    res: eng.request(|reply| EngineCommand::SaveProfile {
+                                        profile: Box::new(base),
+                                        reply: Some(reply),
+                                    }),
+                                }
+                            });
                 }
             });
 
@@ -1134,6 +1262,79 @@ impl GamesModsState {
             .labelled_by(bak_lbl.id);
             ui.horizontal_wrapped(|ui| {
                 let has_json = !self.backup_json_buf.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        !busy && self.json_save_picker.is_some(),
+                        egui::Button::new(Tr::SaveBackupJsonBtn.get(lang)).small(),
+                    )
+                    .on_hover_text(match lang {
+                        Lang::Ru => "Экспортирует Zero-PII резервную копию напрямую в файл .json",
+                        Lang::En => "Saves a Zero-PII config backup directly to a .json file",
+                    })
+                    .clicked()
+                    && let Some(picker) = self.json_save_picker.clone()
+                {
+                    let eng = engine.clone();
+                    let _ = self
+                        .worker
+                        .spawn(ui.ctx(), "ds5-save-backup-json", move |_| {
+                            match eng.request(|reply| EngineCommand::ExportConfigBackup { reply }) {
+                                Ok(json) => match picker("ds5senselink_backup.json") {
+                                    Some(path) => match write_bounded_backup_json(&path, &json) {
+                                        Ok(leaf) => ModJobOutcome::Message(match lang {
+                                            Lang::Ru => format!("Бэкап сохранён в файл: {leaf}"),
+                                            Lang::En => format!("Backup saved to file: {leaf}"),
+                                        }),
+                                        Err(e) => ModJobOutcome::Message(e),
+                                    },
+                                    None => ModJobOutcome::Message(match lang {
+                                        Lang::Ru => "Сохранение .json отменено".into(),
+                                        Lang::En => "Save .json cancelled".into(),
+                                    }),
+                                },
+                                Err(e) => ModJobOutcome::Message(humanize_core_error(lang, &e)),
+                            }
+                        });
+                }
+                if ui
+                    .add_enabled(
+                        !busy && self.json_open_picker.is_some(),
+                        egui::Button::new(Tr::OpenBackupJsonBtn.get(lang)).small(),
+                    )
+                    .on_hover_text(match lang {
+                        Lang::Ru => "Открывает файл .json (<= 2 МБ) и показывает предпросмотр изменений",
+                        Lang::En => "Opens a .json backup file (<= 2 MiB) and previews changes",
+                    })
+                    .clicked()
+                    && let Some(picker) = self.json_open_picker.clone()
+                {
+                    let eng = engine.clone();
+                    let _ = self
+                        .worker
+                        .spawn(ui.ctx(), "ds5-open-backup-json", move |_| match picker() {
+                            Some(path) => match read_bounded_backup_json(&path, lang) {
+                                Ok((raw_json, leaf)) => {
+                                    let res = eng.request(|reply| {
+                                        EngineCommand::PreviewConfigBackup {
+                                            json: raw_json.clone(),
+                                            mode: BackupImportMode::Merge,
+                                            reply,
+                                        }
+                                    });
+                                    ModJobOutcome::BackupFileLoaded {
+                                        raw_json,
+                                        leaf,
+                                        res,
+                                    }
+                                }
+                                Err(e) => ModJobOutcome::Message(e),
+                            },
+                            None => ModJobOutcome::Message(match lang {
+                                Lang::Ru => "Открытие .json отменено".into(),
+                                Lang::En => "Open .json cancelled".into(),
+                            }),
+                        });
+                }
                 if ui
                     .add_enabled(
                         !busy && has_json,

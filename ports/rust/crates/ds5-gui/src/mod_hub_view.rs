@@ -3,11 +3,12 @@
 
 use std::path::PathBuf;
 
+use ds5_core::{EngineCommand, EngineHandle, EngineSnapshot};
 use ds5_mods::{
     DEFAULT_MAX_DOWNLOAD_BYTES, ModCatalogEntry, ModDownloader, SafeRustlsFetcher,
-    resolve_repo_page_url,
+    resolve_repo_page_url, scan_installed_games,
 };
-use egui::{RichText, Ui};
+use egui::{Key, RichText, Ui};
 
 use crate::games_mods::{
     ConfirmDialog, GamesModsState, ModJobOutcome, StagedZipMeta, derive_safe_mod_id_from_filename,
@@ -19,12 +20,18 @@ use crate::human_error::{
 use crate::i18n::{Lang, Tr};
 use crate::theme::{Palette, inner_frame, pill_badge, show_full_width_card};
 
+fn contains_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
 impl GamesModsState {
     pub(crate) fn draw_mod_hub(
         &mut self,
         ui: &mut Ui,
         palette: &Palette,
         lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
         pick_zip_requested: &mut bool,
     ) {
         self.poll_async_job(ui.ctx(), lang);
@@ -43,31 +50,48 @@ impl GamesModsState {
             }
         }
         let modal_open = self.confirm_dialog.is_some() || self.pending_backup_diff.is_some();
-        let busy = self.worker.is_busy() || modal_open;
+        let busy = self.worker.is_busy() || snap.mod_bundle_busy || modal_open;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if ui.available_width() >= 900.0 {
                 ui.columns(2, |cols| {
-                    self.draw_mod_catalog_card(&mut cols[0], palette, lang, busy);
+                    self.draw_mod_catalog_card(&mut cols[0], palette, lang, engine, busy);
                     self.draw_mod_staging_card(
                         &mut cols[1],
                         palette,
                         lang,
+                        snap,
+                        engine,
                         pick_zip_requested,
                         busy,
                     );
                 });
             } else {
-                self.draw_mod_catalog_card(ui, palette, lang, busy);
+                self.draw_mod_catalog_card(ui, palette, lang, engine, busy);
                 ui.add_space(8.0);
-                self.draw_mod_staging_card(ui, palette, lang, pick_zip_requested, busy);
+                self.draw_mod_staging_card(
+                    ui,
+                    palette,
+                    lang,
+                    snap,
+                    engine,
+                    pick_zip_requested,
+                    busy,
+                );
             }
         });
 
         self.draw_action_confirm_modal(ui, palette, lang, None);
     }
 
-    fn draw_mod_catalog_card(&mut self, ui: &mut Ui, palette: &Palette, lang: Lang, busy: bool) {
+    fn draw_mod_catalog_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        engine: &EngineHandle,
+        busy: bool,
+    ) {
         show_full_width_card(ui, palette, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let m_lbl =
@@ -91,6 +115,7 @@ impl GamesModsState {
             // BUG-031: Unicode `.to_lowercase()` search across name, id, summary_ru, and games!
             let q = self.mods_search.trim().to_lowercase();
             let mut download_entry: Option<ModCatalogEntry> = None;
+            let mut preview_bundle_id: Option<String> = None;
             let mut open_page_url: Option<String> = None;
             egui::ScrollArea::vertical()
                 .id_salt("mod_hub_scroll")
@@ -140,6 +165,45 @@ impl GamesModsState {
                                             Tr::ManualModBadge.get(lang),
                                         );
                                     }
+                                    if m.story_only {
+                                        pill_badge(
+                                            ui,
+                                            palette.danger.gamma_multiply(0.18),
+                                            palette.danger,
+                                            Tr::StoryOnlyBadge.get(lang),
+                                        )
+                                        .on_hover_text(Tr::StoryOnlyHint.get(lang));
+                                    }
+                                    if verified_pin || !m.requires.is_empty() {
+                                        let plan_txt = Tr::PreviewBundleBtn.get(lang);
+                                        let a11y_lbl = format!(
+                                            "{plan_txt} ({})",
+                                            sanitize_ui_message(&m.id)
+                                        );
+                                        let plan_resp = ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(plan_txt).small(),
+                                            )
+                                            .on_hover_text(match lang {
+                                                Lang::Ru => {
+                                                    "Строит порядок установки зависимостей и проверяет ручные шаги"
+                                                }
+                                                Lang::En => {
+                                                    "Builds topological dependency install plan and checks manual steps"
+                                                }
+                                            });
+                                        plan_resp.widget_info(move || {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                a11y_lbl.clone(),
+                                            )
+                                        });
+                                        if plan_resp.clicked() {
+                                            preview_bundle_id = Some(m.id.clone());
+                                        }
+                                    }
                                     if let Some(ref url) = page_url {
                                         let is_nexus = url.starts_with("https://www.nexusmods.com/")
                                             || url.starts_with("https://nexusmods.com/");
@@ -167,12 +231,38 @@ impl GamesModsState {
                                         }
                                     }
                                 });
+                                if !m.requires.is_empty() {
+                                    let req_joined = m
+                                        .requires
+                                        .iter()
+                                        .map(|r| sanitize_ui_message(r))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    pill_badge(
+                                        ui,
+                                        palette.accent_blue.gamma_multiply(0.14),
+                                        palette.accent_cyan,
+                                        &format!("{} {req_joined}", Tr::RequiresDepsLabel.get(lang)),
+                                    )
+                                    .on_hover_text(match lang {
+                                        Lang::Ru => {
+                                            "Этот мод требует указанные зависимости — используйте «План зависимостей»"
+                                        }
+                                        Lang::En => {
+                                            "This mod requires the listed dependencies — use 'Bundle Plan' to install in order"
+                                        }
+                                    });
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!(
-                                            "{} · {} · games: {}",
+                                            "{} · {} · {}: {}",
                                             sanitize_version_label(&m.version),
                                             sanitize_ui_message(&m.bridge_mode),
+                                            match lang {
+                                                Lang::Ru => "игры",
+                                                Lang::En => "games",
+                                            },
                                             m.games.join(", ")
                                         ))
                                         .color(palette.text_muted)
@@ -180,11 +270,50 @@ impl GamesModsState {
                                     )
                                     .wrap(),
                                 );
+                                let desc_opt = match lang {
+                                    Lang::Ru => {
+                                        let raw = if !m.summary_ru.trim().is_empty() {
+                                            m.summary_ru.as_str()
+                                        } else {
+                                            m.notes.as_str()
+                                        };
+                                        (!raw.trim().is_empty()).then(|| sanitize_ui_message(raw))
+                                    }
+                                    Lang::En => {
+                                        let raw = m.notes.trim();
+                                        (!raw.is_empty() && !contains_cyrillic(raw))
+                                            .then(|| sanitize_ui_message(raw))
+                                    }
+                                };
+                                if let Some(desc) = desc_opt {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(desc)
+                                                .color(palette.text_muted)
+                                                .size(10.5),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             });
                         });
                         ui.add_space(4.0);
                     }
                 });
+            if let Some(mod_id) = preview_bundle_id {
+                let eng = engine.clone();
+                self.status_msg = match lang {
+                    Lang::Ru => format!("Построение плана зависимостей для «{mod_id}»..."),
+                    Lang::En => format!("Computing dependency install plan for '{mod_id}'..."),
+                };
+                let _ = self
+                    .worker
+                    .spawn(ui.ctx(), "ds5-preview-mod-bundle", move |_| {
+                        ModJobOutcome::BundlePlanReady(
+                            eng.request(|reply| EngineCommand::PreviewModBundle { mod_id, reply }),
+                        )
+                    });
+            }
             if let Some(url) = open_page_url {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
                 self.status_msg = match lang {
@@ -243,11 +372,14 @@ impl GamesModsState {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_mod_staging_card(
         &mut self,
         ui: &mut Ui,
         palette: &Palette,
         lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
         pick_zip_requested: &mut bool,
         busy: bool,
     ) {
@@ -272,6 +404,80 @@ impl GamesModsState {
                     ui.label(sanitize_ui_message(leaf));
                 }
             });
+
+            // 1-click Detected Game Install picker filling target_game_dir_buf & game_id
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let pick_lbl = ui.label(Tr::DetectedGamePickerLabel.get(lang));
+                let sel_txt = self
+                    .detected_installs
+                    .iter()
+                    .find(|d| d.install_dir.to_string_lossy() == self.target_game_dir_buf.trim())
+                    .map(|d| {
+                        format!(
+                            "{} [{}]",
+                            sanitize_ui_message(&d.title),
+                            sanitize_ui_message(&d.launcher)
+                        )
+                    })
+                    .unwrap_or_else(|| match lang {
+                        Lang::Ru => {
+                            if self.detected_installs.is_empty() {
+                                "Сначала нажмите «Найти игры»".into()
+                            } else {
+                                "Выберите найденную игру...".into()
+                            }
+                        }
+                        Lang::En => {
+                            if self.detected_installs.is_empty() {
+                                "Run 'Scan 9 Launchers' first".into()
+                            } else {
+                                "Select detected game folder...".into()
+                            }
+                        }
+                    });
+                let combo_w = (ui.available_width() - 165.0).clamp(130.0, 260.0);
+                egui::ComboBox::from_id_salt("mod_hub_detected_game_picker")
+                    .width(combo_w)
+                    .selected_text(sel_txt)
+                    .show_ui(ui, |ui| {
+                        for inst in &self.detected_installs {
+                            let label = format!(
+                                "{} [{}]",
+                                sanitize_ui_message(&inst.title),
+                                sanitize_ui_message(&inst.launcher)
+                            );
+                            let path_str = inst.install_dir.to_string_lossy().to_string();
+                            if ui
+                                .selectable_label(self.target_game_dir_buf == path_str, label)
+                                .clicked()
+                            {
+                                self.target_game_dir_buf = path_str;
+                                self.selected_target_game_id = Some(inst.game_id.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(pick_lbl.id);
+                if ui
+                    .add_enabled(!busy, egui::Button::new(Tr::ScanLaunchers.get(lang)).small())
+                    .clicked()
+                {
+                    let games_clone = self.games.clone();
+                    let custom_dirs: Vec<PathBuf> = snap
+                        .settings
+                        .custom_scan_dirs
+                        .iter()
+                        .map(PathBuf::from)
+                        .collect();
+                    let _ = self
+                        .worker
+                        .spawn(ui.ctx(), "ds5-modhub-scan", move |_| {
+                            ModJobOutcome::Scan(scan_installed_games(&games_clone, &custom_dirs))
+                        });
+                }
+            });
+
             let dir_lbl = ui.label(match lang {
                 Lang::Ru => "Папка игры для установки .zip:",
                 Lang::En => "Target game folder for .zip install:",
@@ -293,8 +499,6 @@ impl GamesModsState {
                     && let Some(zp) = self.selected_zip_path.clone()
                 {
                     let game_dir = PathBuf::from(self.target_game_dir_buf.trim());
-                    // BUG-031: retain staged catalog `(mod_id, version, game_id)` when present,
-                    // otherwise slugify arbitrary NexusMods ZIP `file_stem()` cleanly!
                     let (mod_id, version, game_id) = match self.staged_meta.clone() {
                         Some(m) => (m.mod_id, m.version, m.game_id),
                         None => {
@@ -305,7 +509,7 @@ impl GamesModsState {
                             (
                                 derive_safe_mod_id_from_filename(raw_stem),
                                 "local".to_string(),
-                                String::new(),
+                                self.selected_target_game_id.clone().unwrap_or_default(),
                             )
                         }
                     };
@@ -347,6 +551,9 @@ impl GamesModsState {
                 }
             });
 
+            // 1-Click Dependency Bundle Plan & Transactional Installer Panel
+            self.draw_bundle_plan_panel(ui, palette, lang, snap, engine, busy);
+
             ui.separator();
             let repo_lbl = ui.label(match lang {
                 Lang::Ru => "Проверка URL GitHub / NexusMods (owner/repo или nexus:game/id):",
@@ -354,14 +561,17 @@ impl GamesModsState {
             });
             ui.horizontal_wrapped(|ui| {
                 let max_w = (ui.available_width() - 120.0).clamp(130.0, 320.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_mod_repo)
-                        .desired_width(max_w)
-                        .char_limit(160)
-                        .hint_text("owner/repo or nexus:game/id"),
-                )
-                .labelled_by(repo_lbl.id);
-                if ui.small_button(Tr::ValidateUrlBtn.get(lang)).clicked() {
+                let repo_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.custom_mod_repo)
+                            .desired_width(max_w)
+                            .char_limit(160)
+                            .hint_text("owner/repo or nexus:game/id"),
+                    )
+                    .labelled_by(repo_lbl.id);
+                let repo_enter =
+                    repo_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.small_button(Tr::ValidateUrlBtn.get(lang)).clicked() || repo_enter {
                     match resolve_repo_page_url(&self.custom_mod_repo) {
                         Some(url) => {
                             self.status_msg = format!("OK: {}", sanitize_ui_message(&url));
@@ -520,5 +730,182 @@ impl GamesModsState {
                 ui.colored_label(palette.accent_cyan, &self.status_msg);
             }
         });
+    }
+
+    fn draw_bundle_plan_panel(
+        &mut self,
+        ui: &mut Ui,
+        palette: &Palette,
+        lang: Lang,
+        snap: &EngineSnapshot,
+        engine: &EngineHandle,
+        busy: bool,
+    ) {
+        let has_plan = self.active_bundle_plan.is_some();
+        let has_status = snap
+            .last_mod_bundle_status
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_plan && !has_status && !snap.mod_bundle_busy {
+            return;
+        }
+        ui.add_space(6.0);
+        let mut clear_plan = false;
+        let mut launch_install: Option<(String, String)> = None;
+        inner_frame(palette).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(Tr::PreviewBundleBtn.get(lang));
+                if snap.mod_bundle_busy {
+                    ui.spinner();
+                }
+                if has_plan && ui.small_button(Tr::Dismiss.get(lang)).clicked() {
+                    clear_plan = true;
+                }
+            });
+            if let Some(ref plan) = self.active_bundle_plan {
+                if plan.story_only {
+                    ui.colored_label(palette.danger, Tr::StoryOnlyHint.get(lang));
+                }
+                if !plan.already_installed_deps.is_empty() {
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!(
+                                "Уже установлены: {}",
+                                plan.already_installed_deps.join(", ")
+                            ),
+                            Lang::En => format!(
+                                "Already installed: {}",
+                                plan.already_installed_deps.join(", ")
+                            ),
+                        })
+                        .color(palette.ok)
+                        .size(10.5),
+                    );
+                }
+                for (idx, step) in plan.steps.iter().enumerate() {
+                    let badge = if step.can_auto_download {
+                        "SHA-256"
+                    } else if step.is_nexusmods {
+                        "NexusMods"
+                    } else {
+                        Tr::ManualModBadge.get(lang)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "{}. {} ({})",
+                            idx + 1,
+                            sanitize_ui_message(&step.name),
+                            sanitize_version_label(&step.version)
+                        ));
+                        let col = if step.can_auto_download {
+                            palette.ok
+                        } else {
+                            palette.warn
+                        };
+                        pill_badge(ui, col.gamma_multiply(0.18), col, badge);
+                    });
+                }
+                if plan.has_manual_steps {
+                    ui.colored_label(
+                        palette.warn,
+                        match lang {
+                            Lang::Ru => {
+                                "План содержит ручные шаги (NexusMods / архив вручную): авто-установка заблокирована — скачайте их со страницы мода и установите через «Выбрать .zip файл»."
+                            }
+                            Lang::En => {
+                                "Plan contains manual/NexusMods steps: automatic bundle install fails closed — download those archives manually and stage them via 'Choose .zip File'."
+                            }
+                        },
+                    );
+                }
+                let can_install_bundle = !busy
+                    && plan.can_auto_install_all
+                    && !plan.steps.is_empty()
+                    && !self.target_game_dir_buf.trim().is_empty();
+                let install_btn = egui::Button::new(
+                    RichText::new(Tr::InstallWithDepsBtn.get(lang))
+                        .color(palette.text_on_accent)
+                        .strong(),
+                )
+                .fill(palette.accent_blue);
+                let resp = ui
+                    .add_enabled(can_install_bundle, install_btn)
+                    .on_hover_text(match lang {
+                        Lang::Ru => {
+                            "Атомарно скачивает и устанавливает все шаги с SHA-256 проверкой и авто-откатом при сбое"
+                        }
+                        Lang::En => {
+                            "Downloads and installs all SHA-256 pinned steps in order with automatic reverse rollback on failure"
+                        }
+                    })
+                    .on_disabled_hover_text(match lang {
+                        Lang::Ru => {
+                            "Выберите папку игры и убедитесь, что все шаги имеют SHA-256 без ручной загрузки"
+                        }
+                        Lang::En => {
+                            "Select a target game folder and ensure all steps are auto-downloadable (no manual steps)"
+                        }
+                    });
+                if resp.clicked() {
+                    let game_id = self
+                        .selected_target_game_id
+                        .clone()
+                        .or_else(|| {
+                            plan.steps
+                                .iter()
+                                .find(|s| s.is_target)
+                                .and_then(|s| s.entry.games.first().cloned())
+                        })
+                        .unwrap_or_default();
+                    launch_install = Some((plan.target_mod_id.clone(), game_id));
+                }
+            }
+            if let Some(ref st) = snap.last_mod_bundle_status
+                && !st.trim().is_empty()
+            {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(sanitize_ui_message(st))
+                            .color(palette.accent_cyan)
+                            .size(10.5),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+        if clear_plan {
+            self.active_bundle_plan = None;
+        }
+        if let Some((mod_id, game_id)) = launch_install {
+            let game_dir = PathBuf::from(self.target_game_dir_buf.trim());
+            let eng = engine.clone();
+            let inst_pair = self.get_or_init_installer(true).ok();
+            self.status_msg = match lang {
+                Lang::Ru => format!("Установка пакета «{mod_id}» с зависимостями..."),
+                Lang::En => format!("Installing mod bundle '{mod_id}' with dependencies..."),
+            };
+            let _ = self
+                .worker
+                .spawn(ui.ctx(), "ds5-install-mod-bundle", move |_| {
+                    let res = eng.request(|reply| EngineCommand::InstallModBundle {
+                        mod_id,
+                        game_id,
+                        game_dir,
+                        reply: Some(reply),
+                    });
+                    let (mods, has_pending_tx) = match inst_pair {
+                        Some((backups_dir, inst_opt)) => {
+                            load_installed_entries(inst_opt.as_deref(), Some(&backups_dir))
+                        }
+                        None => (Vec::new(), false),
+                    };
+                    ModJobOutcome::BundleInstalled {
+                        mods,
+                        has_pending_tx,
+                        res,
+                    }
+                });
+        }
     }
 }

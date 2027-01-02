@@ -9,6 +9,7 @@
 //!   gear-safety deferral banner, and localized read-only DS5Dongle telemetry (`QW-UI-05/06`, `QW-FEAT-04`).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ds5_core::{
     EasyPresetId, EngineCommand, EngineHandle, EngineSnapshot, PlaygroundOutcome,
@@ -22,6 +23,7 @@ use ds5_protocol::recipes::{MAX_RECIPE_CHARS, encode_recipe};
 use ds5_transport::{ConnectionMode, SimulatedInputPatch};
 use egui::{CornerRadius, Key, Modifiers, ProgressBar, RichText, Stroke, Ui};
 
+use crate::AutostartController;
 use crate::dualsense_view::{DualSenseWidgetSpec, draw_dualsense_widget, draw_preset_sparkline};
 use crate::human_error::{
     ManagedWorker, ToastBanner, WorkerPoll, build_full_recipe_from_snapshot,
@@ -31,8 +33,8 @@ use crate::human_error::{
 };
 use crate::i18n::{Lang, Tr};
 use crate::theme::{
-    Palette, paint_focus_ring_if_focused, pill_badge, segment_btn, show_full_width_card,
-    show_full_width_inner,
+    Palette, framed_progress_bar, paint_focus_ring_if_focused, pill_badge, segment_btn,
+    show_full_width_card, show_full_width_inner,
 };
 
 #[derive(Debug, Clone)]
@@ -65,11 +67,13 @@ pub(crate) struct SimpleViewState {
     last_diag_hid_blocked: bool,
     last_diag_connected: bool,
     data_dir_override: Option<PathBuf>,
+    autostart_controller: Option<Arc<dyn AutostartController>>,
+    autostart_enabled: bool,
 }
 
 impl Default for SimpleViewState {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(None, None)
     }
 }
 
@@ -101,7 +105,14 @@ fn clear_recipe_override_if_active(snap: &EngineSnapshot, engine: &EngineHandle)
 }
 
 impl SimpleViewState {
-    pub(crate) fn new(data_dir_override: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        data_dir_override: Option<PathBuf>,
+        autostart_controller: Option<Arc<dyn AutostartController>>,
+    ) -> Self {
+        let autostart_enabled = autostart_controller
+            .as_ref()
+            .and_then(|c| c.is_enabled().ok())
+            .unwrap_or(false);
         Self {
             demo_l2: 0,
             demo_r2: 0,
@@ -119,6 +130,8 @@ impl SimpleViewState {
             last_diag_hid_blocked: false,
             last_diag_connected: false,
             data_dir_override,
+            autostart_controller,
+            autostart_enabled,
         }
     }
 
@@ -483,13 +496,14 @@ impl SimpleViewState {
                             l.id
                         })
                         .inner;
-                    let pb = ui
-                        .add(
-                            ProgressBar::new(l2_pct)
-                                .desired_height(7.0)
-                                .fill(palette.ds_l2_fill),
-                        )
-                        .labelled_by(lbl_id);
+                    let pb = framed_progress_bar(
+                        ui,
+                        palette,
+                        ProgressBar::new(l2_pct)
+                            .desired_height(7.0)
+                            .fill(palette.ds_l2_fill),
+                    )
+                    .labelled_by(lbl_id);
                     pb.widget_info(move || {
                         egui::WidgetInfo::labeled(
                             egui::Role::ProgressIndicator,
@@ -506,13 +520,14 @@ impl SimpleViewState {
                             r.id
                         })
                         .inner;
-                    let pb = ui
-                        .add(
-                            ProgressBar::new(r2_pct)
-                                .desired_height(7.0)
-                                .fill(palette.ds_r2_fill),
-                        )
-                        .labelled_by(lbl_id);
+                    let pb = framed_progress_bar(
+                        ui,
+                        palette,
+                        ProgressBar::new(r2_pct)
+                            .desired_height(7.0)
+                            .fill(palette.ds_r2_fill),
+                    )
+                    .labelled_by(lbl_id);
                     pb.widget_info(move || {
                         egui::WidgetInfo::labeled(
                             egui::Role::ProgressIndicator,
@@ -683,7 +698,9 @@ impl SimpleViewState {
                         .strong(),
                 )
                 .fill(palette.danger_fill);
-                let panic_resp = ui.add(panic_btn);
+                let panic_resp = ui
+                    .add(panic_btn)
+                    .on_hover_text(Tr::PanicResetHint.get(lang));
                 paint_focus_ring_if_focused(ui, palette, &panic_resp);
                 if panic_resp.clicked() {
                     let res = engine.send(EngineCommand::DisarmTriggers { reply: None });
@@ -756,18 +773,56 @@ impl SimpleViewState {
             });
             ui.add_space(4.0);
 
-            let mut auto_adapt = snap.easy_mode.auto_adapt;
-            if ui
-                .checkbox(&mut auto_adapt, Tr::AutoAdaptGames.get(lang))
-                .changed()
-            {
-                let mut next = snap.easy_mode.clone();
-                next.auto_adapt = auto_adapt;
-                let _ = engine.send(EngineCommand::SetEasyState {
-                    state: next,
-                    reply: None,
-                });
-            }
+            ui.horizontal_wrapped(|ui| {
+                let mut auto_adapt = snap.easy_mode.auto_adapt;
+                if ui
+                    .checkbox(&mut auto_adapt, Tr::AutoAdaptGames.get(lang))
+                    .on_hover_text(Tr::AutoAdaptHint.get(lang))
+                    .changed()
+                {
+                    let mut next = snap.easy_mode.clone();
+                    next.auto_adapt = auto_adapt;
+                    let _ = engine.send(EngineCommand::SetEasyState {
+                        state: next,
+                        reply: None,
+                    });
+                }
+
+                let has_autostart = self.autostart_controller.is_some();
+                let mut start_win = self.autostart_enabled;
+                let auto_resp = ui
+                    .add_enabled(
+                        has_autostart,
+                        egui::Checkbox::new(&mut start_win, Tr::StartWithWindows.get(lang)),
+                    )
+                    .on_hover_text(Tr::StartWithWindowsHint.get(lang))
+                    .on_disabled_hover_text(match lang {
+                        Lang::Ru => "Автозапуск с Windows доступен в настольном приложении",
+                        Lang::En => "Start with Windows is available in the Windows desktop app",
+                    });
+                if auto_resp.changed()
+                    && let Some(ref ctrl) = self.autostart_controller
+                {
+                    match ctrl.set_enabled(start_win) {
+                        Ok(actual) => {
+                            self.autostart_enabled = actual;
+                            out.toast = Some(ToastBanner::success(match (lang, actual) {
+                                (Lang::Ru, true) => "Автозапуск с Windows включён",
+                                (Lang::Ru, false) => "Автозапуск с Windows выключен",
+                                (Lang::En, true) => "Start with Windows enabled",
+                                (Lang::En, false) => "Start with Windows disabled",
+                            }));
+                        }
+                        Err(e) => {
+                            let clean = sanitize_ui_message(&e);
+                            out.toast = Some(ToastBanner::error(match lang {
+                                Lang::Ru => format!("Ошибка автозапуска Windows: {clean}"),
+                                Lang::En => format!("Windows autostart error: {clean}"),
+                            }));
+                        }
+                    }
+                }
+            });
 
             ui.add_space(4.0);
             // 5 Visual Preset Cards with Sparklines — BUG-029: clear recipe ManualLab override on preset click!
@@ -1030,16 +1085,26 @@ impl SimpleViewState {
             if self.show_paste_box {
                 ui.horizontal_wrapped(|ui| {
                     let max_w = (ui.available_width() - 125.0).clamp(110.0, 260.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.recipe_paste_buf)
-                            .desired_width(max_w)
-                            .char_limit(MAX_RECIPE_CHARS)
-                            .hint_text("DSB2:..."),
-                    )
-                    .labelled_by(share_lbl.inner);
-                    if ui
+                    let paste_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.recipe_paste_buf)
+                                .desired_width(max_w)
+                                .char_limit(MAX_RECIPE_CHARS)
+                                .hint_text("DSB2:..."),
+                        )
+                        .labelled_by(share_lbl.inner);
+                    let paste_enter =
+                        paste_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let apply_clicked = ui
                         .add_enabled(!busy, egui::Button::new(Tr::ApplyRecipe.get(lang)).small())
-                        .clicked()
+                        .on_hover_text(match lang {
+                            Lang::Ru => "Применяет вставленный код рецепта (или нажмите Enter)",
+                            Lang::En => "Applies the pasted trigger recipe code (or press Enter)",
+                        })
+                        .clicked();
+                    if !busy
+                        && (apply_clicked
+                            || (paste_enter && !self.recipe_paste_buf.trim().is_empty()))
                     {
                         let code = self.recipe_paste_buf.trim().to_string();
                         let eng = engine.clone();

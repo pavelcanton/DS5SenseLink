@@ -2,6 +2,8 @@
 //! severity-typed toast banners (`QW-UI-05`), and RAII-joined background workers (`CONCURRENCY-012`).
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -18,12 +20,14 @@ use ds5_mods::{ModCatalogEntry, ModOpErrorCode, ModsError, resolve_mod_page_url}
 use ds5_overlay::OverlayError;
 use ds5_protocol::recipes::DecodedRecipe;
 use ds5_safety::pii::scrub_pii;
+use ds5_safety::reparse::refuse_symlink_or_reparse;
 use ds5_transport::ConnectionMode;
 use serde_json::{Map, Value};
 
 use crate::i18n::Lang;
 
 const MAX_UI_MESSAGE_CHARS: usize = 320;
+const MAX_BACKUP_JSON_FILE_BYTES: usize = 2 * 1024 * 1024;
 const AUTO_DISMISS_DURATION: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +91,7 @@ impl ToastBanner {
 }
 
 /// Scrubs PII (Windows user paths, private IPs, tokens), strips CR/LF control characters,
-/// and bounds output length (`SEC-011`).
+/// normalizes non-font glyphs (`✕/○/□/△/⭐`) so egui never renders tofu, and bounds output length (`SEC-011`).
 pub fn sanitize_ui_message(raw: &str) -> String {
     let scrubbed = scrub_pii(raw);
     let mut out = String::with_capacity(scrubbed.len().min(MAX_UI_MESSAGE_CHARS));
@@ -101,7 +105,14 @@ pub fn sanitize_ui_message(raw: &str) -> String {
             out.push_str("...");
             break;
         }
-        out.push(ch);
+        match ch {
+            '✕' | '✖' => out.push('×'),
+            '○' => out.push('O'),
+            '□' => out.push_str("[]"),
+            '△' => out.push('^'),
+            '⭐' | '★' => out.push('*'),
+            other => out.push(other),
+        }
     }
     out.trim().to_string()
 }
@@ -500,8 +511,55 @@ pub fn humanize_mods_error(lang: Lang, err: &ModsError) -> String {
                 (ModOpErrorCode::UnpinnedModDownload, Lang::En) => {
                     "Automatic download is restricted to mods with a pinned SHA-256.".into()
                 }
+                (ModOpErrorCode::DependencyCycle, Lang::Ru) => {
+                    format!("Обнаружен цикл зависимостей модов: {detail}")
+                }
+                (ModOpErrorCode::DependencyCycle, Lang::En) => {
+                    format!("Mod dependency cycle detected: {detail}")
+                }
+                (ModOpErrorCode::BundleTooLarge, Lang::Ru) => {
+                    format!("Пакет модов превышает лимит шагов: {detail}")
+                }
+                (ModOpErrorCode::BundleTooLarge, Lang::En) => {
+                    format!("Mod bundle exceeds step limit: {detail}")
+                }
+                (ModOpErrorCode::ManualStepRequired, Lang::Ru) => {
+                    format!("Требуется ручная загрузка шага (NexusMods / manual): {detail}")
+                }
+                (ModOpErrorCode::ManualStepRequired, Lang::En) => {
+                    format!("Manual download step required (NexusMods / manual): {detail}")
+                }
+                (ModOpErrorCode::BundleInstallFailed, Lang::Ru) => {
+                    format!("Установка пакета прервана (выполнен откат): {detail}")
+                }
+                (ModOpErrorCode::BundleInstallFailed, Lang::En) => {
+                    format!("Bundle install failed (rollback attempted): {detail}")
+                }
                 (_, Lang::Ru) => format!("Операция Mod Hub отклонена: {detail}"),
                 (_, Lang::En) => format!("Mod Hub operation rejected: {detail}"),
+            }
+        }
+        ModsError::DependencyCycle(cycle) => {
+            let joined = sanitize_ui_message(&cycle.join(" -> "));
+            match lang {
+                Lang::Ru => format!("Цикл зависимостей в каталоге модов: {joined}"),
+                Lang::En => format!("Dependency cycle in mod catalog: {joined}"),
+            }
+        }
+        ModsError::BundleInstallFailed(report) => {
+            let clean_cause = sanitize_ui_message(&report.cause);
+            let clean_mod = sanitize_ui_message(&report.failed_mod_id);
+            match lang {
+                Lang::Ru => format!(
+                    "Ошибка шага {} («{clean_mod}»): {clean_cause} (откачено: {})",
+                    report.step_index.saturating_add(1),
+                    report.rolled_back_mod_ids.len()
+                ),
+                Lang::En => format!(
+                    "Bundle step {} ('{clean_mod}') failed: {clean_cause} (rolled back: {})",
+                    report.step_index.saturating_add(1),
+                    report.rolled_back_mod_ids.len()
+                ),
             }
         }
         other => {
@@ -797,6 +855,61 @@ impl<T: Send + 'static> ManagedWorker<T> {
             }
         }
     }
+}
+
+pub(crate) fn write_bounded_backup_json(path: &Path, json: &str) -> Result<String, String> {
+    if json.len() > MAX_BACKUP_JSON_FILE_BYTES {
+        return Err("Backup JSON exceeds 2 MiB limit".into());
+    }
+    if let Some(parent) = path.parent() {
+        refuse_symlink_or_reparse(parent).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    }
+    if path.exists() {
+        refuse_symlink_or_reparse(path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    }
+    std::fs::write(path, json.as_bytes()).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    let leaf = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.json");
+    Ok(sanitize_ui_message(leaf))
+}
+
+pub(crate) fn read_bounded_backup_json(path: &Path, lang: Lang) -> Result<(String, String), String> {
+    refuse_symlink_or_reparse(path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    if !meta.is_file() {
+        return Err(match lang {
+            Lang::Ru => "Выбранный путь не является файлом".to_string(),
+            Lang::En => "Selected path is not a regular file".to_string(),
+        });
+    }
+    if meta.len() > MAX_BACKUP_JSON_FILE_BYTES as u64 {
+        return Err(match lang {
+            Lang::Ru => "Файл резервной копии превышает лимит безопасности 2 МБ".to_string(),
+            Lang::En => "Backup JSON file exceeds 2 MiB safety limit".to_string(),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take((MAX_BACKUP_JSON_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| sanitize_ui_message(&e.to_string()))?;
+    if buf.len() > MAX_BACKUP_JSON_FILE_BYTES {
+        return Err(match lang {
+            Lang::Ru => "Файл резервной копии превышает лимит безопасности 2 МБ".to_string(),
+            Lang::En => "Backup JSON file exceeds 2 MiB safety limit".to_string(),
+        });
+    }
+    let text = String::from_utf8(buf).map_err(|_| match lang {
+        Lang::Ru => "Файл .json содержит некорректную кодировку UTF-8".to_string(),
+        Lang::En => "Backup .json file is not valid UTF-8".to_string(),
+    })?;
+    let leaf = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.json");
+    Ok((text, sanitize_ui_message(leaf)))
 }
 
 impl<T> ManagedWorker<T> {

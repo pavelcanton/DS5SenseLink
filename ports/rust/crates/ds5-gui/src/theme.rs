@@ -144,7 +144,12 @@ impl StudioTheme {
         visuals.panel_fill = p.bg_canvas;
         visuals.window_fill = p.bg_card;
         visuals.faint_bg_color = p.bg_elevated;
-        visuals.extreme_bg_color = p.bg_input;
+        // Improve ProgressBar empty track contrast vs cards/inner_frame while keeping TextEdit crisp.
+        visuals.extreme_bg_color = if p.is_light {
+            Color32::from_rgb(218, 226, 238) // #DAE2EE (3.62:1 vs border_control, 13.6:1 vs text_primary)
+        } else {
+            Color32::from_rgb(6, 10, 20) // #060A14 (4.10:1 vs border_control, deep recess vs bg_elevated)
+        };
         visuals.slider_trailing_fill = true;
 
         // QW-UI-01 / BUG-028: `selection.stroke` drives BOTH focused TextEdit borders AND selected
@@ -165,7 +170,17 @@ impl StudioTheme {
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
         visuals.widgets.noninteractive.corner_radius = rad;
 
-        visuals.widgets.inactive.bg_fill = p.bg_elevated;
+        // egui `slider_core::paint_rail` draws 0% slider rails using `widgets.inactive.bg_fill`
+        // with NO stroke, whereas `Button`/`ComboBox`/`DragValue` read `weak_bg_fill`.
+        // Mid-slate `inactive.bg_fill` hits WCAG 2.2 SC 1.4.11 >= 3.0:1 vs BOTH `bg_card` and
+        // `bg_elevated` (`inner_frame`) while preserving >= 4.5:1 `text_primary` readability:
+        // - Ps5Dark `#617085`: 3.44:1 vs bg_card, 3.11:1 vs bg_elevated, 4.61:1 vs text_primary
+        // - Ps5Light `#79879B`: 3.65:1 vs bg_card, 3.19:1 vs bg_elevated, 4.89:1 vs text_primary
+        visuals.widgets.inactive.bg_fill = if p.is_light {
+            Color32::from_rgb(121, 135, 155)
+        } else {
+            Color32::from_rgb(97, 112, 133)
+        };
         visuals.widgets.inactive.weak_bg_fill = p.bg_elevated;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_control);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
@@ -314,7 +329,7 @@ pub(crate) fn paint_focus_ring_if_focused(
 }
 
 /// Crisp status pill badge (WCAG AA foreground contrast & SC 1.4.11 border).
-pub(crate) fn pill_badge(ui: &mut Ui, bg: Color32, fg: Color32, text: &str) {
+pub(crate) fn pill_badge(ui: &mut Ui, bg: Color32, fg: Color32, text: &str) -> egui::Response {
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, fg.gamma_multiply(0.65)))
@@ -322,7 +337,23 @@ pub(crate) fn pill_badge(ui: &mut Ui, bg: Color32, fg: Color32, text: &str) {
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(fg).size(11.5).strong());
-        });
+        })
+        .response
+}
+
+/// Framed `ProgressBar` wrapper so 0% empty tracks always keep a WCAG SC 1.4.11 >= 3.0:1 boundary.
+pub(crate) fn framed_progress_bar(
+    ui: &mut Ui,
+    palette: &Palette,
+    bar: egui::ProgressBar,
+) -> egui::Response {
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, palette.border_control))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| ui.add(bar))
+        .inner
 }
 
 fn system_font_dirs() -> Vec<PathBuf> {

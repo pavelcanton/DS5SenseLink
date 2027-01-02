@@ -101,6 +101,39 @@ pub enum UiMode {
 /// Optional native Win32 file picker hook injected by `ds5-app` (keeps `ds5-gui` 100% unsafe-free).
 pub type ZipFilePickerFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+/// Optional native `.json` Save dialog hook injected by `ds5-app` (`suggested_filename -> Option<PathBuf>`).
+pub type JsonSavePickerFn = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+/// Optional native `.json` Open dialog hook injected by `ds5-app`.
+pub type JsonOpenPickerFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Injectable Windows autostart controller hook injected by `ds5-app` (keeps `ds5-gui` 100% unsafe-free).
+pub trait AutostartController: Send + Sync {
+    fn is_enabled(&self) -> Result<bool, String>;
+    fn set_enabled(&self, enabled: bool) -> Result<bool, String>;
+}
+
+/// Snapshot of registered OS global hotkey status displayed in Pro Overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeyStatus {
+    pub enabled: bool,
+    pub cycle_preset_registered: bool,
+    pub toggle_pause_registered: bool,
+}
+
+/// Live reader for OS global hotkey registration status after hot-reload.
+pub type HotkeyStatusReaderFn = Arc<dyn Fn() -> HotkeyStatus + Send + Sync>;
+
+/// Optional OS integration hooks injected by `ds5-app` without breaking `StudioLaunchConfig`.
+#[derive(Clone, Default)]
+pub struct StudioPlatformHooks {
+    pub autostart_controller: Option<Arc<dyn AutostartController>>,
+    pub json_save_picker: Option<JsonSavePickerFn>,
+    pub json_open_picker: Option<JsonOpenPickerFn>,
+    pub hotkey_status: Option<HotkeyStatus>,
+    pub hotkey_status_reader: Option<HotkeyStatusReaderFn>,
+}
+
 /// Launch parameters for `run_studio_app` (100% source-compatible with `ds5-app`).
 pub struct StudioLaunchConfig {
     pub engine: EngineHandle,
@@ -192,6 +225,17 @@ impl StudioApp {
         renderer_banner: Option<String>,
         env: GuiEnv,
     ) -> Self {
+        Self::new_with_hooks(ctx, cfg, renderer_banner, env, StudioPlatformHooks::default())
+    }
+
+    /// Construct a `StudioApp` with explicit `GuiEnv` and optional OS `StudioPlatformHooks`.
+    pub fn new_with_hooks(
+        ctx: &egui::Context,
+        cfg: StudioLaunchConfig,
+        renderer_banner: Option<String>,
+        env: GuiEnv,
+        hooks: StudioPlatformHooks,
+    ) -> Self {
         theme::configure_cyrillic_fonts(ctx);
         let snap = cfg.engine.snapshot();
         let theme = if snap.settings.ui_theme.eq_ignore_ascii_case("light") {
@@ -215,10 +259,21 @@ impl StudioApp {
         let effective_data_dir = env
             .data_dir
             .or_else(|| resolve_user_data_dir(false).ok());
-        let simple_view = simple_view::SimpleViewState::new(effective_data_dir.clone());
+        let simple_view = simple_view::SimpleViewState::new(
+            effective_data_dir.clone(),
+            hooks.autostart_controller,
+        );
+        let pro_overview = pro_overview::ProOverviewState::new(
+            hooks.hotkey_status,
+            hooks.hotkey_status_reader,
+        );
         let doctor = doctor_view::DoctorViewState::new(effective_data_dir.clone());
-        let games_mods =
-            games_mods::GamesModsState::new_with_env(effective_data_dir, env.http_fetcher);
+        let games_mods = games_mods::GamesModsState::new_with_hooks(
+            effective_data_dir,
+            env.http_fetcher,
+            hooks.json_save_picker,
+            hooks.json_open_picker,
+        );
 
         Self {
             engine: cfg.engine,
@@ -238,7 +293,7 @@ impl StudioApp {
             last_observed_error: snap.last_error.clone(),
             active_tab: StudioTab::Overview,
             simple_view,
-            pro_overview: pro_overview::ProOverviewState::default(),
+            pro_overview,
             trigger_designer: trigger_designer::TriggerDesignerState::default(),
             audio_view: audio_view::AudioViewState::default(),
             telemetry_view: telemetry_view::TelemetryViewState::default(),
@@ -575,7 +630,9 @@ impl StudioApp {
             )
             .fill(palette.danger_fill)
             .min_size(egui::vec2(0.0, 26.0));
-            let panic_resp = ui.add(panic_btn);
+            let panic_resp = ui
+                .add(panic_btn)
+                .on_hover_text(Tr::PanicResetHint.get(self.lang));
             theme::paint_focus_ring_if_focused(ui, palette, &panic_resp);
             if panic_resp.clicked() {
                 let res = self
@@ -664,11 +721,11 @@ impl StudioApp {
                     });
                 }
 
-                // Pro Mode 9-tab bar
+                // Pro Mode 9-tab bar with Alt+1..9 shortcut tooltips
                 if self.ui_mode == UiMode::Pro {
                     ui.add_space(5.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (tab, tr_key) in [
+                        for (idx, (tab, tr_key)) in [
                             (StudioTab::Overview, Tr::TabOverview),
                             (StudioTab::Triggers, Tr::TabTriggers),
                             (StudioTab::Audio, Tr::TabAudio),
@@ -678,9 +735,14 @@ impl StudioApp {
                             (StudioTab::Dsx, Tr::TabDsx),
                             (StudioTab::OverlayGuide, Tr::TabOverlayGuide),
                             (StudioTab::DoctorHealth, Tr::TabDoctorHealth),
-                        ] {
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
                             let active = self.active_tab == tab;
+                            let tip = format!("{} (Alt+{})", tr_key.get(self.lang), idx + 1);
                             if theme::segment_btn(ui, palette, active, tr_key.get(self.lang))
+                                .on_hover_text(tip)
                                 .clicked()
                             {
                                 self.active_tab = tab;
@@ -901,6 +963,8 @@ impl StudioApp {
                                 ui,
                                 &palette,
                                 self.lang,
+                                &snap,
+                                &self.engine,
                                 &mut pick_zip_requested,
                             );
                         }
@@ -995,7 +1059,10 @@ impl eframe::App for StudioApp {
         let needs_animation = snap.haptics_status.running
             || snap.gyro_tare_active
             || snap.recording_active
-            || snap.replaying_active;
+            || snap.replaying_active
+            || snap.channel_test_busy
+            || snap.bt_disconnect_busy
+            || snap.mod_bundle_busy;
         if needs_animation {
             let interval = if self.renderer == RendererChoice::Software {
                 Duration::from_millis(100)
@@ -1242,6 +1309,18 @@ pub fn snapshot_ui_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool
         || prev.health.left_stick.snapback_events != next.health.left_stick.snapback_events
         || prev.health.right_stick.snapback_events != next.health.right_stick.snapback_events
         || jitter_visibly_changed
+        || prev.channel_test_busy != next.channel_test_busy
+        || prev.last_channel_test_status != next.last_channel_test_status
+        || prev.bt_disconnect_busy != next.bt_disconnect_busy
+        || prev.last_bt_disconnect_status != next.last_bt_disconnect_status
+        || prev.battery_player_leds != next.battery_player_leds
+        || prev.battery_led_indicator != next.battery_led_indicator
+        || prev.eco_battery_threshold_pct != next.eco_battery_threshold_pct
+        || prev.bt_auto_off_minutes != next.bt_auto_off_minutes
+        || prev.haptic_lpf != next.haptic_lpf
+        || prev.player_leds != next.player_leds
+        || prev.mod_bundle_busy != next.mod_bundle_busy
+        || prev.last_mod_bundle_status != next.last_mod_bundle_status
         || prev.last_error != next.last_error
 }
 
@@ -1296,6 +1375,14 @@ fn select_software_cpu_adapter(
 
 /// Launch the native PS5-styled egui Studio window with graceful `wgpu` -> `glow` -> WARP software fallback.
 pub fn run_studio_app(cfg: StudioLaunchConfig) -> Result<(), GuiError> {
+    run_studio_app_with_hooks(cfg, StudioPlatformHooks::default())
+}
+
+/// Launch the native PS5-styled egui Studio window with optional OS `StudioPlatformHooks`.
+pub fn run_studio_app_with_hooks(
+    cfg: StudioLaunchConfig,
+    hooks: StudioPlatformHooks,
+) -> Result<(), GuiError> {
     let attempts: Vec<(RendererChoice, Option<String>)> = match cfg.renderer {
         RendererChoice::Auto => vec![
             (RendererChoice::Wgpu, None),
@@ -1320,12 +1407,13 @@ pub fn run_studio_app(cfg: StudioLaunchConfig) -> Result<(), GuiError> {
         let show_req = Arc::clone(&cfg.show_request);
         let shut_req = Arc::clone(&cfg.shutdown_request);
         let picker = cfg.zip_picker.clone();
+        let hooks_clone = hooks.clone();
         let banner_clone = banner.clone();
         let res = eframe::run_native(
             "DS5SenseLink",
             options,
             Box::new(move |cc| {
-                let mut app = StudioApp::new_with_env(
+                let mut app = StudioApp::new_with_hooks(
                     &cc.egui_ctx,
                     StudioLaunchConfig {
                         engine,
@@ -1341,6 +1429,7 @@ pub fn run_studio_app(cfg: StudioLaunchConfig) -> Result<(), GuiError> {
                         http_fetcher: None,
                         tray_close_to_background: tray_close,
                     },
+                    hooks_clone,
                 );
                 app.start_repaint_watcher(cc.egui_ctx.clone());
                 Ok(Box::new(app))

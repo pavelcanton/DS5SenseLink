@@ -75,13 +75,22 @@ impl HealthLabState {
                 0.0
             };
             ui.label(
-                RichText::new(format!(
-                    "Poll: {hz:.1} Hz | p50: {} us | p95: {} us | p99: {} us | Max Jitter: {} us | BT ACL 800Hz: {bt_pct:.0}%",
-                    snap.jitter.p50_us,
-                    snap.jitter.p95_us,
-                    snap.jitter.p99_us,
-                    snap.jitter.max_jitter_us,
-                ))
+                RichText::new(match lang {
+                    Lang::Ru => format!(
+                        "Опрос: {hz:.1} Гц | p50: {} мкс | p95: {} мкс | p99: {} мкс | Макс. джиттер: {} мкс | BT ACL 800 Гц: {bt_pct:.0}%",
+                        snap.jitter.p50_us,
+                        snap.jitter.p95_us,
+                        snap.jitter.p99_us,
+                        snap.jitter.max_jitter_us,
+                    ),
+                    Lang::En => format!(
+                        "Poll: {hz:.1} Hz | p50: {} us | p95: {} us | p99: {} us | Max Jitter: {} us | BT ACL 800Hz: {bt_pct:.0}%",
+                        snap.jitter.p50_us,
+                        snap.jitter.p95_us,
+                        snap.jitter.p99_us,
+                        snap.jitter.max_jitter_us,
+                    ),
+                })
                 .monospace()
                 .size(11.0),
             );
@@ -141,7 +150,14 @@ impl HealthLabState {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button(Tr::ResetCircularity.get(lang)).clicked() {
+                if ui
+                    .button(Tr::ResetCircularity.get(lang))
+                    .on_hover_text(match lang {
+                        Lang::Ru => "Обнуляет 36-секторные замеры круглости обоих стиков",
+                        Lang::En => "Clears 36-sector circularity samples for both thumbsticks",
+                    })
+                    .clicked()
+                {
                     let _ = engine.send(EngineCommand::ResetHealthBench);
                     *status_note = Some(match lang {
                         Lang::Ru => "Замеры круглости сброшены".into(),
@@ -153,6 +169,10 @@ impl HealthLabState {
                         !exporting,
                         egui::Button::new(Tr::CopyPassport.get(lang)),
                     )
+                    .on_hover_text(match lang {
+                        Lang::Ru => "Копирует сводку состояния геймпада без персональных данных",
+                        Lang::En => "Copies a scrubbed Zero-PII Markdown health summary",
+                    })
                     .clicked()
                 {
                     let eng = engine.clone();

@@ -32,7 +32,49 @@ const MAX_REPLAY_JSON_BYTES: usize = 2 * 1024 * 1024;
 enum TriggerAsyncOutcome {
     StoppedRecording(Result<TriggerRecording, ds5_core::CoreError>),
     RecipeApplied(Result<(), ds5_core::CoreError>),
-    EdgeProfileSaved(Result<(), ds5_core::CoreError>),
+    DeckOverrideSaved {
+        zone: DeckZone,
+        res: Result<(), ds5_core::CoreError>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DeckZone {
+    #[default]
+    EdgeLeft,
+    EdgeRight,
+    TouchpadLeft,
+    TouchpadRight,
+}
+
+impl DeckZone {
+    fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::EdgeLeft, _) => "Edge LB",
+            (Self::EdgeRight, _) => "Edge RB",
+            (Self::TouchpadLeft, Lang::Ru) => "Тачпад Л",
+            (Self::TouchpadLeft, Lang::En) => "Touchpad Left",
+            (Self::TouchpadRight, Lang::Ru) => "Тачпад П",
+            (Self::TouchpadRight, Lang::En) => "Touchpad Right",
+        }
+    }
+
+    fn shift_label(self) -> &'static str {
+        match self {
+            Self::EdgeLeft => "edge_lb_shift",
+            Self::EdgeRight => "edge_rb_shift",
+            Self::TouchpadLeft => "touchpad_left_shift",
+            Self::TouchpadRight => "touchpad_right_shift",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DeckBindKind {
+    #[default]
+    TriggerShift,
+    CycleTriggerPreset,
+    Clear,
 }
 
 pub(crate) struct TriggerDesignerState {
@@ -60,6 +102,8 @@ pub(crate) struct TriggerDesignerState {
     ab_left: String,
     ab_right: String,
     recipe_input: String,
+    deck_zone: DeckZone,
+    deck_bind_kind: DeckBindKind,
     edge_shift_strength: u8,
     status_msg: String,
     worker: ManagedWorker<TriggerAsyncOutcome>,
@@ -92,6 +136,8 @@ impl Default for TriggerDesignerState {
             ab_left: "off".into(),
             ab_right: "heavy_rifle".into(),
             recipe_input: String::new(),
+            deck_zone: DeckZone::EdgeLeft,
+            deck_bind_kind: DeckBindKind::TriggerShift,
             edge_shift_strength: 7,
             status_msg: String::new(),
             worker: ManagedWorker::default(),
@@ -242,7 +288,7 @@ impl TriggerDesignerState {
             }
             WorkerPoll::Ready(TriggerAsyncOutcome::StoppedRecording(Err(e)))
             | WorkerPoll::Ready(TriggerAsyncOutcome::RecipeApplied(Err(e)))
-            | WorkerPoll::Ready(TriggerAsyncOutcome::EdgeProfileSaved(Err(e))) => {
+            | WorkerPoll::Ready(TriggerAsyncOutcome::DeckOverrideSaved { res: Err(e), .. }) => {
                 let msg = humanize_core_error(lang, &e);
                 self.status_msg = msg.clone();
                 toast = Some(ToastBanner::error(msg));
@@ -255,12 +301,17 @@ impl TriggerDesignerState {
                 self.status_msg = msg.into();
                 toast = Some(ToastBanner::success(msg));
             }
-            WorkerPoll::Ready(TriggerAsyncOutcome::EdgeProfileSaved(Ok(()))) => {
+            WorkerPoll::Ready(TriggerAsyncOutcome::DeckOverrideSaved { zone, res: Ok(()) }) => {
+                let zone_lbl = zone.label(lang);
                 let msg = match lang {
-                    Lang::Ru => "Привязка лепестка Edge LB сохранена в профиль (остальные переопределения сохранены)",
-                    Lang::En => "Saved release-gated Edge LB Trigger Shift (existing overrides preserved)",
+                    Lang::Ru => format!(
+                        "Привязка «{zone_lbl}» сохранена в профиль (остальные зоны сохранены)"
+                    ),
+                    Lang::En => format!(
+                        "Saved release-gated '{zone_lbl}' deck override (other zones preserved)"
+                    ),
                 };
-                self.status_msg = msg.into();
+                self.status_msg = msg.clone();
                 toast = Some(ToastBanner::success(msg));
             }
             WorkerPoll::Failed(err) => {
@@ -389,56 +440,117 @@ impl TriggerDesignerState {
                 }
             });
 
+            let (
+                start_2_7,
+                end_3_8,
+                start_0_7,
+                end_1_8,
+                start_0_8,
+                end_1_9,
+                str_1_8,
+                snap_1_8,
+                freq_hz,
+                foot1_lbl,
+                foot2_lbl,
+                amp_a_lbl,
+                amp_b_lbl,
+                period_lbl,
+            ) = match lang {
+                Lang::Ru => (
+                    "Начало (2..7)",
+                    "Конец (3..8)",
+                    "Начало (0..7)",
+                    "Конец (1..8)",
+                    "Начало (0..8)",
+                    "Конец (1..9)",
+                    "Сила (1..8)",
+                    "Срыв (1..8)",
+                    "Частота (Гц)",
+                    "1-й толчок (0..6)",
+                    "2-й толчок (1..7)",
+                    "Амплитуда A (0..7)",
+                    "Амплитуда B (1..7)",
+                    "Период (1..20)",
+                ),
+                Lang::En => (
+                    "Start (2..7)",
+                    "End (3..8)",
+                    "Start (0..7)",
+                    "End (1..8)",
+                    "Start (0..8)",
+                    "End (1..9)",
+                    "Strength (1..8)",
+                    "Snap (1..8)",
+                    "Frequency (Hz)",
+                    "First Foot (0..6)",
+                    "Second Foot (1..7)",
+                    "Amp A (0..7)",
+                    "Amp B (1..7)",
+                    "Period (1..20)",
+                ),
+            };
             match self.mode {
                 TriggerMode::Weapon => {
-                    ui.add(egui::Slider::new(&mut self.start_pos, 2..=7).text("Start (2..7)"));
+                    ui.add(egui::Slider::new(&mut self.start_pos, 2..=7).text(start_2_7));
                     if self.end_pos <= self.start_pos {
                         self.end_pos = (self.start_pos + 1).min(8);
                     }
                     ui.add(
                         egui::Slider::new(&mut self.end_pos, (self.start_pos + 1).min(8)..=8)
-                            .text("End (3..8)"),
+                            .text(end_3_8),
                     );
-                    ui.add(egui::Slider::new(&mut self.strength, 1..=8).text("Strength (1..8)"));
+                    ui.add(egui::Slider::new(&mut self.strength, 1..=8).text(str_1_8));
                 }
                 TriggerMode::Vibration => {
-                    ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text("Frequency (Hz)"));
+                    ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text(freq_hz));
                 }
                 TriggerMode::Bow => {
-                    ui.add(egui::Slider::new(&mut self.start_pos, 0..=7).text("Start (0..7)"));
+                    ui.add(egui::Slider::new(&mut self.start_pos, 0..=7).text(start_0_7));
                     if self.end_pos <= self.start_pos {
                         self.end_pos = (self.start_pos + 1).min(8);
                     }
                     ui.add(
                         egui::Slider::new(&mut self.end_pos, (self.start_pos + 1).min(8)..=8)
-                            .text("End (1..8)"),
+                            .text(end_1_8),
                     );
-                    ui.add(egui::Slider::new(&mut self.strength, 1..=8).text("Strength (1..8)"));
-                    ui.add(egui::Slider::new(&mut self.snap_force, 1..=8).text("Snap (1..8)"));
+                    ui.add(egui::Slider::new(&mut self.strength, 1..=8).text(str_1_8));
+                    ui.add(egui::Slider::new(&mut self.snap_force, 1..=8).text(snap_1_8));
                 }
                 TriggerMode::Galloping => {
-                    ui.add(egui::Slider::new(&mut self.start_pos, 0..=8).text("Start (0..8)"));
+                    ui.add(egui::Slider::new(&mut self.start_pos, 0..=8).text(start_0_8));
                     if self.end_pos <= self.start_pos {
                         self.end_pos = (self.start_pos + 1).min(9);
                     }
                     ui.add(
                         egui::Slider::new(&mut self.end_pos, (self.start_pos + 1).min(9)..=9)
-                            .text("End (1..9)"),
+                            .text(end_1_9),
                     );
-                    ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text("Frequency (Hz)"));
+                    ui.add(egui::Slider::new(&mut self.first_foot, 0..=6).text(foot1_lbl));
+                    if self.second_foot <= self.first_foot {
+                        self.second_foot = (self.first_foot + 1).min(7);
+                    }
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.second_foot,
+                            (self.first_foot + 1).min(7)..=7,
+                        )
+                        .text(foot2_lbl),
+                    );
+                    ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text(freq_hz));
                 }
                 TriggerMode::Machine => {
-                    ui.add(egui::Slider::new(&mut self.start_pos, 0..=8).text("Start (0..8)"));
+                    ui.add(egui::Slider::new(&mut self.start_pos, 0..=8).text(start_0_8));
                     if self.end_pos <= self.start_pos {
                         self.end_pos = (self.start_pos + 1).min(9);
                     }
                     ui.add(
                         egui::Slider::new(&mut self.end_pos, (self.start_pos + 1).min(9)..=9)
-                            .text("End (1..9)"),
+                            .text(end_1_9),
                     );
-                    ui.add(egui::Slider::new(&mut self.amplitude_b, 1..=7).text("Amp (1..7)"));
-                    ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text("Frequency (Hz)"));
-                    ui.add(egui::Slider::new(&mut self.period, 1..=20).text("Period"));
+                    ui.add(egui::Slider::new(&mut self.amplitude_a, 0..=7).text(amp_a_lbl));
+                    ui.add(egui::Slider::new(&mut self.amplitude_b, 1..=7).text(amp_b_lbl));
+                    ui.add(egui::Slider::new(&mut self.frequency, 1..=255).text(freq_hz));
+                    ui.add(egui::Slider::new(&mut self.period, 1..=20).text(period_lbl));
                 }
                 TriggerMode::Off | TriggerMode::Feedback => {}
             }
@@ -518,7 +630,10 @@ impl TriggerDesignerState {
                             ttl_s: None,
                             reply: None,
                         });
-                        self.status_msg = format!("Preset '{name}' -> R2");
+                        self.status_msg = match lang {
+                            Lang::Ru => format!("Пресет «{name}» -> R2"),
+                            Lang::En => format!("Preset '{name}' -> R2"),
+                        };
                     }
                 }
             });
@@ -675,12 +790,15 @@ impl TriggerDesignerState {
                     Lang::Ru => format!("<= {MAX_RECORDING_EVENTS} событий"),
                     Lang::En => format!("<= {MAX_RECORDING_EVENTS} events"),
                 };
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.rec_json_buf)
-                        .desired_width(max_w)
-                        .hint_text(events_hint),
-                )
-                .labelled_by(rec_js_lbl.id);
+                let rec_edit_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.rec_json_buf)
+                            .desired_width(max_w)
+                            .hint_text(events_hint),
+                    )
+                    .labelled_by(rec_js_lbl.id);
+                let rec_enter =
+                    rec_edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui
                     .add_enabled(
                         !self.rec_json_buf.trim().is_empty(),
@@ -694,7 +812,9 @@ impl TriggerDesignerState {
                         Lang::En => "Recording JSON copied".into(),
                     };
                 }
-                if ui.small_button(Tr::ImportReplayBtn.get(lang)).clicked() {
+                if ui.small_button(Tr::ImportReplayBtn.get(lang)).clicked()
+                    || (rec_enter && !self.rec_json_buf.trim().is_empty())
+                {
                     let raw = self.rec_json_buf.trim();
                     if raw.len() > MAX_REPLAY_JSON_BYTES {
                         self.status_msg = match lang {
@@ -744,10 +864,18 @@ impl TriggerDesignerState {
             self.draw_interactive_bars(ui, palette, snap.input.l2, snap.input.r2);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                let wall_lbl = match lang {
+                    Lang::Ru => "Стена",
+                    Lang::En => "Wall",
+                };
+                let ramp_lbl = match lang {
+                    Lang::Ru => "Рампа",
+                    Lang::En => "Ramp",
+                };
                 for (lbl, preset_zones) in [
-                    ("Wall", [0, 0, 8, 8, 8, 8, 8, 8, 8, 8]),
+                    (wall_lbl, [0, 0, 8, 8, 8, 8, 8, 8, 8, 8]),
                     ("FPS", [0, 0, 6, 7, 7, 2, 1, 1, 1, 1]),
-                    ("Ramp", [0, 1, 2, 3, 4, 5, 6, 7, 8, 8]),
+                    (ramp_lbl, [0, 1, 2, 3, 4, 5, 6, 7, 8, 8]),
                     ("0", [0; 10]),
                 ] {
                     if ui.small_button(lbl).clicked() {
@@ -882,16 +1010,24 @@ impl TriggerDesignerState {
             let rec_lbl = ui.label(RichText::new(Tr::RecipeCodeLabel.get(lang)).strong());
             ui.horizontal_wrapped(|ui| {
                 let max_w = (ui.available_width() - 180.0).clamp(110.0, 240.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.recipe_input)
-                        .desired_width(max_w)
-                        .char_limit(MAX_RECIPE_CHARS)
-                        .hint_text("DSB2:..."),
-                )
-                .labelled_by(rec_lbl.id);
-                if ui
+                let recipe_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.recipe_input)
+                            .desired_width(max_w)
+                            .char_limit(MAX_RECIPE_CHARS)
+                            .hint_text("DSB2:..."),
+                    )
+                    .labelled_by(rec_lbl.id);
+                let recipe_enter =
+                    recipe_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let apply_clicked = ui
                     .add_enabled(!busy, egui::Button::new(Tr::ApplyRecipe.get(lang)).small())
-                    .clicked()
+                    .on_hover_text(match lang {
+                        Lang::Ru => "Применяет код рецепта DSB1/DSB2 (или нажмите Enter)",
+                        Lang::En => "Applies a DSB1/DSB2 trigger recipe code (or press Enter)",
+                    })
+                    .clicked();
+                if !busy && (apply_clicked || (recipe_enter && !self.recipe_input.trim().is_empty()))
                 {
                     let code = self.recipe_input.trim().to_string();
                     let eng = engine.clone();
@@ -918,16 +1054,67 @@ impl TriggerDesignerState {
             });
 
             ui.separator();
-            // BUG-030: Preserve existing `DeckOverrides` fields when clicking Bind Edge LB & report SaveProfile errors!
-            ui.label(RichText::new(Tr::DeckShiftTitle.get(lang)).strong());
+            // Expose ALL 4 release-gated DeckOverrides zones (Touchpad L/R + Edge LB/RB) + CycleTriggerPreset,
+            // preserving existing overrides on the other 3 zones!
+            ui.label(RichText::new(Tr::DeckShiftTitle.get(lang)).strong())
+                .on_hover_text(match lang {
+                    Lang::Ru => {
+                        "Работает на любом DualSense через левую/правую половину тачпада, а также на задних лепестках DualSense Edge"
+                    }
+                    Lang::En => {
+                        "Works on any DualSense via Touchpad Left/Right clicks as well as DualSense Edge back paddles"
+                    }
+                });
             ui.horizontal_wrapped(|ui| {
-                let sf_lbl = match lang {
-                    Lang::Ru => "Сила сдвига",
-                    Lang::En => "Shift Force",
+                for zone in [
+                    DeckZone::EdgeLeft,
+                    DeckZone::EdgeRight,
+                    DeckZone::TouchpadLeft,
+                    DeckZone::TouchpadRight,
+                ] {
+                    if segment_btn(ui, palette, self.deck_zone == zone, zone.label(lang)).clicked() {
+                        self.deck_zone = zone;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let (shift_lbl, cycle_lbl, clear_lbl) = match lang {
+                    Lang::Ru => ("Сдвиг курков", "Цикл пресетов", "Очистить зону"),
+                    Lang::En => ("Trigger Shift", "Cycle Presets", "Clear Zone"),
                 };
-                ui.add(egui::Slider::new(&mut self.edge_shift_strength, 1..=8).text(sf_lbl));
+                for (kind, lbl) in [
+                    (DeckBindKind::TriggerShift, shift_lbl),
+                    (DeckBindKind::CycleTriggerPreset, cycle_lbl),
+                    (DeckBindKind::Clear, clear_lbl),
+                ] {
+                    if segment_btn(ui, palette, self.deck_bind_kind == kind, lbl).clicked() {
+                        self.deck_bind_kind = kind;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if self.deck_bind_kind == DeckBindKind::TriggerShift {
+                    let sf_lbl = match lang {
+                        Lang::Ru => "Сила сдвига",
+                        Lang::En => "Shift Force",
+                    };
+                    ui.add(egui::Slider::new(&mut self.edge_shift_strength, 1..=8).text(sf_lbl));
+                }
+                let bind_btn_lbl = if self.deck_zone == DeckZone::EdgeLeft
+                    && self.deck_bind_kind == DeckBindKind::TriggerShift
+                {
+                    Tr::BindEdgeLbBtn.get(lang).to_string()
+                } else {
+                    let zl = self.deck_zone.label(lang);
+                    match (self.deck_bind_kind, lang) {
+                        (DeckBindKind::Clear, Lang::Ru) => format!("Очистить {zl}"),
+                        (DeckBindKind::Clear, Lang::En) => format!("Clear {zl}"),
+                        (_, Lang::Ru) => format!("Привязать {zl}"),
+                        (_, Lang::En) => format!("Bind {zl}"),
+                    }
+                };
                 if ui
-                    .add_enabled(!busy, egui::Button::new(Tr::BindEdgeLbBtn.get(lang)).small())
+                    .add_enabled(!busy, egui::Button::new(bind_btn_lbl).small())
                     .clicked()
                     && let Some(mut prof) = snap
                         .profiles
@@ -935,30 +1122,85 @@ impl TriggerDesignerState {
                         .find(|p| p.id == snap.selected_profile_id)
                         .cloned()
                 {
-                    let shift_eff = TriggerEffect {
-                        mode: TriggerMode::Feedback,
-                        position: 2,
-                        strength: self.edge_shift_strength,
-                        ..TriggerEffect::off()
+                    let action = match self.deck_bind_kind {
+                        DeckBindKind::TriggerShift => {
+                            let shift_eff = TriggerEffect {
+                                mode: TriggerMode::Feedback,
+                                position: 2,
+                                strength: self.edge_shift_strength,
+                                ..TriggerEffect::off()
+                            };
+                            DeckAction::TriggerShift {
+                                left_trigger: Some(shift_eff.clone()),
+                                right_trigger: Some(shift_eff),
+                                label: self.deck_zone.shift_label().into(),
+                            }
+                        }
+                        DeckBindKind::CycleTriggerPreset => DeckAction::CycleTriggerPreset {
+                            presets: vec![
+                                "off".into(),
+                                "light_trigger".into(),
+                                "heavy_rifle".into(),
+                                "bow_draw".into(),
+                            ],
+                        },
+                        DeckBindKind::Clear => DeckAction::None,
                     };
                     let mut overrides = prof.deck_overrides.take().unwrap_or_default();
-                    overrides.edge_left_paddle = DeckAction::TriggerShift {
-                        left_trigger: Some(shift_eff.clone()),
-                        right_trigger: Some(shift_eff),
-                        label: "edge_lb_shift".into(),
-                    };
+                    match self.deck_zone {
+                        DeckZone::EdgeLeft => overrides.edge_left_paddle = action,
+                        DeckZone::EdgeRight => overrides.edge_right_paddle = action,
+                        DeckZone::TouchpadLeft => overrides.touchpad_left_zone = action,
+                        DeckZone::TouchpadRight => overrides.touchpad_right_zone = action,
+                    }
                     prof.deck_overrides = Some(overrides);
+                    let zone = self.deck_zone;
                     let eng = engine.clone();
-                    let _ = self.worker.spawn(ui.ctx(), "ds5-save-edge-lb", move |_| {
-                        TriggerAsyncOutcome::EdgeProfileSaved(eng.request(|reply| {
-                            EngineCommand::SaveProfile {
-                                profile: Box::new(prof),
-                                reply: Some(reply),
+                    let _ = self
+                        .worker
+                        .spawn(ui.ctx(), "ds5-save-deck-override", move |_| {
+                            TriggerAsyncOutcome::DeckOverrideSaved {
+                                zone,
+                                res: eng.request(|reply| EngineCommand::SaveProfile {
+                                    profile: Box::new(prof),
+                                    reply: Some(reply),
+                                }),
                             }
-                        }))
-                    });
+                        });
                 }
             });
+            if let Some(ov) = snap
+                .profiles
+                .iter()
+                .find(|p| p.id == snap.selected_profile_id)
+                .and_then(|p| p.deck_overrides.as_ref())
+            {
+                let active_zones: Vec<String> = [
+                    (DeckZone::EdgeLeft, &ov.edge_left_paddle),
+                    (DeckZone::EdgeRight, &ov.edge_right_paddle),
+                    (DeckZone::TouchpadLeft, &ov.touchpad_left_zone),
+                    (DeckZone::TouchpadRight, &ov.touchpad_right_zone),
+                ]
+                .into_iter()
+                .filter_map(|(z, act)| match act {
+                    DeckAction::None => None,
+                    DeckAction::TriggerShift { .. } => Some(format!("{}: Shift", z.label(lang))),
+                    DeckAction::CycleTriggerPreset { presets } => {
+                        Some(format!("{}: Cycle({})", z.label(lang), presets.len()))
+                    }
+                })
+                .collect();
+                if !active_zones.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(active_zones.join(" · "))
+                                .color(palette.text_muted)
+                                .size(10.5),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
             if !self.status_msg.is_empty() {
                 ui.add(
                     egui::Label::new(RichText::new(&self.status_msg).color(palette.accent_cyan))

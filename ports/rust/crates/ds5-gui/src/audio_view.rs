@@ -10,16 +10,19 @@
 use std::collections::HashSet;
 
 use ds5_audio::{
-    ActiveAudioSession, HapticsConfig, HapticsMode, LiveHapticsStatus, LiveSinkMode, MicDspConfig,
-    MicDspTelemetry, ProcessLoopbackMode, list_active_audio_sessions,
+    ActiveAudioSession, ChannelTestTarget, HapticsConfig, HapticsMode, LiveHapticsStatus,
+    LiveSinkMode, MicDspConfig, MicDspTelemetry, ProcessLoopbackMode, list_active_audio_sessions,
 };
 use ds5_core::{AudioTriggerConfig, EngineCommand, EngineHandle, EngineSnapshot};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Ui, Vec2};
 use egui_plot::{Line, Plot, PlotPoints};
 
-use crate::human_error::{ManagedWorker, WorkerPoll, humanize_core_error, sanitize_ui_message};
+use crate::human_error::{
+    ManagedWorker, WorkerPoll, dispatch_settings_preserving_safety, humanize_core_error,
+    sanitize_ui_message,
+};
 use crate::i18n::{Lang, Tr};
-use crate::theme::{Palette, pill_badge, segment_btn, show_full_width_card};
+use crate::theme::{Palette, inner_frame, pill_badge, segment_btn, show_full_width_card};
 
 const BAND_LABELS: [&str; 16] = [
     "25", "40", "63", "85", "110", "140", "180", "220", "280", "350", "450", "600", "800", "1.1k",
@@ -59,7 +62,7 @@ const NOISY_OS_PROCESSES: &[&str] = &[
     "nissrv.exe",
 ];
 
-fn is_system_noise_exe(exe: &str) -> bool {
+pub(crate) fn is_system_noise_exe(exe: &str) -> bool {
     let low = exe.trim().to_ascii_lowercase();
     low.is_empty()
         || !low.ends_with(".exe")
@@ -75,6 +78,7 @@ pub(crate) struct AudioViewState {
     mic_draft: MicDspConfig,
     last_synced_mic: MicDspConfig,
     mic_status_msg: String,
+    sink_mode_choice: LiveSinkMode,
     loopback_mode: ProcessLoopbackMode,
     last_synced_loopback_mode: ProcessLoopbackMode,
     process_filter: String,
@@ -224,6 +228,32 @@ impl AudioViewState {
                     )
                 };
                 pill_badge(ui, bg, fg, lbl);
+                let sink_pill = match (snap.haptics_status.sink_mode, lang) {
+                    (LiveSinkMode::Auto, Lang::Ru) => "Выход: Авто",
+                    (LiveSinkMode::Auto, Lang::En) => "Sink: Auto",
+                    (LiveSinkMode::Usb4Ch, _) => "USB 4-ch",
+                    (LiveSinkMode::Bt0x32, _) => "BT 0x32",
+                    (LiveSinkMode::Mock, Lang::Ru) => "Демо-выход",
+                    (LiveSinkMode::Mock, Lang::En) => "Sink: Mock",
+                };
+                pill_badge(ui, palette.bg_elevated, palette.accent_cyan, sink_pill);
+                if snap.haptics_status.paused || !snap.haptics_status.pause_reason.trim().is_empty()
+                {
+                    let reason_txt = if snap.haptics_status.pause_reason.trim().is_empty() {
+                        match lang {
+                            Lang::Ru => "Пауза потока".to_string(),
+                            Lang::En => "Stream paused".to_string(),
+                        }
+                    } else {
+                        sanitize_ui_message(&snap.haptics_status.pause_reason)
+                    };
+                    pill_badge(
+                        ui,
+                        palette.warn.gamma_multiply(0.18),
+                        palette.warn,
+                        &reason_txt,
+                    );
+                }
             });
             ui.add_space(4.0);
 
@@ -236,7 +266,7 @@ impl AudioViewState {
                 .fill(palette.accent_blue);
                 if ui.add(start_btn).clicked() {
                     let _ = engine.send(EngineCommand::StartHaptics {
-                        mode: LiveSinkMode::Auto,
+                        mode: self.sink_mode_choice,
                         reply: None,
                     });
                 }
@@ -248,6 +278,115 @@ impl AudioViewState {
                 .fill(palette.danger_fill);
                 if ui.add(stop_btn).clicked() {
                     let _ = engine.send(EngineCommand::StopHaptics);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(Tr::LiveSinkModeLabel.get(lang));
+                for (mode, lbl) in [
+                    (
+                        LiveSinkMode::Auto,
+                        match lang {
+                            Lang::Ru => "Авто",
+                            Lang::En => "Auto",
+                        },
+                    ),
+                    (LiveSinkMode::Usb4Ch, "USB 4-ch"),
+                    (LiveSinkMode::Bt0x32, "BT 0x32"),
+                ] {
+                    if segment_btn(ui, palette, self.sink_mode_choice == mode, lbl)
+                        .on_hover_text(match (mode, lang) {
+                            (LiveSinkMode::Auto, Lang::Ru) => {
+                                "Автовыбор: 4-канальный WASAPI по USB-C или TLV 0x32 по Bluetooth"
+                            }
+                            (LiveSinkMode::Auto, Lang::En) => {
+                                "Automatic sink selection: USB 4-ch WASAPI or Bluetooth 0x32 TLV"
+                            }
+                            (LiveSinkMode::Usb4Ch, Lang::Ru) => {
+                                "Принудительно 4-канальный USB WASAPI (требуется USB-кабель с данными)"
+                            }
+                            (LiveSinkMode::Usb4Ch, Lang::En) => {
+                                "Force 4-channel USB WASAPI render sink (requires data-capable USB cable)"
+                            }
+                            (LiveSinkMode::Bt0x32, Lang::Ru) => {
+                                "Принудительно беспроводная хаптика Bluetooth 0x32 TLV (3 кГц)"
+                            }
+                            (LiveSinkMode::Bt0x32, Lang::En) => {
+                                "Force wireless Bluetooth 0x32 TLV haptic streaming (3 kHz)"
+                            }
+                            (LiveSinkMode::Mock, _) => "Mock",
+                        })
+                        .clicked()
+                    {
+                        self.sink_mode_choice = mode;
+                    }
+                }
+            });
+
+            // 4-Channel USB + BT 0x32 Channel Test toolbar
+            ui.add_space(6.0);
+            inner_frame(palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(Tr::ChannelTestTitle.get(lang))
+                            .strong()
+                            .size(11.5),
+                    )
+                    .on_hover_text(Tr::ChannelTestHint.get(lang));
+                    if snap.channel_test_busy {
+                        ui.spinner();
+                    }
+                });
+                let test_enabled = !snap.channel_test_busy && !snap.yield_state.paused;
+                ui.horizontal_wrapped(|ui| {
+                    let targets: [(ChannelTestTarget, &str); 5] = match lang {
+                        Lang::Ru => [
+                            (ChannelTestTarget::FrontLeft, "Фронт L"),
+                            (ChannelTestTarget::FrontRight, "Фронт R"),
+                            (ChannelTestTarget::HapticLeft, "Хаптика L"),
+                            (ChannelTestTarget::HapticRight, "Хаптика R"),
+                            (ChannelTestTarget::All, "Все"),
+                        ],
+                        Lang::En => [
+                            (ChannelTestTarget::FrontLeft, "Front L"),
+                            (ChannelTestTarget::FrontRight, "Front R"),
+                            (ChannelTestTarget::HapticLeft, "Haptic L"),
+                            (ChannelTestTarget::HapticRight, "Haptic R"),
+                            (ChannelTestTarget::All, "All"),
+                        ],
+                    };
+                    for (target, lbl) in targets {
+                        let resp = ui
+                            .add_enabled(test_enabled, egui::Button::new(lbl).small())
+                            .on_hover_text(Tr::ChannelTestHint.get(lang))
+                            .on_disabled_hover_text(match lang {
+                                Lang::Ru => {
+                                    "Недоступно во время паузы/авто-уступки или активного теста каналов"
+                                }
+                                Lang::En => {
+                                    "Unavailable while bridge is paused/yielding or a channel test is running"
+                                }
+                            });
+                        if resp.clicked() {
+                            let _ = engine.send(EngineCommand::RunChannelTest {
+                                target,
+                                reply: None,
+                            });
+                        }
+                    }
+                });
+                if let Some(ref st) = snap.last_channel_test_status
+                    && !st.trim().is_empty()
+                {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(sanitize_ui_message(st))
+                                .color(palette.accent_cyan)
+                                .size(10.5),
+                        )
+                        .wrap(),
+                    );
                 }
             });
 
@@ -267,9 +406,19 @@ impl AudioViewState {
                     .changed();
                 commit_haptics |= ui.checkbox(&mut cfg.dsp_v2_enabled, dsp2_lbl).changed();
             });
-            commit_haptics |= ui
-                .checkbox(&mut cfg.hpf_subsonic_enabled, Tr::SubsonicHpfLabel.get(lang))
-                .changed();
+            ui.horizontal_wrapped(|ui| {
+                commit_haptics |= ui
+                    .checkbox(&mut cfg.hpf_subsonic_enabled, Tr::SubsonicHpfLabel.get(lang))
+                    .changed();
+                let mut hw_lpf = snap.haptic_lpf;
+                if ui
+                    .checkbox(&mut hw_lpf, Tr::HapticLpfToggle.get(lang))
+                    .on_hover_text(Tr::HapticLpfHint.get(lang))
+                    .changed()
+                {
+                    let _ = engine.send(EngineCommand::SetHapticLpf(hw_lpf));
+                }
+            });
 
             // BUG-030: strictly clamp `crossover_hz > hpf_cutoff_hz` so HapticsConfig::validate() never fails!
             let min_xover = (cfg.hpf_cutoff_hz + 12.0).clamp(40.0, 480.0);
@@ -347,6 +496,32 @@ impl AudioViewState {
                     .color(palette.accent_cyan)
                     .strong(),
             );
+            ui.horizontal_wrapped(|ui| {
+                let eq_presets: [(&str, f64, f64, f64); 5] = match lang {
+                    Lang::Ru => [
+                        ("Ровный 0 дБ", 0.0, 0.0, 0.0),
+                        ("Чёткий FPS", 2.0, 5.5, 3.0),
+                        ("Саб-бас", 7.5, 2.5, -1.5),
+                        ("Чёткий сим", -1.0, 2.5, 6.0),
+                        ("Сброс 0 дБ", 0.0, 0.0, 0.0),
+                    ],
+                    Lang::En => [
+                        ("Flat 0 dB", 0.0, 0.0, 0.0),
+                        ("Punchy FPS", 2.0, 5.5, 3.0),
+                        ("Sub-Bass", 7.5, 2.5, -1.5),
+                        ("Crisp Sim", -1.0, 2.5, 6.0),
+                        ("Reset 0 dB", 0.0, 0.0, 0.0),
+                    ],
+                };
+                for (lbl, sub, punch, tex) in eq_presets {
+                    if ui.small_button(lbl).clicked() {
+                        cfg.eq_sub_db = sub;
+                        cfg.eq_punch_db = punch;
+                        cfg.eq_texture_db = tex;
+                        commit_haptics = true;
+                    }
+                }
+            });
             let (eq_sub_txt, eq_punch_txt, eq_tex_txt) = match lang {
                 Lang::Ru => ("Саб-бас 55 Гц (дБ)", "Удар 120 Гц (дБ)", "Текстура 260 Гц (дБ)"),
                 Lang::En => (
@@ -514,16 +689,44 @@ impl AudioViewState {
             // BUG-030 / QW-UI-02: Filtered searchable active-audio/user-process list with capped ComboBox width!
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(Tr::ProcessLoopbackTitle.get(lang)).strong());
-                if ui
+                let refresh_hint = Tr::RefreshAudioSessionsHint.get(lang);
+                let refresh_resp = ui
                     .add_enabled(
                         !self.sessions_worker.is_busy(),
                         egui::Button::new("↻").small(),
                     )
-                    .clicked()
-                {
+                    .on_hover_text(refresh_hint);
+                refresh_resp.widget_info(move || {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, refresh_hint)
+                });
+                if refresh_resp.clicked() {
                     self.sessions_probed = false;
                 }
+                if ui
+                    .small_button(Tr::ClearDeniedAudioPidsBtn.get(lang))
+                    .on_hover_text(match lang {
+                        Lang::Ru => {
+                            "Очищает кэш процессов, отказавших в loopback-захвате, чтобы повторить попытку"
+                        }
+                        Lang::En => {
+                            "Clears the denied process-loopback PID cache so previously blocked apps can retry"
+                        }
+                    })
+                    .clicked()
+                {
+                    let _ = engine.send(EngineCommand::ClearDeniedAudioPids);
+                }
             });
+            let mut follow_audio = snap.settings.per_process_audio_follow;
+            if ui
+                .checkbox(&mut follow_audio, Tr::PerProcessAudioFollow.get(lang))
+                .on_hover_text(Tr::PerProcessAudioFollowHint.get(lang))
+                .changed()
+            {
+                let mut next = snap.settings.clone();
+                next.per_process_audio_follow = follow_audio;
+                dispatch_settings_preserving_safety(engine, snap, next);
+            }
             let candidates = self.build_candidate_processes(snap);
             ui.horizontal_wrapped(|ui| {
                 let pid_lbl = ui.label(Tr::AudioPidLabel.get(lang));

@@ -13,8 +13,8 @@ use ds5_overlay::{
     OverlayServerHandle, VALID_OVERLAY_LAYOUTS, VALID_OVERLAY_THEMES, build_overlay_url,
 };
 use ds5_protocol::constants::DUALSENSE_PID;
-use ds5_protocol::hardware::decode_board_revision;
-use egui::{RichText, Ui};
+use ds5_protocol::hardware::{PlayerLedLayout, decode_board_revision};
+use egui::{Key, RichText, Ui};
 
 use crate::human_error::{
     ManagedWorker, WorkerPoll, format_dongle_firmware, humanize_core_error,
@@ -246,7 +246,10 @@ impl ServicesViewState {
                     } else if ui.button(Tr::StopDsxBtn.get(lang)).clicked() {
                         let _ = engine.send(EngineCommand::StopDsx);
                     }
-                    let ttl_lbl = ui.label("TTL (s):");
+                    let ttl_lbl = ui.label(match lang {
+                        Lang::Ru => "TTL (с):",
+                        Lang::En => "TTL (s):",
+                    });
                     let ttl_resp = ui
                         .add(
                             egui::DragValue::new(&mut self.dsx_ttl_draft)
@@ -263,30 +266,46 @@ impl ServicesViewState {
                         });
                     }
                 });
-                ui.label(format!(
-                    "RX: {} | Rejected: {} | Firewall (0xFC-0xFE): {} | Rate-limited: {}",
-                    snap.dsx_packets_rx,
-                    snap.dsx_packets_rejected,
-                    snap.dsx_blocked_opcodes,
-                    snap.dsx_rate_limited
-                ));
+                ui.label(match lang {
+                    Lang::Ru => format!(
+                        "Принято: {} | Отклонено: {} | Файрвол (0xFC-0xFE): {} | Лимит: {}",
+                        snap.dsx_packets_rx,
+                        snap.dsx_packets_rejected,
+                        snap.dsx_blocked_opcodes,
+                        snap.dsx_rate_limited
+                    ),
+                    Lang::En => format!(
+                        "RX: {} | Rejected: {} | Firewall (0xFC-0xFE): {} | Rate-limited: {}",
+                        snap.dsx_packets_rx,
+                        snap.dsx_packets_rejected,
+                        snap.dsx_blocked_opcodes,
+                        snap.dsx_rate_limited
+                    ),
+                });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let dsx_lbl = ui.label("DSX JSON:");
                     let max_w = (ui.available_width() - 210.0).clamp(130.0, 420.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.dsx_test_json)
-                            .desired_width(max_w)
-                            .char_limit(4096),
-                    )
-                    .labelled_by(dsx_lbl.id);
-                    if ui
+                    let dsx_edit_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.dsx_test_json)
+                                .desired_width(max_w)
+                                .char_limit(4096),
+                        )
+                        .labelled_by(dsx_lbl.id);
+                    let enter_submit = dsx_edit_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    let send_clicked = ui
                         .add_enabled(
                             !dsx_busy,
                             egui::Button::new(Tr::SendTestJsonBtn.get(lang)).small(),
                         )
-                        .clicked()
-                    {
+                        .on_hover_text(match lang {
+                            Lang::Ru => "Отправляет тестовый пакет DSX на локальный приёмник (можно нажать Enter)",
+                            Lang::En => "Sends a test DSX JSON packet to the local receiver (or press Enter)",
+                        })
+                        .clicked();
+                    if !dsx_busy && (send_clicked || enter_submit) {
                         let payload = self.dsx_test_json.clone();
                         let eng = engine.clone();
                         let _ = self.dsx_worker.spawn(ui.ctx(), "ds5-dsx-test", move |_| {
@@ -394,7 +413,10 @@ impl ServicesViewState {
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let ov_port_lbl = ui.label("127.0.0.1 Port:");
+                    let ov_port_lbl = ui.label(match lang {
+                        Lang::Ru => "Порт 127.0.0.1:",
+                        Lang::En => "127.0.0.1 Port:",
+                    });
                     ui.add(egui::DragValue::new(&mut self.overlay_port).range(1024..=65535))
                         .labelled_by(ov_port_lbl.id);
                     if ov_st.running {
@@ -470,11 +492,15 @@ impl ServicesViewState {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.show_triggers, "triggers");
-                    ui.checkbox(&mut self.show_haptics, "haptics");
-                    ui.checkbox(&mut self.show_gyro, "gyro");
-                    ui.checkbox(&mut self.show_battery, "battery");
-                    ui.checkbox(&mut self.show_pad, "pad");
+                    let (t_lbl, h_lbl, g_lbl, b_lbl, p_lbl) = match lang {
+                        Lang::Ru => ("Курки", "Хаптика", "Гироскоп", "Батарея", "Геймпад"),
+                        Lang::En => ("triggers", "haptics", "gyro", "battery", "pad"),
+                    };
+                    ui.checkbox(&mut self.show_triggers, t_lbl);
+                    ui.checkbox(&mut self.show_haptics, h_lbl);
+                    ui.checkbox(&mut self.show_gyro, g_lbl);
+                    ui.checkbox(&mut self.show_battery, b_lbl);
+                    ui.checkbox(&mut self.show_pad, p_lbl);
                     ui.checkbox(&mut self.show_exe, Tr::OverlayShowExe.get(lang));
                 });
 
@@ -724,8 +750,17 @@ fn lookup_bdm_from_serial(serial: &str, lang: Lang) -> Option<(bool, String)> {
         }
     };
     let info = decode_board_revision(hw_code << 8, DUALSENSE_PID, 0x0402);
+    let led_layout_txt = match (info.player_led_layout, lang) {
+        (PlayerLedLayout::Full, Lang::Ru) => "Стандартный (BDM-010/020)",
+        (PlayerLedLayout::Full, Lang::En) => "Standard (BDM-010/020)",
+        (PlayerLedLayout::Mirrored, Lang::Ru) => "Зеркальный (BDM-030+)",
+        (PlayerLedLayout::Mirrored, Lang::En) => "Mirrored (BDM-030+)",
+    };
     Some((
         true,
-        format!("{} · LED: {:?}", info.bdm_revision, info.player_led_layout),
+        match lang {
+            Lang::Ru => format!("{} · Индикаторы LED: {led_layout_txt}", info.bdm_revision),
+            Lang::En => format!("{} · Player LEDs: {led_layout_txt}", info.bdm_revision),
+        },
     ))
 }

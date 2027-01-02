@@ -14,7 +14,7 @@ use crate::dualsense_view::draw_gyro_tilt_horizon;
 use crate::human_error::{ManagedWorker, WorkerPoll, humanize_core_error, sanitize_ui_message};
 use crate::i18n::{Lang, Tr};
 use crate::theme::{
-    Palette, inner_frame, pill_badge, segment_btn, show_full_width_card,
+    Palette, framed_progress_bar, inner_frame, pill_badge, segment_btn, show_full_width_card,
 };
 
 enum TelemetryAsyncOutcome {
@@ -387,10 +387,14 @@ impl TelemetryViewState {
                     } else {
                         0.0
                     };
-                    ui.add(ProgressBar::new(prog).text(match lang {
-                        Lang::Ru => "Держите DualSense неподвижно на столе (2.0с)...",
-                        Lang::En => "Keep DualSense flat & still on desk (2.0s)...",
-                    }));
+                    framed_progress_bar(
+                        ui,
+                        palette,
+                        ProgressBar::new(prog).text(match lang {
+                            Lang::Ru => "Держите DualSense неподвижно на столе (2.0с)...",
+                            Lang::En => "Keep DualSense flat & still on desk (2.0s)...",
+                        }),
+                    );
                 }
             });
 
@@ -494,13 +498,14 @@ impl TelemetryViewState {
                 Lang::Ru => format!("Скорость: {speed:.0} км/ч | Обороты: {rpm:.0} / {frame_max_rpm:.0} RPM"),
                 Lang::En => format!("Speed: {speed:.0} km/h | RPM: {rpm:.0} / {frame_max_rpm:.0}"),
             });
-            let pb = ui
-                .add(
-                    ProgressBar::new(rpm_frac)
-                        .desired_height(8.0)
-                        .fill(palette.accent_blue),
-                )
-                .labelled_by(rpm_lbl.id);
+            let pb = framed_progress_bar(
+                ui,
+                palette,
+                ProgressBar::new(rpm_frac)
+                    .desired_height(8.0)
+                    .fill(palette.accent_blue),
+            )
+            .labelled_by(rpm_lbl.id);
             pb.widget_info(move || {
                 egui::WidgetInfo::labeled(
                     egui::Role::ProgressIndicator,

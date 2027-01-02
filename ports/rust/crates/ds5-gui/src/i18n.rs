@@ -225,6 +225,43 @@ pub enum Tr {
     YieldHidToggle,
     OpenNexusPageBtn,
     OpenModPageBtn,
+    DisconnectBtBtn,
+    DisconnectBtHint,
+    BatteryLedIndicator,
+    BatteryLedIndicatorHint,
+    BatteryPlayerLeds,
+    BatteryPlayerLedsHint,
+    EcoThresholdPct,
+    BtAutoOffMin,
+    GlobalHotkeysTitle,
+    EnableGlobalHotkeys,
+    HotkeyCyclePresetLabel,
+    HotkeyTogglePauseLabel,
+    ApplyHotkeysBtn,
+    SystemMuteToggle,
+    MicMuteToggle,
+    LedBrightnessLabel,
+    ChannelTestTitle,
+    ChannelTestHint,
+    HapticLpfToggle,
+    HapticLpfHint,
+    LiveSinkModeLabel,
+    PerProcessAudioFollow,
+    PerProcessAudioFollowHint,
+    ClearDeniedAudioPidsBtn,
+    RefreshAudioSessionsHint,
+    SaveCurrentToProfileBtn,
+    SaveCurrentToProfileHint,
+    SaveCurrentToProfileBuiltinHint,
+    SaveBackupJsonBtn,
+    OpenBackupJsonBtn,
+    StoryOnlyBadge,
+    StoryOnlyHint,
+    RequiresDepsLabel,
+    InstallWithDepsBtn,
+    PreviewBundleBtn,
+    DetectedGamePickerLabel,
+    PanicResetHint,
 }
 
 impl Tr {
@@ -428,6 +465,43 @@ impl Tr {
         Self::YieldHidToggle,
         Self::OpenNexusPageBtn,
         Self::OpenModPageBtn,
+        Self::DisconnectBtBtn,
+        Self::DisconnectBtHint,
+        Self::BatteryLedIndicator,
+        Self::BatteryLedIndicatorHint,
+        Self::BatteryPlayerLeds,
+        Self::BatteryPlayerLedsHint,
+        Self::EcoThresholdPct,
+        Self::BtAutoOffMin,
+        Self::GlobalHotkeysTitle,
+        Self::EnableGlobalHotkeys,
+        Self::HotkeyCyclePresetLabel,
+        Self::HotkeyTogglePauseLabel,
+        Self::ApplyHotkeysBtn,
+        Self::SystemMuteToggle,
+        Self::MicMuteToggle,
+        Self::LedBrightnessLabel,
+        Self::ChannelTestTitle,
+        Self::ChannelTestHint,
+        Self::HapticLpfToggle,
+        Self::HapticLpfHint,
+        Self::LiveSinkModeLabel,
+        Self::PerProcessAudioFollow,
+        Self::PerProcessAudioFollowHint,
+        Self::ClearDeniedAudioPidsBtn,
+        Self::RefreshAudioSessionsHint,
+        Self::SaveCurrentToProfileBtn,
+        Self::SaveCurrentToProfileHint,
+        Self::SaveCurrentToProfileBuiltinHint,
+        Self::SaveBackupJsonBtn,
+        Self::OpenBackupJsonBtn,
+        Self::StoryOnlyBadge,
+        Self::StoryOnlyHint,
+        Self::RequiresDepsLabel,
+        Self::InstallWithDepsBtn,
+        Self::PreviewBundleBtn,
+        Self::DetectedGamePickerLabel,
+        Self::PanicResetHint,
     ];
 
     pub fn get(self, lang: Lang) -> &'static str {
@@ -868,6 +942,120 @@ impl Tr {
             (Self::OpenNexusPageBtn, Lang::En) => "Open NexusMods Page",
             (Self::OpenModPageBtn, Lang::Ru) => "Открыть страницу мода",
             (Self::OpenModPageBtn, Lang::En) => "Open Mod Page",
+            (Self::DisconnectBtBtn, Lang::Ru) => "Отключить BT",
+            (Self::DisconnectBtBtn, Lang::En) => "Disconnect BT",
+            (Self::DisconnectBtHint, Lang::Ru) => {
+                "Отключает Bluetooth-соединение без удаления пары (Zero-Unpair)"
+            }
+            (Self::DisconnectBtHint, Lang::En) => {
+                "Disconnects the Bluetooth link cleanly without unpairing the controller"
+            }
+            (Self::BatteryLedIndicator, Lang::Ru) => "Цвет панели по заряду",
+            (Self::BatteryLedIndicator, Lang::En) => "Battery Lightbar Indicator",
+            (Self::BatteryLedIndicatorHint, Lang::Ru) => {
+                "Меняет цвет световой панели в зависимости от заряда батареи"
+            }
+            (Self::BatteryLedIndicatorHint, Lang::En) => {
+                "Tints the lightbar automatically based on controller battery level"
+            }
+            (Self::BatteryPlayerLeds, Lang::Ru) => "5-LED шкала заряда",
+            (Self::BatteryPlayerLeds, Lang::En) => "5-LED Battery Fuel Bar",
+            (Self::BatteryPlayerLedsHint, Lang::Ru) => {
+                "Показывает уровень заряда батареи на 5 светодиодах игрока (с учётом BDM-030+)"
+            }
+            (Self::BatteryPlayerLedsHint, Lang::En) => {
+                "Displays battery charge level across the 5 player LEDs (BDM-030+ layout aware)"
+            }
+            (Self::EcoThresholdPct, Lang::Ru) => "Порог Эко (%)",
+            (Self::EcoThresholdPct, Lang::En) => "Eco Threshold (%)",
+            (Self::BtAutoOffMin, Lang::Ru) => "Автооткл. BT (мин, 0=выкл)",
+            (Self::BtAutoOffMin, Lang::En) => "BT Auto-Off (min, 0=Off)",
+            (Self::GlobalHotkeysTitle, Lang::Ru) => "Глобальные горячие клавиши",
+            (Self::GlobalHotkeysTitle, Lang::En) => "Global Hotkeys",
+            (Self::EnableGlobalHotkeys, Lang::Ru) => "Включить глобальные клавиши",
+            (Self::EnableGlobalHotkeys, Lang::En) => "Enable Global Hotkeys",
+            (Self::HotkeyCyclePresetLabel, Lang::Ru) => "Смена пресета:",
+            (Self::HotkeyCyclePresetLabel, Lang::En) => "Cycle Preset:",
+            (Self::HotkeyTogglePauseLabel, Lang::Ru) => "Пауза / Продолжить:",
+            (Self::HotkeyTogglePauseLabel, Lang::En) => "Toggle Pause:",
+            (Self::ApplyHotkeysBtn, Lang::Ru) => "Применить клавиши",
+            (Self::ApplyHotkeysBtn, Lang::En) => "Apply Hotkeys",
+            (Self::SystemMuteToggle, Lang::Ru) => "Без звука Windows",
+            (Self::SystemMuteToggle, Lang::En) => "Mute Windows",
+            (Self::MicMuteToggle, Lang::Ru) => "Выкл. микрофон",
+            (Self::MicMuteToggle, Lang::En) => "Mute Mic",
+            (Self::LedBrightnessLabel, Lang::Ru) => "Яркость LED:",
+            (Self::LedBrightnessLabel, Lang::En) => "LED Brightness:",
+            (Self::ChannelTestTitle, Lang::Ru) => "Тест каналов (USB 4-кан. / BT 0x32)",
+            (Self::ChannelTestTitle, Lang::En) => "Channel Test (USB 4-ch / BT 0x32)",
+            (Self::ChannelTestHint, Lang::Ru) => {
+                "Подаёт короткий безопасный тестовый сигнал на динамики (USB) или вибромоторы VCM (USB / BT 0x32)"
+            }
+            (Self::ChannelTestHint, Lang::En) => {
+                "Plays a short safe test tone on front audio channels (USB) or VCM haptics (USB / BT 0x32)"
+            }
+            (Self::HapticLpfToggle, Lang::Ru) => "Аппаратный ФНЧ хаптики (Haptic LPF)",
+            (Self::HapticLpfToggle, Lang::En) => "Hardware Haptic LPF",
+            (Self::HapticLpfHint, Lang::Ru) => {
+                "Включает встроенный аппаратный фильтр нижних частот контроллера для более мягкой VCM-хаптики"
+            }
+            (Self::HapticLpfHint, Lang::En) => {
+                "Enables DualSense onboard hardware low-pass filter for smoother VCM haptics"
+            }
+            (Self::LiveSinkModeLabel, Lang::Ru) => "Выход потока:",
+            (Self::LiveSinkModeLabel, Lang::En) => "Output Sink:",
+            (Self::PerProcessAudioFollow, Lang::Ru) => "Авто-захват звука активной игры",
+            (Self::PerProcessAudioFollow, Lang::En) => "Auto-follow active game audio",
+            (Self::PerProcessAudioFollowHint, Lang::Ru) => {
+                "Автоматически переключает loopback на PID распознанной игры"
+            }
+            (Self::PerProcessAudioFollowHint, Lang::En) => {
+                "Automatically targets the detected game process for WASAPI loopback"
+            }
+            (Self::ClearDeniedAudioPidsBtn, Lang::Ru) => "Сбросить отказы PID",
+            (Self::ClearDeniedAudioPidsBtn, Lang::En) => "Clear Denied PIDs",
+            (Self::RefreshAudioSessionsHint, Lang::Ru) => "Обновить список активных аудио-процессов",
+            (Self::RefreshAudioSessionsHint, Lang::En) => "Refresh active audio sessions list",
+            (Self::SaveCurrentToProfileBtn, Lang::Ru) => "Сохранить текущие в профиль",
+            (Self::SaveCurrentToProfileBtn, Lang::En) => "Save Current to Profile",
+            (Self::SaveCurrentToProfileHint, Lang::Ru) => {
+                "Сохраняет текущие кривые L2/R2, подсветку, яркость LED и Haptic LPF в этот профиль"
+            }
+            (Self::SaveCurrentToProfileHint, Lang::En) => {
+                "Snapshots current L2/R2 triggers, LEDs, brightness, and Haptic LPF into this profile"
+            }
+            (Self::SaveCurrentToProfileBuiltinHint, Lang::Ru) => {
+                "Встроенные профили только для чтения — сначала клонируйте профиль, чтобы сохранить изменения"
+            }
+            (Self::SaveCurrentToProfileBuiltinHint, Lang::En) => {
+                "Built-in profiles are read-only — clone a profile first to save current tweaks"
+            }
+            (Self::SaveBackupJsonBtn, Lang::Ru) => "Сохранить .json",
+            (Self::SaveBackupJsonBtn, Lang::En) => "Save .json",
+            (Self::OpenBackupJsonBtn, Lang::Ru) => "Открыть .json",
+            (Self::OpenBackupJsonBtn, Lang::En) => "Open .json",
+            (Self::StoryOnlyBadge, Lang::Ru) => "ТОЛЬКО СЮЖЕТ",
+            (Self::StoryOnlyBadge, Lang::En) => "STORY ONLY",
+            (Self::StoryOnlyHint, Lang::Ru) => {
+                "Внимание (античит): используйте только в одиночном режиме. Откатите мод перед GTA Online / Red Dead Online!"
+            }
+            (Self::StoryOnlyHint, Lang::En) => {
+                "Anti-cheat warning: single-player story mode only. Roll back before entering GTA Online / Red Dead Online!"
+            }
+            (Self::RequiresDepsLabel, Lang::Ru) => "Требует:",
+            (Self::RequiresDepsLabel, Lang::En) => "Requires:",
+            (Self::InstallWithDepsBtn, Lang::Ru) => "Установить с зависимостями",
+            (Self::InstallWithDepsBtn, Lang::En) => "Install with Dependencies",
+            (Self::PreviewBundleBtn, Lang::Ru) => "План зависимостей",
+            (Self::PreviewBundleBtn, Lang::En) => "Bundle Plan",
+            (Self::DetectedGamePickerLabel, Lang::Ru) => "Найденная игра:",
+            (Self::DetectedGamePickerLabel, Lang::En) => "Detected Game:",
+            (Self::PanicResetHint, Lang::Ru) => {
+                "Мгновенный сброс (Shift+Esc или Alt+0): отключает курки (0x05 Off), обнуляет вибро и останавливает хаптику"
+            }
+            (Self::PanicResetHint, Lang::En) => {
+                "Instant safety reset (Shift+Esc or Alt+0): disarms triggers (0x05 Off), zeroes motors, stops haptics"
+            }
         }
     }
 }
