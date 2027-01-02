@@ -5,6 +5,34 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
+## [Unreleased] (rust-v1 — A+B+C Feature & Crystal Clean Pass)
+
+### Feature Waves A+B+C, Rust CI & Crystal Clean Diff-Audit (`caa076c..ff7854b`, 9 Commits)
+- **Zero-Unpair Bluetooth Power-Off & Auto-Off (`caa076c`, `1e52fdc`, `17dd5d9`):**
+  - Added Feature `0x09` MAC address probing and real Win32 `IOCTL_BTH_DISCONNECT_DEVICE` ACL disconnect (`ds5-transport`) that disarms triggers, closes HID, and powers off the DualSense cleanly without unpairing from Windows.
+  - Wired 1-click **Disconnect BT** into Pro Overview and the Windows System Tray, configurable idle **BT Auto-Off** (`bt_auto_off_minutes`) in `PowerGuardian`, and `ctl bt-disconnect` Named Pipe IPC command (clean semantic rejection outside Bluetooth mode).
+- **4-Ch USB + BT `0x32` Channel Test & Real DSX Type 10 VCM Playback (`67cc9a0`, `1e52fdc`, `17dd5d9`):**
+  - Implemented bounded, cancellable **4-channel USB WASAPI** and **Bluetooth `0x32` 3 kHz TLV** channel tests (`front-left`, `front-right`, `haptic-left`, `haptic-right`, `all`) exposed in Audio Studio and via `ctl channel-test`.
+  - Wired real **DSX Type 10 WAV VCM playback** with 8-bit and 16-bit PCM WAV decoding mixed directly into `LiveHapticsWorker` and standalone USB/BT `0x32` VCM bursts.
+- **Mod Hub Dependency Bundles & Pinned Catalog Refresh (`526982f`, `1e52fdc`, `87b401d`, `17dd5d9`):**
+  - Added a cycle-safe topological dependency planner (`requires`) and transactional bundle installer with automatic reverse rollback on failure (`ctl mod plan <mod_id>`, `ctl mod install-bundle <mod_id> --game-id <id> --game-dir <dir>`).
+  - Refreshed `2` SHA-256-pinned upstream mod releases (`InputNext v1.6.0` and `scripthookvdotnet-nightly v3.7.0-nightly.223`) in `ports/rust/assets/data/mods_catalog.json`.
+  - Enhanced Mod Hub UI with the `detected_installs` launcher folder picker + scan button, `story_only` (`ТОЛЬКО СЮЖЕТ`) & `requires` badges, expandable topological dependency plan, and 1-click bundle install.
+- **Studio Controls, Live Platform Hooks & UX/Accessibility Polish (`87b401d`, `17dd5d9`):**
+  - Added **5-LED Battery Fuel Bar**, hardware **Haptic LPF** (`haptic_lpf`, Audio Studio + `ctl haptic-lpf on|off`), **5 VCM EQ Presets**, all 4 **Touchpad L/R + Edge `DeckOverrides`** in Trigger Lab, and **Save Current to Profile** (`SaveCurrentToProfile` + `ctl profile save-current <id>`).
+  - Added zero-restart **`WM_RELOAD_HOTKEYS`** OS `RegisterHotKey` live reload with the Pro Overview editor & `ctl hotkeys status|set`, **Simple Mode Start with Windows** toggle (`ctl autostart status|on|off`), and **native Win32 `.json` backup Save/Open dialogs**.
+  - Improved WCAG contrast for `0%` slider rails in `Ps5Dark`, removed the empty placeholder frame in Pro Overview when `DS5Dongle` is disconnected, expanded tooltips & human-friendly error copy, and completed RU/EN localization parity.
+- **GitHub Rust CI & Dual Catalog Sync (`1dbc685`):**
+  - Added `rust-verify` (`node --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, Zero-PII `build_release.ps1` runner-path scan), `rust-deny` (`cargo-deny 0.22.3`), and Semgrep Rust invariant rules (`ports/rust/.semgrep/dualsense_invariants.yml`) to `.github/workflows/ci.yml`.
+  - Extended `.github/workflows/update-catalogs.yml` and `scripts/check_catalog_updates.py` to validate and keep both Python and Rust `mods_catalog.json` catalogs in sync across `main` and `rust-v1`.
+- **Crystal Clean Diff-Audit Hardening (`968c0e3`, `ff7854b` — 5 P1 + 4 P2 Fixes):**
+  - Resolved VCM burst pause race, made USB channel tests cancellable, synced `haptic_lpf` into config backups, fixed Edge/Touchpad deck preset fallback & `PowerGuardian` idle reset, rejected duplicate `--cycle`/`--pause` hotkeys (exit code `2`), hardened atomic backup `.json` writes, tightened BT disconnect state gating, and finished UI/Win32 polish.
+
+### Verified (`ff7854b`)
+- `305/305` Rust workspace tests PASS across 11 crates (`0` failed, `0` ignored), `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo deny --offline check licenses bans sources` (`ok`), `deslop-please: ok`, `0` files modified in legacy `src/`/`tests/`, Python catalog validator + `ruff` + `mypy --strict` + `overlay.js` `node --check` PASS, Zero-PII `DS5SenseLink.exe` (**`13.37 MiB`** / `14,022,144` bytes, SHA-256 `6045a54698e618d00f995e6184545e51bb1e3e1bb02dc5f228229709b13933fb`, `0` PII hits), and live DX12 Studio + Named Pipe IPC end-to-end QA PASS.
+
+---
+
 ## [v1.0.0-rc.1](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1) — 2026-12-31 (Native Rust Pre-release)
 
 ### Pure Native Rust Rewrite (`ports/rust/`, 11 Crates) — 60 FPS `egui` Studio, 177 Audit Fixes & 10/10 Quick Wins
