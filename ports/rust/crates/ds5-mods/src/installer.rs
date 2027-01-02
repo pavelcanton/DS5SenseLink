@@ -315,7 +315,7 @@ impl ModInstaller {
     /// Validate `game_dir` against `ds5-safety`, allow `Program Files\XboxGames\<Game>` (`BUG-012`),
     /// call `refuse_symlink_or_reparse` BEFORE long-path/metadata calls, and enforce disjointness
     /// against `backups_root` and `app_data_dir` (`SEC-018`).
-    fn validate_installer_game_dir(&self, path: &Path) -> Result<PathBuf, ModsError> {
+    pub(crate) fn validate_installer_game_dir(&self, path: &Path) -> Result<PathBuf, ModsError> {
         if !path.is_absolute() {
             return Err(ModsError::Safety(ds5_safety::SafetyError::UnsafePath(
                 "game directory must be an absolute path".into(),

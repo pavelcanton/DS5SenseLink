@@ -343,16 +343,16 @@
       "fallout_4"
     ],
     "repo": "osyka-yuri/InputNext",
-    "version": "v1.5.0",
+    "version": "v1.6.0",
     "license": "MIT",
     "stars": 0,
     "trust": "community",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNext/releases/tags/v1.5.0",
-    "page_url": "https://github.com/osyka-yuri/InputNext/releases/tag/v1.5.0",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNext/releases/tags/v1.6.0",
+    "page_url": "https://github.com/osyka-yuri/InputNext/releases/tag/v1.6.0",
     "sha256_asset_pattern": "SHA256SUMS",
-    "pinned_sha256": "dd6e51078bfd82eafcb5d2726808e8179adacbe071a91ec87191cbc7f02aeda4",
+    "pinned_sha256": "832613899e7b280b54e38a62ced0ba8aa814560e27fb9b23ce2c5e8f94bcf403",
     "requires_manual_exec": true,
     "recommended": false,
     "recommended_label": "Базовый модуль · для адаптеров InputNext",
@@ -738,14 +738,14 @@
       "gta5_legacy"
     ],
     "repo": "scripthookvdotnet/scripthookvdotnet-nightly",
-    "version": "v3.7.0-nightly.222",
+    "version": "v3.7.0-nightly.223",
     "license": "Zlib",
     "stars": 1385,
     "trust": "verified",
     "bridge_mode": "mod_loader",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/tags/v3.7.0-nightly.222",
-    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.222",
+    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/tags/v3.7.0-nightly.223",
+    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.223",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "story_only": true,
@@ -766,7 +766,7 @@
       "Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)"
     ],
     "notes": "Обязательный .NET загрузчик для dualsense4GTA5 и DualSenseV в GTA V Legacy. Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4).",
-    "pinned_sha256": "ee59f89763015045e9b840a81a5d3cbb030b74f9da2e45d0b7c281e56da4ce33"
+    "pinned_sha256": "dfe1beb049dd4ae0e662078280bfd84255e1495250e4c286d86a172bddc0c620"
   },
   {
     "id": "scripthookrdr2dotnet_v2",

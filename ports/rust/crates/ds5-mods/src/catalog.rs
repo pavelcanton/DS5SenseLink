@@ -21,8 +21,11 @@ const BUNDLED_GUIDE_JSON: &str = include_str!("../../../assets/data/buyers_guide
 
 const UPSTREAM_PRIMARY_BASE: &str =
     "https://raw.githubusercontent.com/pavelcanton/DS5SenseLink/main/assets/data";
-const UPSTREAM_FALLBACK_BASE: &str =
-    "https://raw.githubusercontent.com/pavelcanton/DS5SenseLink/main/src/dualsense_bridge/data";
+const UPSTREAM_FALLBACK_BASES: &[&str] = &[
+    "https://raw.githubusercontent.com/pavelcanton/DS5SenseLink/main/ports/rust/assets/data",
+    "https://raw.githubusercontent.com/pavelcanton/DS5SenseLink/rust-v1/ports/rust/assets/data",
+    "https://raw.githubusercontent.com/pavelcanton/DS5SenseLink/main/src/dualsense_bridge/data",
+];
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn sanitize_mod_id(id: &str) -> Result<String, ModsError> {
@@ -200,6 +203,27 @@ impl CatalogManager {
             mods,
             curated_mod_ids,
             buyers_guide,
+        })
+    }
+
+    pub fn from_entries(
+        mut games: Vec<CatalogGame>,
+        mut mods: Vec<ModCatalogEntry>,
+    ) -> Result<Self, ModsError> {
+        for g in &mut games {
+            g.id = g.id.trim().to_string();
+        }
+        let mut curated_mod_ids: HashSet<String> = HashSet::with_capacity(mods.len());
+        for m in &mut mods {
+            let clean = sanitize_mod_id(&m.id)?;
+            curated_mod_ids.insert(clean.to_ascii_lowercase());
+            m.id = clean;
+        }
+        Ok(Self {
+            games,
+            mods,
+            curated_mod_ids,
+            buyers_guide: Value::Null,
         })
     }
 
@@ -451,8 +475,9 @@ fn merge_mods(base: &mut Vec<ModCatalogEntry>, incoming: Vec<ModCatalogEntry>) {
     }
 }
 
-/// Sync catalogs from pinned upstream GitHub `assets/data/*.json`, falling back on HTTP 404
-/// to legacy `src/dualsense_bridge/data/*.json` for smooth transition compatibility.
+/// Sync catalogs from pinned upstream GitHub `main/assets/data/*.json`, falling back on HTTP 404
+/// across `main/ports/rust/assets/data`, `rust-v1/ports/rust/assets/data`, and legacy
+/// `main/src/dualsense_bridge/data` for pre- and post-cutover compatibility.
 pub fn sync_catalogs_from_github(
     fetcher: &dyn HttpFetcher,
     dest_dir: &Path,
@@ -468,14 +493,23 @@ pub fn sync_catalogs_from_github(
         }
         if resp.status == 404 {
             *fb = true;
-            let legacy = format!("{UPSTREAM_FALLBACK_BASE}/{file}");
-            let r2 = fetcher.get_bytes(&legacy, MAX_CATALOG_BYTES)?;
-            if r2.status == 200 {
-                return Ok(r2.body);
+            let mut last_status = resp.status;
+            for base in UPSTREAM_FALLBACK_BASES {
+                let candidate = format!("{base}/{file}");
+                let r = fetcher.get_bytes(&candidate, MAX_CATALOG_BYTES)?;
+                if r.status == 200 {
+                    return Ok(r.body);
+                }
+                last_status = r.status;
+                if r.status != 404 {
+                    return Err(ModsError::ModHub(format!(
+                        "upstream sync failed for {file}: HTTP {}",
+                        r.status
+                    )));
+                }
             }
             return Err(ModsError::ModHub(format!(
-                "upstream sync failed for {file}: HTTP {}",
-                r2.status
+                "upstream sync failed for {file}: HTTP {last_status}"
             )));
         }
         Err(ModsError::ModHub(format!(
