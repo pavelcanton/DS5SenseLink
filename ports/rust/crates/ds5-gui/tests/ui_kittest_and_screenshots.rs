@@ -454,11 +454,36 @@ fn kittest_interactive_controls_shortcuts_and_modals_boost_gui_coverage() -> Tes
     harness.key_press(egui::Key::Escape);
     harness.run_steps(2);
 
+    // Let initial async mock-input snapshot & background hero diagnostics settle before coordinate clicks.
+    for _ in 0..10 {
+        harness.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    harness.run_steps(2);
+
+    for label in ["FPS Shooter", "Racing", "Story", "Eco"] {
+        let node = harness
+            .query_all_by_label_contains(label)
+            .next()
+            .ok_or_else(|| format!("Simple Mode control '{label}' did not match"))?;
+        node.click();
+        harness.run_steps(2);
+    }
+
+    // Wait briefly so async `SetEasyPreset` deferral (`l2_deferred`/`r2_deferred`) renders before
+    // clicking Feel Playground controls, and target buttons via AccessKit `Action::Click` so an
+    // async toast/banner shift never mis-clicks the `Feel Playground` CollapsingHeader above `Weapon`.
+    for _ in 0..10 {
+        harness.run_steps(1);
+        let s = engine.snapshot();
+        if s.l2_deferred || s.r2_deferred {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    harness.run_steps(2);
+
     for label in [
-        "FPS Shooter",
-        "Racing",
-        "Story",
-        "Eco",
         "Weapon",
         "Bow",
         "ABS",
@@ -471,7 +496,7 @@ fn kittest_interactive_controls_shortcuts_and_modals_boost_gui_coverage() -> Tes
             .query_all_by_label_contains(label)
             .next()
             .ok_or_else(|| format!("Simple Mode control '{label}' did not match"))?;
-        node.click();
+        node.click_accesskit();
         harness.run_steps(2);
     }
 
