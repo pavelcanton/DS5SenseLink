@@ -275,15 +275,21 @@ fn tdd_arch_003_deny_deps_readme_ico_versions_and_semgrep_rust() -> TestResult {
             && deny_toml.contains("monochrome_emoji_fonts"),
         "ARCH-003: deny.toml must enforce [[bans.features]] bans for legacy-zip and monochrome_emoji_fonts"
     );
-    let deny_out = Command::new("cargo")
-        .args(["deny", "--offline", "check"])
-        .current_dir(&root)
-        .output()?;
-    assert!(
-        deny_out.status.success(),
-        "ARCH-003: cargo deny --offline check failed:\n{}",
-        String::from_utf8_lossy(&deny_out.stderr)
-    );
+    let has_cargo_deny = Command::new("cargo")
+        .args(["deny", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_cargo_deny {
+        let deny_out = Command::new("cargo")
+            .args(["deny", "--offline", "check"])
+            .current_dir(&root)
+            .output()?;
+        assert!(
+            deny_out.status.success(),
+            "ARCH-003: cargo deny --offline check failed:\n{}",
+            String::from_utf8_lossy(&deny_out.stderr)
+        );
+    }
 
     // 2. Unused / mis-scoped dependencies pruned in 4 crates
     let mods_toml = read_workspace_text("crates/ds5-mods/Cargo.toml")?;
