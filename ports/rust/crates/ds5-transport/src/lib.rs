@@ -1,5 +1,6 @@
-//! DualSense controller transports: Mock simulator, Win32 HID, hotplug, and jitter analyzer (Layer 1).
+//! DualSense controller transports: Mock simulator, Win32 HID, hotplug, BT disconnect, and jitter analyzer (Layer 1).
 
+pub mod bt_disconnect;
 pub mod error;
 pub mod hotplug;
 pub mod jitter;
@@ -8,6 +9,12 @@ pub mod types;
 pub mod win32_enum;
 pub mod win32_hid;
 
+pub use bt_disconnect::{
+    BtDisconnectBackend, BtDisconnectError, BtDisconnectOutcome, IOCTL_BTH_DISCONNECT_DEVICE,
+    SYNTHETIC_MOCK_BT_MAC_BYTES, SYNTHETIC_MOCK_BTH_ADDR, Win32BtDisconnectBackend,
+    is_valid_bt_mac_bytes, is_valid_bth_addr, mask_bt_mac_bytes, mask_bth_addr,
+    pack_bt_mac_to_bth_addr, parse_bt_mac_str, unpack_bth_addr_to_bt_mac,
+};
 pub use error::TransportError;
 pub use hotplug::{HotplugEvent, HotplugWatcher};
 pub use jitter::{JitterSnapshot, JitterTracker};

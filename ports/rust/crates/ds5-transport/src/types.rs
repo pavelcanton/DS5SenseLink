@@ -189,4 +189,29 @@ pub trait ControllerTransport: Send + Sync {
     fn is_hid_open_blocked(&self) -> bool {
         false
     }
+
+    /// Returns the parsed Feature `0x09` controller Bluetooth MAC in canonical OUI-first
+    /// byte order (`[b0, b1, b2, b3, b4, b5]`), strictly for internal BT disconnect use.
+    /// Rejects all-zero and broadcast MACs; NEVER expose raw bytes in logs, errors, or IPC.
+    fn controller_bt_mac_bytes(&self) -> Option<[u8; 6]> {
+        None
+    }
+
+    /// Returns the controller Bluetooth MAC packed as a 48-bit Windows `BTH_ADDR` (`u64`),
+    /// strictly for programmatic `IOCTL_BTH_DISCONNECT_DEVICE` ACL disconnect.
+    ///
+    /// **Zero-PII invariant:** NEVER log, display, or emit this raw integer; use
+    /// [`Self::masked_bt_mac`] for user-facing display or diagnostics.
+    fn bt_disconnect_addr(&self) -> Option<u64> {
+        self.controller_bt_mac_bytes()
+            .and_then(crate::bt_disconnect::pack_bt_mac_to_bth_addr)
+    }
+
+    /// Returns the Zero-PII OUI-masked Bluetooth MAC (`AA:BB:CC:**:**:**`) suitable for
+    /// UI display, IPC responses, and diagnostic logs.
+    fn masked_bt_mac(&self) -> Option<String> {
+        self.controller_bt_mac_bytes()
+            .filter(|&mac| crate::bt_disconnect::is_valid_bt_mac_bytes(mac))
+            .map(crate::bt_disconnect::mask_bt_mac_bytes)
+    }
 }

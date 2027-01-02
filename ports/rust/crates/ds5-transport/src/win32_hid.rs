@@ -10,7 +10,8 @@ use ds5_protocol::constants::{
     DUALSENSE_PID, FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE,
     FEATURE_REPORT_DS5_DONGLE_CONFIG_ID, FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID,
     FEATURE_REPORT_DS5_DONGLE_VERSION_ID, FEATURE_REPORT_FIRMWARE_ID, FEATURE_REPORT_FIRMWARE_SIZE,
-    SONY_VID, USB_INPUT_REPORT_ID, USB_INPUT_REPORT_SIZE,
+    FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE, SONY_VID, USB_INPUT_REPORT_ID,
+    USB_INPUT_REPORT_SIZE,
 };
 use ds5_protocol::crc32::extract_bt_feature_report;
 use ds5_protocol::hardware::{
@@ -20,9 +21,11 @@ use ds5_protocol::hardware::{
 use ds5_protocol::reports::{
     BtInputPacket, BtOutputOptions, InputState, OutputCommand, build_bt_haptics_report,
     build_bt_output_report, build_usb_output_report, parse_bt_compat_input_report,
-    parse_bt_input_report, parse_feature_firmware_info, parse_usb_input_report,
+    parse_bt_input_report, parse_feature_firmware_info, parse_feature_pairing_info,
+    parse_usb_input_report,
 };
 
+use crate::bt_disconnect::{is_valid_bt_mac_bytes, parse_bt_mac_str};
 use crate::error::TransportError;
 use crate::jitter::{JitterSnapshot, JitterTracker};
 use crate::mock::build_bt_haptics_prime_report;
@@ -425,6 +428,7 @@ struct ControlState {
     info: DeviceInfo,
     session: Option<Arc<HidSession>>,
     raw_imu_calibration: Option<Vec<u8>>,
+    controller_bt_mac: Option<[u8; 6]>,
     dongle_snapshot: Ds5DongleSnapshot,
     last_dongle_poll: Option<Instant>,
     jitter: JitterTracker,
@@ -464,6 +468,7 @@ impl Win32HidTransport {
                 info: device_info,
                 session: None,
                 raw_imu_calibration: None,
+                controller_bt_mac: None,
                 dongle_snapshot: Ds5DongleSnapshot::default(),
                 last_dongle_poll: None,
                 jitter: JitterTracker::new(512),
@@ -782,6 +787,21 @@ impl ControllerTransport for Win32HidTransport {
             updated_info.build_date = Some(fw.build_date);
         }
 
+        // Feature 0x09: best-effort controller Bluetooth MAC read (strictly internal for
+        // IOCTL_BTH_DISCONNECT_DEVICE; never fails open if unsupported on USB/dongle/mock).
+        let mut controller_bt_mac = None;
+        if let Ok((Some(raw_09), None)) = io_get_feature_report(
+            self.backend.as_ref(),
+            dev_guard.raw(),
+            feature_guard.raw(),
+            FEATURE_REPORT_PAIRING_ID,
+            FEATURE_REPORT_PAIRING_SIZE,
+            feature_len,
+        ) && let Ok(pairing) = parse_feature_pairing_info(&raw_09, is_bt)
+        {
+            controller_bt_mac = parse_bt_mac_str(&pairing.mac_address);
+        }
+
         // Read-only DS5Dongle initial probe (caches static 0xF8/0xF7 metadata once, BUG-002).
         let dongle_snapshot = if is_bt {
             Ds5DongleSnapshot::default()
@@ -854,6 +874,7 @@ impl ControllerTransport for Win32HidTransport {
         }
         g.info = updated_info;
         g.raw_imu_calibration = cal_05;
+        g.controller_bt_mac = controller_bt_mac;
         g.dongle_snapshot = dongle_snapshot;
         g.last_dongle_poll = Some(Instant::now());
         g.jitter.reset();
@@ -1124,6 +1145,12 @@ impl ControllerTransport for Win32HidTransport {
 
     fn is_hid_open_blocked(&self) -> bool {
         self.lock_state().hid_open_blocked
+    }
+
+    fn controller_bt_mac_bytes(&self) -> Option<[u8; 6]> {
+        self.lock_state()
+            .controller_bt_mac
+            .filter(|&m| is_valid_bt_mac_bytes(m))
     }
 }
 

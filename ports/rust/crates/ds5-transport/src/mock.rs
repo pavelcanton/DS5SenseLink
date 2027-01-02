@@ -14,6 +14,7 @@ use ds5_protocol::reports::{
     build_bt_output_report, build_usb_output_report,
 };
 
+use crate::bt_disconnect::{SYNTHETIC_MOCK_BT_MAC_BYTES, is_valid_bt_mac_bytes};
 use crate::error::TransportError;
 pub use crate::types::SimulatedInputPatch;
 use crate::types::{ConnectionMode, ControllerTransport, DeviceInfo, SentReportRecord};
@@ -55,6 +56,7 @@ struct MockInner {
     next_record_seq: u64,
     state: InputState,
     raw_imu_calibration: Option<Vec<u8>>,
+    controller_bt_mac: Option<[u8; 6]>,
     history: VecDeque<SentReportRecord>,
     history_limit: usize,
     hid_open_blocked: bool,
@@ -116,6 +118,7 @@ impl MockTransport {
                 next_record_seq: 0,
                 state,
                 raw_imu_calibration: cal,
+                controller_bt_mac: None,
                 history: VecDeque::with_capacity(DEFAULT_HISTORY_LIMIT),
                 history_limit: DEFAULT_HISTORY_LIMIT,
                 hid_open_blocked: false,
@@ -132,6 +135,26 @@ impl MockTransport {
     /// Toggle simulated HID sharing/access lock (ARCH-001 / BUG-017).
     pub fn set_hid_open_blocked(&self, blocked: bool) {
         self.lock_inner().hid_open_blocked = blocked;
+    }
+
+    /// Builder configuring an optional simulated controller Bluetooth MAC for deterministic tests.
+    /// Rejects reserved all-zero (`00:..:00`) and broadcast (`FF:..:FF`) MACs (stored as `None`).
+    pub fn with_bt_mac(self, mac: Option<[u8; 6]>) -> Self {
+        self.set_bt_mac(mac);
+        self
+    }
+
+    /// Builder enabling the deterministic locally-administered test MAC
+    /// (`02:11:22:33:44:55` / `0x02_11_22_33_44_55`).
+    pub fn with_synthetic_bt_mac(self) -> Self {
+        self.set_bt_mac(Some(SYNTHETIC_MOCK_BT_MAC_BYTES));
+        self
+    }
+
+    /// Sets or clears the simulated controller Bluetooth MAC (strictly internal; never leaked
+    /// into `DeviceInfo`, logs, or wiretap). Rejects all-zero and broadcast MACs.
+    pub fn set_bt_mac(&self, mac: Option<[u8; 6]>) {
+        self.lock_inner().controller_bt_mac = mac.filter(|&m| is_valid_bt_mac_bytes(m));
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, MockInner> {
@@ -368,5 +391,11 @@ impl ControllerTransport for MockTransport {
 
     fn is_hid_open_blocked(&self) -> bool {
         self.lock_inner().hid_open_blocked
+    }
+
+    fn controller_bt_mac_bytes(&self) -> Option<[u8; 6]> {
+        self.lock_inner()
+            .controller_bt_mac
+            .filter(|&m| is_valid_bt_mac_bytes(m))
     }
 }
