@@ -152,7 +152,9 @@ mod win32_mutex {
         };
 
         if let Some(sid) = user_sid.map(str::trim).filter(|s| !s.is_empty()) {
-            let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)"));
+            let sddl = HSTRING::from(format!(
+                "O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)"
+            ));
             let mut sd = PSECURITY_DESCRIPTOR::default();
             // SAFETY: Converting validated current-user SID SDDL string; freed by LocalSdGuard (WAIVER-006).
             unsafe {

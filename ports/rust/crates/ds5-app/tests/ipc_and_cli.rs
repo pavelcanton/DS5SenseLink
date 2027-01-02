@@ -166,7 +166,8 @@ fn live_headless_serve_named_pipe_ctl_overlay_and_clean_shutdown() -> TestResult
             String::new()
         };
         return Err(format!(
-            "wait-ready failed: {}{child_diag}",
+            "wait-ready failed: stdout={} stderr={}{child_diag}",
+            String::from_utf8_lossy(&ready.stdout),
             String::from_utf8_lossy(&ready.stderr)
         )
         .into());

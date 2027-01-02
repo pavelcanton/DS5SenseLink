@@ -8,7 +8,7 @@
 - **Собранный портативный бинарник (`ff7854b`):**
   - Путь после сборки: `ports/rust/target/release/DS5SenseLink.exe`
   - Размер: **`13.37 MiB`** (`14,022,144` байт), Zero-PII (`0` совпадений персональных путей в UTF-8/Latin-1 и UTF-16LE)
-  - SHA-256: `776f577792084382e8be7a19d39f33a782f4ef69ab24befa3dbb3f6b8af1b1f9`
+  - SHA-256: `3d0cb347644e22e190b3c54a9980d442fd2fc0e24115069c09cd829f1edad389`
 
 ---
 

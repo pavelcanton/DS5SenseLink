@@ -1451,8 +1451,14 @@ mod win32_pipe {
         }
         let wide_name = HSTRING::from(pipe_path);
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        // SEC-024: Protected owner-only DACL (`D:P(A;;GA;;;<UserSID>)`) + Medium Mandatory Integrity Label (`S:(ML;;NW;;;ME)`).
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"));
+        // SEC-024: Explicit TokenUser owner (`O:<UserSID>`) + protected owner-only DACL
+        // (`D:P(A;;GA;;;<UserSID>)`) + Medium Mandatory Integrity Label (`S:(ML;;NW;;;ME)`).
+        // Explicit `O:` ensures elevated Administrator processes (whose default `TokenOwner`
+        // is `BUILTIN\Administrators` / `S-1-5-32-544`) still stamp the pipe with `TokenUser`
+        // so `verify_client_pipe_handle_and_owner` matches identically across standard & elevated tokens.
+        let sddl = HSTRING::from(format!(
+            "O:{user_sid}D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"
+        ));
         // SAFETY: Fail-closed SDDL conversion; `sd` freed via `LocalFree` after `GetLastError` capture below (WAIVER-006).
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
