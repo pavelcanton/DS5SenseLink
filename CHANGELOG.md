@@ -5,7 +5,7 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
 
 ---
 
-## [Unreleased] (rust-v1 — A+B+C Feature & Crystal Clean Pass)
+## [v1.0.0-rc.2](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2) — 2027-01-02 (Native Rust Pre-release)
 
 ### Feature Waves A+B+C, Rust CI & Crystal Clean Diff-Audit (`caa076c..ff7854b`, 9 Commits)
 - **Zero-Unpair Bluetooth Power-Off & Auto-Off (`caa076c`, `1e52fdc`, `17dd5d9`):**

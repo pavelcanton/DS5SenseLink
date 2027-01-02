@@ -9,18 +9,18 @@
 *Адаптивные курки, HD-вибрация по звуку, автопрофили игр, телеметрия гонок, гироскоп и Mod Hub для **Sony DualSense** и **DualSense Edge** на **Windows 10 / 11***
 
 [![CI](https://img.shields.io/github/actions/workflow/status/pavelcanton/DS5SenseLink/ci.yml?style=flat-square&label=CI)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Последний релиз](https://img.shields.io/github/v/release/pavelcanton/DS5SenseLink?include_prereleases&style=flat-square&color=0070f3&label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)
+[![Последний релиз](https://img.shields.io/github/v/release/pavelcanton/DS5SenseLink?include_prereleases&style=flat-square&color=0070f3&label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2)
 [![Всего скачиваний](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?style=flat-square&color=10b981&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D0%B9)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![Звёзды на GitHub](https://img.shields.io/github/stars/pavelcanton/DS5SenseLink?style=flat-square&color=f59e0b&label=%D0%97%D0%B2%D1%91%D0%B7%D0%B4%D1%8B)](https://github.com/pavelcanton/DS5SenseLink/stargazers)
-[![Windows 10/11 · Rust Native](https://img.shields.io/badge/Windows%2010%2F11-Rust%20Native-0078D6?style=flat-square)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)
+[![Windows 10/11 · Rust Native](https://img.shields.io/badge/Windows%2010%2F11-Rust%20Native-0078D6?style=flat-square)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2)
 [![Лицензия: MIT](https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-6366f1?style=flat-square)](LICENSE)
 
-[![Скачать DS5SenseLink.exe (v1.0.0-rc.1)](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v1.0.0--rc.1%20%C2%B7%20Rust%20Native-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)
+[![Скачать DS5SenseLink.exe (v1.0.0-rc.2)](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v1.0.0--rc.2%20%C2%B7%20Rust%20Native-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2)
 
 </div>
 
 > [!NOTE]
-> Эта ветка (`rust-v1`) содержит предварительный релиз нативной Rust-версии **[`v1.0.0-rc.1`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)**. Стабильная Python-версия **[`v0.8.4`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4)** остаётся без изменений на ветке [`main`](https://github.com/pavelcanton/DS5SenseLink/tree/main).
+> Эта ветка (`rust-v1`) содержит предварительный релиз нативной Rust-версии **[`v1.0.0-rc.2`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2)**. Стабильная Python-версия **[`v0.8.4`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.4)** остаётся без изменений на ветке [`main`](https://github.com/pavelcanton/DS5SenseLink/tree/main).
 
 <br />
 
@@ -36,7 +36,7 @@
 
 ## Быстрый старт за 30 секунд
 
-1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1)** со страницы [релиза `v1.0.0-rc.1`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.1) *(устанавливать ничего не нужно — ни Python, ни драйверов)*.
+1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2)** со страницы [релиза `v1.0.0-rc.2`](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v1.0.0-rc.2) *(устанавливать ничего не нужно — ни Python, ни драйверов)*.
 2. **Запусти двойным кликом** — сразу откроется лёгкое нативное окно студии *(без чёрного окна консоли и без браузерных вкладок)*, а при закрытии программа тихо останется работать в системном трее Windows.
 3. **Подключи DualSense** и выбери режим ощущений (**Авто**, **Шутер**, **Гонки**, **Сюжет** или **Эко**) — дальше всё подстраивается под запущенные игры автоматически.
 
