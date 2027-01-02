@@ -311,27 +311,36 @@ fn wave3_pro_overview_bt_disconnect_power_hotkeys_and_no_empty_dongle_frame() ->
     // Re-layout after `last_bt_disconnect_status` banner renders so subsequent click coords stay aligned.
     harness.run_steps(2);
 
-    // Toggle Power & Battery LED settings
-    for lbl in [
-        Tr::BatteryLedIndicator.get(Lang::En),
-        Tr::BatteryPlayerLeds.get(Lang::En),
-        Tr::EnableGlobalHotkeys.get(Lang::En),
-        Tr::SystemMuteToggle.get(Lang::En),
-        Tr::MicMuteToggle.get(Lang::En),
-    ] {
+    // Toggle Power, Battery LED, Hotkeys & Hardware Deck controls, waiting for each
+    // async `UpdateSettings` commit to propagate before the next checkbox clones `snap.settings`.
+    type SnapCheck = (&'static str, fn(&ds5_core::EngineSnapshot) -> bool);
+    let checks: &[SnapCheck] = &[
+        (Tr::BatteryLedIndicator.get(Lang::En), |s| {
+            s.settings.battery_led_indicator
+        }),
+        (Tr::BatteryPlayerLeds.get(Lang::En), |s| {
+            s.settings.battery_player_leds
+        }),
+        (Tr::EnableGlobalHotkeys.get(Lang::En), |s| {
+            s.settings.hotkeys_enabled
+        }),
+        (Tr::SystemMuteToggle.get(Lang::En), |s| {
+            s.hardware_deck.system_master_muted
+        }),
+        (Tr::MicMuteToggle.get(Lang::En), |s| {
+            s.hardware_deck.mic_muted
+        }),
+    ];
+    for &(lbl, pred) in checks {
         harness
             .query_by_label(lbl)
             .ok_or_else(|| format!("Pro Overview control '{lbl}' missing"))?
             .click();
         harness.run_steps(2);
+        let _ = wait_until(&engine, pred);
+        harness.run_steps(2);
     }
-    let snap = wait_until(&engine, |s| {
-        s.settings.battery_led_indicator
-            && s.settings.battery_player_leds
-            && s.settings.hotkeys_enabled
-            && s.hardware_deck.system_master_muted
-            && s.hardware_deck.mic_muted
-    });
+    let snap = engine.snapshot();
     assert!(snap.settings.battery_led_indicator);
     assert!(snap.settings.battery_player_leds);
     assert!(snap.settings.hotkeys_enabled);
@@ -548,9 +557,20 @@ fn wave3_trigger_lab_galloping_machine_and_all_four_deck_zones() -> TestResult {
         .ok_or("Bind Touchpad Left button missing")?
         .click();
     step_async(&mut harness, 8);
+    let snap_bound = wait_until(&engine, |s| {
+        s.profiles
+            .iter()
+            .find(|p| p.id == "deck_zones_test")
+            .and_then(|p| p.deck_overrides.as_ref())
+            .is_some_and(|ov| {
+                matches!(
+                    ov.touchpad_left_zone,
+                    DeckAction::CycleTriggerPreset { .. }
+                )
+            })
+    });
 
-    let prof = engine
-        .snapshot()
+    let prof = snap_bound
         .profiles
         .iter()
         .find(|p| p.id == "deck_zones_test")
