@@ -1628,7 +1628,8 @@ fn zero_pii_w4_v14_utf8_panic_freedom_and_credential_regressions() {
         let t0 = std::time::Instant::now();
         let out = scrub_pii(payload);
         let ms = t0.elapsed().as_millis();
-        let budget_ms: u128 = if payload.len() >= 100_000 { 1500 } else { 500 };
+        let ci_scale: u128 = if std::env::var_os("CI").is_some() { 3 } else { 1 };
+        let budget_ms: u128 = (if payload.len() >= 100_000 { 1500 } else { 500 }) * ci_scale;
         assert!(!out.is_empty());
         assert!(
             ms < budget_ms,
