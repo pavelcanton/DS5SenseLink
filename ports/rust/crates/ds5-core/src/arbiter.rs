@@ -227,7 +227,7 @@ pub struct CommandArbiter {
     committed_r2: Option<TriggerEffect>,
     /// Dedicated R2-only Reactive ADS overlay at `GameProfile` precedence (`BUG-022`: never wipes GameProfile L2/RGB).
     reactive_r2: Option<TriggerEffect>,
-    /// Dedicated mixer/LED-brightness HardwareDeck overlay (`BUG-022`: never touches ManualLab triggers or Panic Reset).
+    /// Dedicated mixer/LED-brightness/haptic-LPF HardwareDeck overlay (`BUG-022`: never touches ManualLab triggers or Panic Reset).
     audio_deck_overlay: Option<OutputCommand>,
 }
 
@@ -382,8 +382,10 @@ impl CommandArbiter {
         Ok(())
     }
 
-    /// Set or clear the mixer/LED-brightness HardwareDeck overlay (`BUG-022`).
+    /// Set or clear the mixer/LED-brightness HardwareDeck overlay (`BUG-022`), preserving any
+    /// active hardware `haptic_lpf` policy on the overlay.
     pub fn set_audio_deck_overlay(&mut self, overlay: Option<OutputCommand>) -> Result<(), CoreError> {
+        let prev_lpf = self.audio_deck_overlay.as_ref().and_then(|o| o.haptic_lpf);
         if let Some(mut cmd) = overlay {
             // Strictly strip any trigger/motor fields so audio deck NEVER affects triggers or rumble.
             cmd.left_trigger = None;
@@ -392,12 +394,51 @@ impl CommandArbiter {
             cmd.motor_right = 0;
             cmd.enable_rumble = false;
             cmd.allow_unofficial_triggers = false;
+            if cmd.haptic_lpf.is_none() {
+                cmd.haptic_lpf = prev_lpf;
+            }
             cmd.validate()?;
+            self.audio_deck_overlay = Some(cmd);
+        } else if let Some(lpf) = prev_lpf {
+            let mut cmd = OutputCommand::new();
+            cmd.allow_unofficial_triggers = false;
+            cmd.haptic_lpf = Some(lpf);
             self.audio_deck_overlay = Some(cmd);
         } else {
             self.audio_deck_overlay = None;
         }
         Ok(())
+    }
+
+    /// Set or clear the hardware haptic low-pass filter (`haptic_lpf`) policy on the overlay
+    /// without disturbing HardwareDeck audio/LED controls or trigger layers.
+    pub fn set_haptic_lpf_override(&mut self, enabled: Option<bool>) {
+        match (&mut self.audio_deck_overlay, enabled) {
+            (Some(cmd), lpf) => {
+                cmd.haptic_lpf = lpf;
+            }
+            (None, Some(lpf)) => {
+                let mut cmd = OutputCommand::new();
+                cmd.allow_unofficial_triggers = false;
+                cmd.haptic_lpf = Some(lpf);
+                self.audio_deck_overlay = Some(cmd);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Returns the non-expired manual `ManualLab` lightbar RGB if a non-transient manual command set it.
+    pub fn active_manual_lightbar_rgb(&self, now_s: f64) -> Option<[u8; 3]> {
+        let slot = self.slots.get(&PrioritySource::ManualLab)?;
+        if TRANSIENT_MANUAL_LAB_LABELS.contains(&slot.label.as_str()) {
+            return None;
+        }
+        if let Some(exp) = slot.expires_at
+            && (!now_s.is_finite() || now_s >= exp)
+        {
+            return None;
+        }
+        slot.command.lightbar_rgb
     }
 
     pub fn has_slot_label(&self, source: PrioritySource, expected_label: &str) -> bool {

@@ -9,7 +9,10 @@ use std::sync::Arc;
 use ds5_audio::{BtHapticsSink, LiveSinkMode};
 use ds5_protocol::calibration::{ImuCalibration, calibrate_input_state, parse_feature_calibration};
 use ds5_protocol::constants::AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS;
-use ds5_protocol::hardware::{BoardRevisionInfo, Ds5DongleSnapshot, EdgeTelemetryState, decode_edge_telemetry};
+use ds5_protocol::hardware::{
+    BoardRevisionInfo, Ds5DongleSnapshot, EdgeTelemetryState, PlayerLedLayout,
+    decode_edge_telemetry,
+};
 use ds5_protocol::reports::{HidRumbleArbiter, InputState, OutputCommand};
 use ds5_safety::pii::scrub_pii;
 use ds5_telemetry::{
@@ -184,6 +187,48 @@ impl DeviceLinkState {
 
     pub(super) fn is_real_hardware_connected(&self) -> bool {
         self.transport.is_connected() && !transport_is_mock(self.transport.as_ref())
+    }
+
+    pub(super) fn is_mock(&self) -> bool {
+        transport_is_mock(self.transport.as_ref())
+    }
+
+    pub(super) fn transport_arc(&self) -> Arc<dyn ControllerTransport> {
+        Arc::clone(&self.transport)
+    }
+
+    pub(super) fn platform_arc(&self) -> Arc<dyn EnginePlatform> {
+        Arc::clone(&self.platform)
+    }
+
+    pub(super) fn bt_disconnect_addr(&self) -> Option<u64> {
+        self.transport.bt_disconnect_addr()
+    }
+
+    pub(super) fn masked_bt_mac(&self) -> Option<String> {
+        self.transport.masked_bt_mac()
+    }
+
+    pub(super) fn player_led_layout(&self) -> Option<PlayerLedLayout> {
+        parse_board_revision_from_device(&self.transport.device_info())
+            .map(|rev| rev.player_led_layout)
+    }
+
+    /// Disarms triggers & rumble (`HW-001`), closes the primary HID handle cleanly, and marks
+    /// DSU/Multi-Pad slot 0 disconnected prior to off-tick `IOCTL_BTH_DISCONNECT_DEVICE`.
+    pub(super) fn disarm_and_close_for_bt_disconnect(&mut self) {
+        let mode = self.transport.wire_mode();
+        if self.transport.is_connected() {
+            let _ = self.send_disarm_now();
+        }
+        let _ = self.transport.close();
+        self.was_connected = false;
+        self.latest_input = InputState::default();
+        self.reset_primary_session_tracking(false);
+        self.gyro_tare.cancel();
+        self.multi_pad.clear_slot(PadSlotId::P1);
+        self.dsu_server
+            .push_slot_input(0, &InputState::default(), false, mode, None);
     }
 
     pub(super) fn current_euler_deg(&self) -> [f32; 3] {

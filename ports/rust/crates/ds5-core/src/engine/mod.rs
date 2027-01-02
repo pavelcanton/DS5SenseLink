@@ -5,20 +5,24 @@
 
 mod actor;
 mod backup_tx;
+mod bt_disconnect;
 mod core_state;
 mod device_link;
 mod gyro_tare;
 mod helpers;
+mod mod_bundles;
 mod platform;
 mod services;
+mod vcm_jobs;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ds5_audio::AudioEndpointController;
-use ds5_transport::ControllerTransport;
+use ds5_audio::{AudioEndpointController, ChannelTestTarget};
+use ds5_mods::{BundleInstallReport, ModInstallPlan};
+use ds5_transport::{BtDisconnectBackend, ConnectionMode, ControllerTransport};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -133,6 +137,83 @@ impl EngineHandle {
         let _ = self.priority_tx.try_send(EngineCommand::Shutdown);
         self.actor_thread.unpark();
     }
+
+    /// Runs a 4-channel USB or Bluetooth `0x32` channel test off-tick and returns its status summary.
+    pub fn run_channel_test(&self, target: ChannelTestTarget) -> Result<String, CoreError> {
+        self.request(|reply| EngineCommand::RunChannelTest {
+            target,
+            reply: Some(reply),
+        })
+    }
+
+    /// Disarms triggers/rumble, closes HID, and runs programmatic Bluetooth ACL disconnect off-tick.
+    pub fn disconnect_bluetooth(&self) -> Result<String, CoreError> {
+        self.request(|reply| EngineCommand::DisconnectBluetooth { reply: Some(reply) })
+    }
+
+    /// Toggles the hardware haptic low-pass filter (`OutputCommand.haptic_lpf`).
+    pub fn set_haptic_lpf(&self, enabled: bool) -> Result<(), CoreError> {
+        self.send(EngineCommand::SetHapticLpf(enabled))
+    }
+
+    /// Snapshots current manual L2/R2 trigger configs, LED settings, and `haptic_lpf` into an
+    /// existing user-editable profile and saves atomically.
+    pub fn save_current_to_profile(&self, profile_id: impl Into<String>) -> Result<(), CoreError> {
+        let profile_id = profile_id.into();
+        self.request(|reply| EngineCommand::SaveCurrentToProfile {
+            profile_id,
+            reply: Some(reply),
+        })
+    }
+
+    /// Computes a cycle-safe topological Mod Hub dependency install plan off-tick.
+    pub fn preview_mod_bundle(
+        &self,
+        mod_id: impl Into<String>,
+    ) -> Result<ModInstallPlan, CoreError> {
+        let mod_id = mod_id.into();
+        self.request(|reply| EngineCommand::PreviewModBundle { mod_id, reply })
+    }
+
+    /// Executes a transactional Mod Hub dependency bundle install with automatic reverse rollback off-tick.
+    pub fn install_mod_bundle(
+        &self,
+        mod_id: impl Into<String>,
+        game_id: impl Into<String>,
+        game_dir: PathBuf,
+    ) -> Result<BundleInstallReport, CoreError> {
+        let mod_id = mod_id.into();
+        let game_id = game_id.into();
+        self.request(|reply| EngineCommand::InstallModBundle {
+            mod_id,
+            game_id,
+            game_dir,
+            reply: Some(reply),
+        })
+    }
+}
+
+struct PlatformWithBtBackend {
+    inner: Win32EnginePlatform,
+    bt_backend: Arc<dyn BtDisconnectBackend>,
+}
+
+impl EnginePlatform for PlatformWithBtBackend {
+    fn open_primary_transport(
+        &self,
+        prefer_mock: bool,
+        wire_mode: ConnectionMode,
+    ) -> Arc<dyn ControllerTransport> {
+        self.inner.open_primary_transport(prefer_mock, wire_mode)
+    }
+
+    fn enumerate_secondary_transports(&self) -> Vec<Arc<dyn ControllerTransport>> {
+        self.inner.enumerate_secondary_transports()
+    }
+
+    fn bt_disconnect_backend(&self) -> Arc<dyn BtDisconnectBackend> {
+        Arc::clone(&self.bt_backend)
+    }
 }
 
 pub struct EngineRuntime {
@@ -153,6 +234,27 @@ impl EngineRuntime {
             probe,
             endpoint_ctrl,
             Arc::new(Win32EnginePlatform),
+        )
+    }
+
+    /// Starts the Engine runtime with an injectable `BtDisconnectBackend` while keeping
+    /// `EngineConfig` and `EngineRuntime::start` 100% backwards-compatible.
+    pub fn start_with_bt_backend(
+        transport: Arc<dyn ControllerTransport>,
+        cfg: EngineConfig,
+        probe: Option<Box<dyn ProcessWindowProbe>>,
+        endpoint_ctrl: Option<Arc<dyn AudioEndpointController>>,
+        bt_disconnect_backend: Arc<dyn BtDisconnectBackend>,
+    ) -> Result<Self, CoreError> {
+        Self::start_with_platform(
+            transport,
+            cfg,
+            probe,
+            endpoint_ctrl,
+            Arc::new(PlatformWithBtBackend {
+                inner: Win32EnginePlatform,
+                bt_backend: bt_disconnect_backend,
+            }),
         )
     }
 

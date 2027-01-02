@@ -5,8 +5,10 @@
 //! distinct VCM vs A2T histories (`BUG-022`).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::{Instant};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Instant;
 
 use ds5_audio::live_worker::{CaptureSource, MockCaptureSource, MockUsbSink, UsbRenderSink};
 use ds5_audio::{
@@ -23,9 +25,10 @@ use crate::pnp_runtime::WiretapBuffer;
 use crate::snapshot::{EngineCommand, EngineSnapshot};
 
 use super::helpers::{
-    HapticsLaunchPrep, build_dsx_callbacks, build_dsx_wav_audio_sink, build_telemetry_callback,
-    evaluate_mic_dsp_config, try_send_dsx_loopback,
+    DsxWavSinkDeps, HapticsLaunchPrep, build_dsx_callbacks, build_dsx_wav_audio_sink,
+    build_telemetry_callback, evaluate_mic_dsp_config, try_send_dsx_loopback,
 };
+use super::vcm_jobs::InternalBgEvent;
 
 const HISTORY_CAP: usize = 60;
 const PAUSED_TELEMETRY_TTL_S: f64 = 1.5;
@@ -65,7 +68,7 @@ pub(super) struct ServicesSnapshotFields {
 }
 
 pub(super) struct RuntimeServices {
-    haptics: LiveHapticsWorker,
+    haptics: Arc<LiveHapticsWorker>,
     last_requested_sink_mode: LiveSinkMode,
     mic_dsp_telemetry: MicDspTelemetry,
     manual_audio_pid: Option<u32>,
@@ -88,7 +91,7 @@ impl RuntimeServices {
         bg_tx: mpsc::Sender<EngineCommand>,
         started: Instant,
     ) -> Result<Self, CoreError> {
-        let haptics = LiveHapticsWorker::new(initial_haptics_cfg)?;
+        let haptics = Arc::new(LiveHapticsWorker::new(initial_haptics_cfg)?);
         let mic_dsp_telemetry = evaluate_mic_dsp_config(&settings.mic_dsp).unwrap_or_default();
         let dsx_server = DsxUdpServer::new(settings.dsx_ttl_seconds);
         let telemetry_mgr = TelemetryManager::new();
@@ -112,14 +115,39 @@ impl RuntimeServices {
     }
 
     /// Wires `DsxUdpServer::set_audio_sink` to decode Type 10 WAV audio via `ds5_audio::wav_guard`
-    /// off the 125 Hz engine tick thread (`PROTO-017`).
+    /// and route into live VCM mix-in or standalone bounded USB/BT VCM bursts off-tick (`PROTO-017`).
     pub(super) fn attach_dsx_audio_sink(
         &self,
         snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
+        yield_paused: Arc<AtomicBool>,
+        panic_active: Arc<AtomicBool>,
+        internal_tx: mpsc::Sender<InternalBgEvent>,
+        actor_thread: Arc<OnceLock<thread::Thread>>,
         wiretap: WiretapBuffer,
     ) {
-        let sink = build_dsx_wav_audio_sink(self.bg_tx.clone(), snap_rx, wiretap, self.started);
+        let sink = build_dsx_wav_audio_sink(DsxWavSinkDeps {
+            haptics: Arc::clone(&self.haptics),
+            snap_rx,
+            yield_paused,
+            panic_active,
+            internal_tx,
+            actor_thread,
+            tap: wiretap,
+            started: self.started,
+        });
         self.dsx_server.set_audio_sink(Some(sink));
+    }
+
+    pub(super) fn push_vcm_burst(&self, stereo_48k: Vec<(f32, f32)>) {
+        self.haptics.push_vcm_burst(stereo_48k);
+    }
+
+    pub(super) fn clear_vcm_burst(&self) {
+        self.haptics.clear_vcm_burst();
+    }
+
+    pub(super) fn pause_for_channel_test(&self) {
+        self.haptics.set_paused(true, "channel_test");
     }
 
     pub(super) fn haptics_status(&self) -> LiveHapticsStatus {

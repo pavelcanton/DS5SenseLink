@@ -1,10 +1,13 @@
 //! Immutable EngineSnapshot, O(1) Arc-backed SharedList, and EngineCommand types exchanged
 //! with UI, OBS overlay, tray, and Named Pipe IPC.
 
+use std::path::PathBuf;
+
 use ds5_audio::{
-    HapticsConfig, LiveHapticsStatus, LiveSinkMode, MicDspConfig, MicDspTelemetry,
-    ProcessLoopbackMode,
+    ChannelTestTarget, HapticsConfig, LiveHapticsStatus, LiveSinkMode, MicDspConfig,
+    MicDspTelemetry, ProcessLoopbackMode,
 };
+use ds5_mods::{BundleInstallReport, ModInstallPlan};
 use ds5_protocol::hardware::{BoardRevisionInfo, Ds5DongleSnapshot, EdgeTelemetryState};
 use ds5_protocol::reports::{InputState, OutputCommand};
 use ds5_protocol::triggers::{TriggerEffect, TriggerSide};
@@ -109,6 +112,30 @@ pub struct EngineSnapshot {
     pub recording_events: usize,
     pub replaying_active: bool,
     pub has_last_recording: bool,
+    #[serde(default)]
+    pub channel_test_busy: bool,
+    #[serde(default)]
+    pub last_channel_test_status: Option<String>,
+    #[serde(default)]
+    pub bt_disconnect_busy: bool,
+    #[serde(default)]
+    pub last_bt_disconnect_status: Option<String>,
+    #[serde(default)]
+    pub battery_player_leds: bool,
+    #[serde(default)]
+    pub battery_led_indicator: bool,
+    #[serde(default)]
+    pub eco_battery_threshold_pct: u8,
+    #[serde(default)]
+    pub bt_auto_off_minutes: u16,
+    #[serde(default)]
+    pub haptic_lpf: bool,
+    #[serde(default)]
+    pub player_leds: u8,
+    #[serde(default)]
+    pub mod_bundle_busy: bool,
+    #[serde(default)]
+    pub last_mod_bundle_status: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -320,6 +347,28 @@ pub enum EngineCommand {
     NotifyPowerEvent {
         event: PowerEvent,
         reply: Option<oneshot::Sender<()>>,
+    },
+    RunChannelTest {
+        target: ChannelTestTarget,
+        reply: Option<oneshot::Sender<Result<String, CoreError>>>,
+    },
+    DisconnectBluetooth {
+        reply: Option<oneshot::Sender<Result<String, CoreError>>>,
+    },
+    SetHapticLpf(bool),
+    SaveCurrentToProfile {
+        profile_id: String,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    PreviewModBundle {
+        mod_id: String,
+        reply: oneshot::Sender<Result<ModInstallPlan, CoreError>>,
+    },
+    InstallModBundle {
+        mod_id: String,
+        game_id: String,
+        game_dir: PathBuf,
+        reply: Option<oneshot::Sender<Result<BundleInstallReport, CoreError>>>,
     },
     HotplugTriggered {
         event: HotplugEvent,

@@ -3,6 +3,7 @@
 //! and non-finite timestamp guards (`MATH-019`).
 
 use ds5_protocol::reports::InputState;
+use ds5_transport::ConnectionMode;
 use serde::{Deserialize, Serialize};
 
 const AXIS_ACTIVITY_DEADBAND: u8 = 8;
@@ -32,6 +33,8 @@ pub struct PowerGuardian {
     enabled: bool,
     idle_dim_s: f64,
     idle_disarm_s: f64,
+    bt_auto_off_minutes: u16,
+    bt_auto_off_triggered: bool,
     last_activity_s: f64,
     suspended: bool,
     locked: bool,
@@ -47,6 +50,34 @@ fn pack_buttons_and_dpad(input: &InputState) -> u32 {
         | (u32::from(input.buttons_2) << 20)
 }
 
+fn input_axes(input: &InputState) -> [u8; 6] {
+    [input.lx, input.ly, input.rx, input.ry, input.l2, input.r2]
+}
+
+fn input_touch(input: &InputState) -> [(bool, u16, u16); 2] {
+    [
+        (input.touch_0.active, input.touch_0.x, input.touch_0.y),
+        (input.touch_1.active, input.touch_1.x, input.touch_1.y),
+    ]
+}
+
+fn has_axis_activity(axes: &[u8; 6], anchor: &[u8; 6]) -> bool {
+    axes.iter()
+        .zip(anchor.iter())
+        .any(|(&cur, &anc)| cur.abs_diff(anc) >= AXIS_ACTIVITY_DEADBAND)
+}
+
+fn has_touch_activity(cur: &[(bool, u16, u16); 2], prev: &[(bool, u16, u16); 2]) -> bool {
+    cur.iter()
+        .zip(prev.iter())
+        .any(|(&(act, x, y), &(p_act, px, py))| {
+            act != p_act
+                || (act
+                    && (x.abs_diff(px) >= TOUCH_ACTIVITY_DEADBAND
+                        || y.abs_diff(py) >= TOUCH_ACTIVITY_DEADBAND))
+        })
+}
+
 impl PowerGuardian {
     pub fn new(enabled: bool, idle_dim_s: u32, idle_disarm_s: u32, now_s: f64) -> Self {
         let dim = idle_dim_s.max(10);
@@ -56,23 +87,32 @@ impl PowerGuardian {
             enabled,
             idle_dim_s: f64::from(dim),
             idle_disarm_s: f64::from(idle_disarm_s.max(dim.saturating_add(10))),
+            bt_auto_off_minutes: 0,
+            bt_auto_off_triggered: false,
             last_activity_s: safe_now,
             suspended: false,
             locked: false,
-            anchor_axes: [def.lx, def.ly, def.rx, def.ry, def.l2, def.r2],
+            anchor_axes: input_axes(&def),
             last_buttons_dpad: pack_buttons_and_dpad(&def),
-            last_touch: [
-                (def.touch_0.active, def.touch_0.x, def.touch_0.y),
-                (def.touch_1.active, def.touch_1.x, def.touch_1.y),
-            ],
+            last_touch: input_touch(&def),
         }
     }
 
-    pub fn set_config(&mut self, enabled: bool, idle_dim_s: u32, idle_disarm_s: u32) {
+    pub fn set_config(
+        &mut self,
+        enabled: bool,
+        idle_dim_s: u32,
+        idle_disarm_s: u32,
+        bt_auto_off_minutes: u16,
+    ) {
         let dim = idle_dim_s.max(10);
         self.enabled = enabled;
         self.idle_dim_s = f64::from(dim);
         self.idle_disarm_s = f64::from(idle_disarm_s.max(dim.saturating_add(10)));
+        self.bt_auto_off_minutes = bt_auto_off_minutes;
+        if bt_auto_off_minutes == 0 {
+            self.bt_auto_off_triggered = false;
+        }
     }
 
     pub fn is_paused_by_os(&self) -> bool {
@@ -84,6 +124,7 @@ impl PowerGuardian {
             PowerEvent::Suspending => self.suspended = true,
             PowerEvent::Resumed => {
                 self.suspended = false;
+                self.bt_auto_off_triggered = false;
                 if now_s.is_finite() {
                     self.last_activity_s = now_s;
                 }
@@ -91,6 +132,7 @@ impl PowerGuardian {
             PowerEvent::SessionLocked => self.locked = true,
             PowerEvent::SessionUnlocked => {
                 self.locked = false;
+                self.bt_auto_off_triggered = false;
                 if now_s.is_finite() {
                     self.last_activity_s = now_s;
                 }
@@ -102,28 +144,12 @@ impl PowerGuardian {
         if !now_s.is_finite() {
             return;
         }
-        let axes = [input.lx, input.ly, input.rx, input.ry, input.l2, input.r2];
-        let axes_moved = axes
-            .iter()
-            .zip(self.anchor_axes.iter())
-            .any(|(&cur, &anc)| cur.abs_diff(anc) >= AXIS_ACTIVITY_DEADBAND);
-
+        let axes = input_axes(input);
+        let axes_moved = has_axis_activity(&axes, &self.anchor_axes);
         let btn_dpad = pack_buttons_and_dpad(input);
         let buttons_changed = btn_dpad != self.last_buttons_dpad;
-
-        let cur_touch = [
-            (input.touch_0.active, input.touch_0.x, input.touch_0.y),
-            (input.touch_1.active, input.touch_1.x, input.touch_1.y),
-        ];
-        let touch_changed = cur_touch
-            .iter()
-            .zip(self.last_touch.iter())
-            .any(|(&(act, x, y), &(p_act, px, py))| {
-                act != p_act
-                    || (act
-                        && (x.abs_diff(px) >= TOUCH_ACTIVITY_DEADBAND
-                            || y.abs_diff(py) >= TOUCH_ACTIVITY_DEADBAND))
-            });
+        let cur_touch = input_touch(input);
+        let touch_changed = has_touch_activity(&cur_touch, &self.last_touch);
 
         if axes_moved || buttons_changed || touch_changed {
             if axes_moved {
@@ -132,6 +158,44 @@ impl PowerGuardian {
             self.last_buttons_dpad = btn_dpad;
             self.last_touch = cur_touch;
             self.last_activity_s = now_s;
+            self.bt_auto_off_triggered = false;
+        }
+    }
+
+    /// Returns `true` exactly once when `enabled`, `connected`, `mode == ConnectionMode::Bluetooth`,
+    /// `bt_auto_off_minutes > 0`, not OS-paused, and idle duration reaches
+    /// `bt_auto_off_minutes * 60` seconds. Automatically resets the one-shot latch and idle clock
+    /// whenever `!connected`, on user input, OS resume/unlock, or disabling (`0`).
+    pub fn take_bt_auto_off_trigger(
+        &mut self,
+        mode: ConnectionMode,
+        connected: bool,
+        now_s: f64,
+    ) -> bool {
+        if !connected {
+            self.bt_auto_off_triggered = false;
+            if now_s.is_finite() {
+                self.last_activity_s = now_s;
+            }
+            return false;
+        }
+        if !self.enabled
+            || self.suspended
+            || self.locked
+            || mode != ConnectionMode::Bluetooth
+            || self.bt_auto_off_minutes == 0
+            || self.bt_auto_off_triggered
+            || !now_s.is_finite()
+        {
+            return false;
+        }
+        let threshold_s = f64::from(self.bt_auto_off_minutes) * 60.0;
+        let idle = (now_s - self.last_activity_s).max(0.0);
+        if idle >= threshold_s {
+            self.bt_auto_off_triggered = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -150,5 +214,22 @@ impl PowerGuardian {
         } else {
             PowerAction::Normal
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt_auto_off_disconnect_reconnect_clears_one_shot_latch() {
+        let mut pg = PowerGuardian::new(true, 60, 120, 0.0);
+        pg.set_config(true, 60, 120, 1);
+        assert!(pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 60.0));
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 61.0));
+        // Disconnected tick resets latch & idle clock automatically.
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, false, 130.0));
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 189.0));
+        assert!(pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 190.0));
     }
 }

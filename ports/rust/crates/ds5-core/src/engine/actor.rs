@@ -3,31 +3,40 @@
 //! 3-lane priority/user/background bounded channels (`CONCURRENCY-010`), and version/dirty-gated
 //! `Arc<EngineSnapshot>` broadcasting (`PERF-003`).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ds5_audio::{AudioEndpointController, LiveSinkMode};
+use ds5_audio::{AudioEndpointController, ChannelTestTarget, LiveSinkMode};
 use ds5_mods::DEFAULT_DSX_UDP_PORT;
 use ds5_protocol::triggers::TriggerEffect;
 use ds5_safety::pii::scrub_pii;
 use ds5_telemetry::{DSU_DEFAULT_PORT, TelemetryFrame, TelemetrySource};
-use ds5_transport::ControllerTransport;
-use tokio::sync::{mpsc, watch};
+use ds5_transport::{ConnectionMode, ControllerTransport};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::arbiter::{PrioritySource, TRIGGER_GEAR_SAFE_THRESHOLD};
 use crate::automation::{PowerAction, ProcessWindowProbe};
 use crate::device_fx::DynamicLightbarMode;
 use crate::engine::EngineConfig;
+use crate::engine::bt_disconnect::spawn_bt_disconnect_job;
 use crate::engine::core_state::{
     ActiveServiceFlags, AutomationTickInput, CoreAutomationState, CoreInitParams,
 };
 use crate::engine::device_link::{DeviceLinkState, FlushWireParams, HotplugOutcome};
 use crate::engine::gyro_tare::{TareStepOutcome, device_tare_key};
 use crate::engine::helpers::{InitSnapshotParts, build_initial_snapshot};
+use crate::engine::mod_bundles::{
+    ModBundleInstallJob, spawn_install_mod_bundle, spawn_preview_mod_bundle,
+};
 use crate::engine::platform::EnginePlatform;
 use crate::engine::services::RuntimeServices;
+use crate::engine::vcm_jobs::{
+    ChannelTestLaunch, InternalBgEvent, StandaloneBurstJob, StandaloneVcmBurstRunner,
+    channel_test_label, spawn_channel_test_job,
+};
 use crate::error::CoreError;
 use crate::pnp_runtime::{PnpActions, PnpServiceKind, WiretapBuffer};
 use crate::snapshot::{EngineCommand, EngineSnapshot};
@@ -41,6 +50,8 @@ const IDLE_SNAPSHOT_HEARTBEAT_S: f64 = 1.0;
 const TARE_PROGRESS_HEARTBEAT_S: f64 = 0.04;
 const MAX_USER_CMDS_PER_TICK: usize = 64;
 const MAX_BG_CMDS_PER_TICK: usize = 16;
+const MAX_INTERNAL_EVENTS_PER_TICK: usize = 32;
+const INTERNAL_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 struct SnapshotFingerprint {
@@ -51,6 +62,15 @@ struct SnapshotFingerprint {
     motors: (u8, u8),
     deferred: (bool, bool),
     power_action: PowerAction,
+    player_leds: u8,
+    haptic_lpf: bool,
+    battery_player_leds: bool,
+    battery_led_indicator: bool,
+    eco_battery_threshold_pct: u8,
+    bt_auto_off_minutes: u16,
+    channel_test_busy: bool,
+    bt_disconnect_busy: bool,
+    mod_bundle_busy: bool,
     haptics_running: bool,
     haptics_paused: bool,
     haptics_frames: u64,
@@ -70,6 +90,15 @@ impl Default for SnapshotFingerprint {
             motors: (0, 0),
             deferred: (false, false),
             power_action: PowerAction::Normal,
+            player_leds: 0x04,
+            haptic_lpf: false,
+            battery_player_leds: false,
+            battery_led_indicator: false,
+            eco_battery_threshold_pct: 20,
+            bt_auto_off_minutes: 0,
+            channel_test_busy: false,
+            bt_disconnect_busy: false,
+            mod_bundle_busy: false,
             haptics_running: false,
             haptics_paused: false,
             haptics_frames: 0,
@@ -92,6 +121,19 @@ pub(super) struct EngineActor {
     overlay_port: u16,
     last_injected_frame: Option<TelemetryFrame>,
     last_error: Option<String>,
+    internal_tx: mpsc::Sender<InternalBgEvent>,
+    internal_rx: Option<mpsc::Receiver<InternalBgEvent>>,
+    actor_thread: Arc<OnceLock<thread::Thread>>,
+    vcm_burst_runner: StandaloneVcmBurstRunner,
+    yield_paused_atomic: Arc<AtomicBool>,
+    panic_active_atomic: Arc<AtomicBool>,
+    channel_test_busy: bool,
+    channel_test_cancel: Option<Arc<AtomicBool>>,
+    last_channel_test_status: Option<String>,
+    bt_disconnect_busy: bool,
+    last_bt_disconnect_status: Option<String>,
+    mod_bundle_busy: bool,
+    last_mod_bundle_status: Option<String>,
     started: Instant,
     last_snapshot_s: f64,
     fast_until_s: f64,
@@ -165,9 +207,20 @@ impl EngineActor {
             gyro_tare_bias_dps: link.initial_gyro_tare_bias(),
         });
         let (snap_tx, snap_rx) = watch::channel(Arc::new(init_snap));
+        let (internal_tx, internal_rx) = mpsc::channel(INTERNAL_EVENT_CHANNEL_CAPACITY);
+        let actor_thread = Arc::new(OnceLock::new());
+        let yield_paused_atomic = Arc::new(AtomicBool::new(core.is_yielding()));
+        let panic_active_atomic = Arc::new(AtomicBool::new(core.is_panic_reset_active()));
 
-        // PROTO-017: wire bounded DSX Type 10 WAV audio sink via ds5_audio::wav_guard.
-        services.attach_dsx_audio_sink(snap_rx.clone(), wiretap.clone());
+        // PROTO-017: wire bounded DSX Type 10 WAV -> real VCM audio sink via ds5_audio::wav_guard.
+        services.attach_dsx_audio_sink(
+            snap_rx.clone(),
+            Arc::clone(&yield_paused_atomic),
+            Arc::clone(&panic_active_atomic),
+            internal_tx.clone(),
+            Arc::clone(&actor_thread),
+            wiretap.clone(),
+        );
 
         let actor = Self {
             link,
@@ -180,6 +233,19 @@ impl EngineActor {
             overlay_port,
             last_injected_frame: None,
             last_error: None,
+            internal_tx,
+            internal_rx: Some(internal_rx),
+            actor_thread,
+            vcm_burst_runner: StandaloneVcmBurstRunner::default(),
+            yield_paused_atomic,
+            panic_active_atomic,
+            channel_test_busy: false,
+            channel_test_cancel: None,
+            last_channel_test_status: None,
+            bt_disconnect_busy: false,
+            last_bt_disconnect_status: None,
+            mod_bundle_busy: false,
+            last_mod_bundle_status: None,
             started,
             last_snapshot_s: -10.0,
             fast_until_s: -10.0,
@@ -191,11 +257,28 @@ impl EngineActor {
     }
 
     fn now_s(&self) -> f64 {
-        self.started.elapsed().as_secs_f64()
+        let off_ms = self.link.platform_arc().clock_offset_ms();
+        self.started.elapsed().as_secs_f64() + (off_ms as f64) * 1.0e-3
     }
 
     fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        let off_ms = self.link.platform_arc().clock_offset_ms();
+        (self.started.elapsed().as_millis() as u64).saturating_add(off_ms)
+    }
+
+    fn sync_guard_atomics(&self) {
+        self.yield_paused_atomic
+            .store(self.core.is_yielding(), Ordering::Release);
+        self.panic_active_atomic
+            .store(self.core.is_panic_reset_active(), Ordering::Release);
+    }
+
+    fn cancel_all_vcm_jobs(&mut self) {
+        self.services.clear_vcm_burst();
+        self.vcm_burst_runner.cancel_active();
+        if let Some(ref c) = self.channel_test_cancel {
+            c.store(true, Ordering::Release);
+        }
     }
 
     /// Main actor loop with 3-lane priority scheduling (`CONCURRENCY-010`):
@@ -209,6 +292,9 @@ impl EngineActor {
         mut cmd_rx: mpsc::Receiver<EngineCommand>,
         mut bg_rx: mpsc::Receiver<EngineCommand>,
     ) {
+        let _ = self.actor_thread.set(thread::current());
+        let mut internal_rx = self.internal_rx.take();
+
         if !self.link.is_user_explicit_mock() {
             let _ = self.link.refresh_secondary_pads(self.stopping);
         }
@@ -284,6 +370,18 @@ impl EngineActor {
                 bg_processed += 1;
             }
 
+            let mut internal_processed = 0usize;
+            if let Some(ref mut irx) = internal_rx {
+                while internal_processed < MAX_INTERNAL_EVENTS_PER_TICK {
+                    let Ok(ev) = irx.try_recv() else {
+                        break;
+                    };
+                    self.handle_internal_event(ev);
+                    dirty = true;
+                    internal_processed += 1;
+                }
+            }
+
             if self.shutdown_token.is_cancelled() {
                 self.drain_pending_before_teardown(&mut priority_rx, &mut cmd_rx);
                 self.teardown();
@@ -292,7 +390,8 @@ impl EngineActor {
 
             let keep_fast = self.tick(dirty);
             let more_queued = user_processed == MAX_USER_CMDS_PER_TICK
-                || bg_processed == MAX_BG_CMDS_PER_TICK;
+                || bg_processed == MAX_BG_CMDS_PER_TICK
+                || internal_processed == MAX_INTERNAL_EVENTS_PER_TICK;
             if !more_queued {
                 let sleep_dur = if dirty || keep_fast {
                     TICK_INTERVAL
@@ -338,9 +437,280 @@ impl EngineActor {
     fn teardown(&mut self) {
         self.stopping = true;
         self.shutdown_token.cancel();
+        self.cancel_all_vcm_jobs();
+        self.vcm_burst_runner.shutdown();
         self.services.stop_all();
         self.link.shutdown_hardware();
         self.publish_stopped_snapshot();
+    }
+
+    fn dispatch_dsx_vcm_frames(&mut self, frames: Vec<(f32, f32)>) {
+        if frames.is_empty()
+            || self.core.is_yielding()
+            || self.core.is_panic_reset_active()
+            || !self.link.is_connected()
+            || self.channel_test_busy
+        {
+            return;
+        }
+        let hst = self.services.haptics_status();
+        if hst.running && !hst.paused {
+            self.services.push_vcm_burst(frames);
+            return;
+        }
+        let gain = (self.core.settings_clone().haptics.haptics_gain as f32).clamp(0.1, 2.0);
+        self.vcm_burst_runner.dispatch_replace_latest(StandaloneBurstJob {
+            frames,
+            gain,
+            is_mock: self.link.is_mock(),
+            wire_mode: self.link.wire_mode(),
+            transport: self.link.transport_arc(),
+            platform: self.link.platform_arc(),
+            wiretap: self.wiretap.clone(),
+            now_ms: self.now_ms(),
+        });
+    }
+
+    fn handle_internal_event(&mut self, ev: InternalBgEvent) {
+        let now_ms = self.now_ms();
+        match ev {
+            InternalBgEvent::ChannelTestFinished { status, res, reply } => {
+                self.channel_test_busy = false;
+                self.channel_test_cancel = None;
+                let clean_status = scrub_pii(&status);
+                self.last_channel_test_status = Some(clean_status.clone());
+                self.wiretap.push(now_ms, "audio", "Channel test", &clean_status);
+                self.tick(true);
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
+            }
+            InternalBgEvent::BtDisconnectFinished {
+                status,
+                wiretap_detail,
+                res,
+                reply,
+            } => {
+                self.bt_disconnect_busy = false;
+                let clean_status = scrub_pii(&status);
+                self.last_bt_disconnect_status = Some(clean_status.clone());
+                self.wiretap.push(
+                    now_ms,
+                    "power",
+                    if res.is_ok() {
+                        "Bluetooth ACL disconnected"
+                    } else {
+                        "Bluetooth ACL disconnect fallback"
+                    },
+                    &scrub_pii(&wiretap_detail),
+                );
+                self.tick(true);
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
+            }
+            InternalBgEvent::ModBundleFinished {
+                mod_id,
+                status,
+                wiretap_detail,
+                res,
+                reply,
+            } => {
+                self.mod_bundle_busy = false;
+                let clean_status = scrub_pii(&status);
+                self.last_mod_bundle_status = Some(clean_status.clone());
+                if res.is_err() {
+                    self.last_error = Some(clean_status.clone());
+                }
+                self.wiretap.push(
+                    now_ms,
+                    "mods",
+                    &format!("Mod bundle '{mod_id}'"),
+                    &scrub_pii(&wiretap_detail),
+                );
+                self.tick(true);
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
+            }
+            InternalBgEvent::DispatchStandaloneVcmBurst { frames } => {
+                self.dispatch_dsx_vcm_frames(frames);
+            }
+        }
+    }
+
+    fn start_channel_test(
+        &mut self,
+        target: ChannelTestTarget,
+        reply: Option<oneshot::Sender<Result<String, CoreError>>>,
+    ) {
+        let label = channel_test_label(target);
+        if self.core.is_yielding() {
+            let msg = format!("Channel test ({label}) blocked: controller is paused/yielding");
+            self.last_channel_test_status = Some(msg.clone());
+            self.wiretap.push(self.now_ms(), "audio", "Channel test blocked", &msg);
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+            }
+            return;
+        }
+        if !self.link.is_connected() {
+            let msg = format!("Channel test ({label}) blocked: no controller connected");
+            self.last_channel_test_status = Some(msg.clone());
+            self.wiretap.push(self.now_ms(), "audio", "Channel test blocked", &msg);
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+            }
+            return;
+        }
+        if self.channel_test_busy {
+            let msg = "Channel test already in progress".to_string();
+            self.last_channel_test_status = Some(msg.clone());
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+            }
+            return;
+        }
+
+        // Stop any active standalone VCM burst so channel test owns the render/BT VCM path cleanly.
+        self.vcm_burst_runner.cancel_active();
+        self.services.clear_vcm_burst();
+
+        let haptics_was_running = self.services.haptics_status().running;
+        if haptics_was_running {
+            self.services.pause_for_channel_test();
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.channel_test_busy = true;
+        self.channel_test_cancel = Some(Arc::clone(&cancel));
+        self.last_channel_test_status = Some(format!("Running channel test ({label})..."));
+
+        let launch = ChannelTestLaunch {
+            target,
+            is_mock: self.link.is_mock(),
+            wire_mode: self.link.wire_mode(),
+            haptics_was_running,
+            transport: self.link.transport_arc(),
+            platform: self.link.platform_arc(),
+            cancel,
+            internal_tx: self.internal_tx.clone(),
+            actor_thread: Arc::clone(&self.actor_thread),
+            reply,
+        };
+        if let Err(err) = spawn_channel_test_job(launch) {
+            self.channel_test_busy = false;
+            self.channel_test_cancel = None;
+            let clean = scrub_pii(&err.to_string());
+            self.last_channel_test_status = Some(clean.clone());
+            self.last_error = Some(clean);
+        }
+        self.tick(true);
+    }
+
+    fn start_bt_disconnect(
+        &mut self,
+        reply: Option<oneshot::Sender<Result<String, CoreError>>>,
+        is_auto_off: bool,
+    ) {
+        let now = self.now_s();
+        let now_ms = self.now_ms();
+        if self.bt_disconnect_busy {
+            let msg = "Bluetooth disconnect already in progress".to_string();
+            self.last_bt_disconnect_status = Some(msg.clone());
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+            }
+            return;
+        }
+        if self.link.wire_mode() != ConnectionMode::Bluetooth {
+            let msg = "Bluetooth disconnect skipped: controller is not in Bluetooth mode".to_string();
+            self.last_bt_disconnect_status = Some(msg.clone());
+            self.wiretap.push(now_ms, "power", "Bluetooth disconnect skipped", &msg);
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+            }
+            return;
+        }
+
+        // Step 1: Read internal BT address & Zero-PII masked MAC BEFORE closing HID handle.
+        let bth_addr_opt = self.link.bt_disconnect_addr();
+        let masked_mac = self
+            .link
+            .masked_bt_mac()
+            .unwrap_or_else(|| "**:**:**:**:**:**".to_string());
+
+        if !self.link.is_connected() && bth_addr_opt.is_none() {
+            let msg = "Bluetooth disconnect unavailable: no Bluetooth controller connected".to_string();
+            self.last_bt_disconnect_status = Some(msg.clone());
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+            }
+            return;
+        }
+
+        // Step 2: Disarm triggers & rumble (HW-001), clear active VCM bursts, stop live haptics,
+        // and close HID handle cleanly BEFORE calling IOCTL_BTH_DISCONNECT_DEVICE!
+        self.cancel_all_vcm_jobs();
+        self.services.stop_haptics();
+        self.core.stop_replay();
+        self.core.on_primary_link_reset(now);
+        self.link.disarm_and_close_for_bt_disconnect();
+
+        let reason_tag = if is_auto_off {
+            "PowerGuardian idle auto-off"
+        } else {
+            "Manual request"
+        };
+        let Some(bth_addr) = bth_addr_opt else {
+            let msg = "Controller disarmed and HID closed; Bluetooth address unavailable (hold PS button 10s to power off)."
+                .to_string();
+            self.last_bt_disconnect_status = Some(msg.clone());
+            self.wiretap.push(
+                now_ms,
+                "power",
+                &format!("Bluetooth disconnect ({reason_tag})"),
+                &msg,
+            );
+            self.tick(true);
+            if let Some(tx) = reply {
+                let _ = tx.send(Ok(msg));
+            }
+            return;
+        };
+
+        // Step 3: Call bt_disconnect_backend.disconnect_bt_device(bth_addr) off-tick.
+        self.bt_disconnect_busy = true;
+        self.last_bt_disconnect_status = Some(format!(
+            "Disconnecting Bluetooth ({masked_mac}) [{reason_tag}]..."
+        ));
+        self.wiretap.push(
+            now_ms,
+            "power",
+            &format!("Bluetooth ACL disconnect started ({reason_tag})"),
+            &masked_mac,
+        );
+
+        let backend = self.link.platform_arc().bt_disconnect_backend();
+        if let Err(err) = spawn_bt_disconnect_job(
+            backend,
+            bth_addr,
+            self.internal_tx.clone(),
+            Arc::clone(&self.actor_thread),
+            reply,
+        ) {
+            self.bt_disconnect_busy = false;
+            let clean = scrub_pii(&err.to_string());
+            self.last_bt_disconnect_status = Some(clean.clone());
+            self.last_error = Some(clean);
+        }
+        self.tick(true);
     }
 
     fn start_haptics_coordinated(&mut self, mode: LiveSinkMode) -> Result<(), CoreError> {
@@ -351,10 +721,12 @@ impl EngineActor {
     }
 
     fn rebind_haptics_after_primary_change(&mut self) {
+        let now = self.now_s();
         let key = self.link.device_tare_storage_key();
         let bias = self.core.gyro_tare_bias_for_key(&key);
         self.link.set_gyro_tare_bias(bias);
-        self.core.on_primary_link_reset();
+        self.cancel_all_vcm_jobs();
+        self.core.on_primary_link_reset(now);
         if self.services.haptics_status().running {
             let mode = self.services.last_requested_sink_mode();
             let _ = self.start_haptics_coordinated(mode);
@@ -486,8 +858,10 @@ impl EngineActor {
             }
             EngineCommand::DisarmTriggers { reply } => {
                 let now_ms = self.now_ms();
+                self.cancel_all_vcm_jobs();
                 self.services.stop_haptics();
                 self.core.execute_panic_reset(&self.wiretap, now, now_ms);
+                self.sync_guard_atomics();
                 self.link.send_panic_disarm();
                 self.tick(true);
                 if let Some(tx) = reply {
@@ -568,6 +942,10 @@ impl EngineActor {
             }
             EngineCommand::SetManualPause { paused } => {
                 self.core.set_manual_pause(paused);
+                if paused {
+                    self.cancel_all_vcm_jobs();
+                }
+                self.sync_guard_atomics();
             }
             EngineCommand::SetAutoYield { enabled } => {
                 self.core.set_auto_yield(enabled);
@@ -885,7 +1263,7 @@ impl EngineActor {
                     .try_send_dsx_test_loopback(&packet_json)
                     .and_then(|sent_udp| {
                         if sent_udp {
-                            Ok(())
+                            Ok(None)
                         } else {
                             self.core.apply_dsx_test_offline(
                                 &packet_json,
@@ -895,11 +1273,18 @@ impl EngineActor {
                             )
                         }
                     });
-                if res.is_ok() {
-                    self.tick(true);
-                }
+                let reply_res = match res {
+                    Ok(wav_opt) => {
+                        if let Some(frames) = wav_opt {
+                            self.dispatch_dsx_vcm_frames(frames);
+                        }
+                        self.tick(true);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
                 if let Some(tx) = reply {
-                    let _ = tx.send(res);
+                    let _ = tx.send(reply_res);
                 }
             }
             EngineCommand::StartTelemetry {
@@ -945,9 +1330,82 @@ impl EngineActor {
             }
             EngineCommand::NotifyPowerEvent { event, reply } => {
                 self.core.notify_power_event(event, now);
+                if self.core.is_yielding() {
+                    self.cancel_all_vcm_jobs();
+                }
+                self.sync_guard_atomics();
                 self.tick(true);
                 if let Some(tx) = reply {
                     let _ = tx.send(());
+                }
+            }
+            EngineCommand::RunChannelTest { target, reply } => {
+                self.start_channel_test(target, reply);
+            }
+            EngineCommand::DisconnectBluetooth { reply } => {
+                self.start_bt_disconnect(reply, false);
+            }
+            EngineCommand::SetHapticLpf(enabled) => {
+                let now_ms = self.now_ms();
+                if let Some(warn) = self.core.set_haptic_lpf(enabled, &self.wiretap, now_ms) {
+                    self.last_error = Some(warn);
+                }
+                self.tick(true);
+            }
+            EngineCommand::SaveCurrentToProfile { profile_id, reply } => {
+                let res = self.core.save_current_to_profile(&profile_id, now);
+                if let Err(ref err) = res {
+                    self.last_error = Some(scrub_pii(&err.to_string()));
+                } else {
+                    self.tick(true);
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
+            }
+            EngineCommand::PreviewModBundle { mod_id, reply } => {
+                spawn_preview_mod_bundle(
+                    self.core.data_dir(),
+                    self.link.platform_arc(),
+                    mod_id,
+                    reply,
+                );
+            }
+            EngineCommand::InstallModBundle {
+                mod_id,
+                game_id,
+                game_dir,
+                reply,
+            } => {
+                if self.mod_bundle_busy {
+                    let msg = "Mod bundle install already in progress".to_string();
+                    self.last_mod_bundle_status = Some(msg.clone());
+                    self.tick(true);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(CoreError::InvalidInput(msg)));
+                    }
+                } else {
+                    self.mod_bundle_busy = true;
+                    let clean_id = scrub_pii(mod_id.trim());
+                    self.last_mod_bundle_status =
+                        Some(format!("Installing mod bundle '{clean_id}'..."));
+                    let job = ModBundleInstallJob {
+                        data_dir: self.core.data_dir(),
+                        platform: self.link.platform_arc(),
+                        mod_id,
+                        game_id,
+                        game_dir,
+                        internal_tx: self.internal_tx.clone(),
+                        actor_thread: Arc::clone(&self.actor_thread),
+                        reply,
+                    };
+                    if let Err(err) = spawn_install_mod_bundle(job) {
+                        self.mod_bundle_busy = false;
+                        let clean = scrub_pii(&err.to_string());
+                        self.last_mod_bundle_status = Some(clean.clone());
+                        self.last_error = Some(clean);
+                    }
+                    self.tick(true);
                 }
             }
             EngineCommand::HotplugTriggered { event } => {
@@ -958,7 +1416,8 @@ impl EngineActor {
                 {
                     HotplugOutcome::Ignored | HotplugOutcome::SecondaryRefreshed => {}
                     HotplugOutcome::PrimaryDisconnected => {
-                        self.core.on_primary_link_reset();
+                        self.cancel_all_vcm_jobs();
+                        self.core.on_primary_link_reset(now);
                     }
                     HotplugOutcome::PrimaryReconnected => {
                         self.rebind_haptics_after_primary_change();
@@ -967,6 +1426,7 @@ impl EngineActor {
             }
             EngineCommand::Shutdown => {}
         }
+        self.sync_guard_atomics();
     }
 
     fn execute_pnp_actions(&mut self, act: &PnpActions, game_label: Option<(&str, &str)>, now_s: f64) -> bool {
@@ -1072,7 +1532,8 @@ impl EngineActor {
                 .set_headphones_connected(latest_input.headphones_connected);
         }
         if poll.just_disconnected {
-            self.core.on_primary_link_reset();
+            self.cancel_all_vcm_jobs();
+            self.core.on_primary_link_reset(now_s);
         }
         if let Some(err) = poll.transport_error.clone() {
             self.last_error = Some(err);
@@ -1092,8 +1553,10 @@ impl EngineActor {
         };
 
         let wire_mode = self.link.wire_mode();
+        let connected = self.link.is_connected();
         let mut plan = self.core.step_input_and_automation(AutomationTickInput {
             latest_input: &latest_input,
+            connected,
             received_packet: poll.received_packet,
             input_changed: poll.input_changed,
             force_flush,
@@ -1105,6 +1568,16 @@ impl EngineActor {
             let _ = self.services.update_haptics_config(hd_cfg);
         }
 
+        self.sync_guard_atomics();
+        if plan.entered_yield || plan.yield_state.paused {
+            self.cancel_all_vcm_jobs();
+        }
+
+        if plan.bt_auto_off_triggered && !self.bt_disconnect_busy {
+            self.start_bt_disconnect(None, true);
+            return true;
+        }
+
         self.link
             .on_yield_transition(plan.entered_yield, plan.yield_state.paused);
 
@@ -1114,14 +1587,22 @@ impl EngineActor {
             .map(|g| (g.title.as_str(), g.exe_name.as_str()));
         let pnp_mutated = self.execute_pnp_actions(&plan.pnp_actions, game_label, now_s);
 
-        let pause_reason = format!("{:?}", plan.yield_state.reason);
+        let effective_pause_haptics = plan.should_pause_haptics || self.channel_test_busy;
+        let pause_reason = if self.channel_test_busy && !plan.should_pause_haptics {
+            "channel_test".to_string()
+        } else {
+            format!("{:?}", plan.yield_state.reason)
+        };
         let haptics_status = self
             .services
-            .pre_wire_haptics_step(plan.should_pause_haptics, &pause_reason);
+            .pre_wire_haptics_step(effective_pause_haptics, &pause_reason);
 
+        let player_led_layout = self.link.player_led_layout();
         let mut tick_out = self.core.resolve_tick_output(
             &latest_input,
+            connected,
             wire_mode,
+            player_led_layout,
             &plan.yield_state,
             plan.power_action,
             haptics_status.vcm_peak,
@@ -1131,7 +1612,7 @@ impl EngineActor {
             let _ = self.services.update_haptics_config(hd_cfg);
         }
 
-        let live_vcm_active = haptics_status.running && !plan.should_pause_haptics;
+        let live_vcm_active = haptics_status.running && !effective_pause_haptics;
         let now_ms = self.now_ms();
         let flush = self.link.flush_wire_output(
             FlushWireParams {
@@ -1158,7 +1639,7 @@ impl EngineActor {
 
         let record_audio_history = haptics_status.running || force_flush;
         self.services.post_wire_haptics_step(
-            plan.should_pause_haptics,
+            effective_pause_haptics,
             &pause_reason,
             (
                 tick_out.resolved.command.motor_left,
@@ -1207,6 +1688,13 @@ impl EngineActor {
             .unwrap_or_default();
 
         let svc_snap_probe = self.services.snapshot_fields(&dsu_local);
+        let cur_settings_probe = self.core.settings_clone();
+        let resolved_player_leds = tick_out.resolved.command.player_leds.unwrap_or(0x04);
+        let resolved_haptic_lpf = tick_out
+            .resolved
+            .command
+            .haptic_lpf
+            .unwrap_or(cur_settings_probe.haptic_lpf);
         let r2_def = tick_out.resolved.r2_deferred
             || (self.core.has_active_automation()
                 && latest_input.r2 >= TRIGGER_GEAR_SAFE_THRESHOLD
@@ -1222,6 +1710,15 @@ impl EngineActor {
             ),
             deferred: (tick_out.resolved.l2_deferred, r2_def),
             power_action: plan.power_action,
+            player_leds: resolved_player_leds,
+            haptic_lpf: resolved_haptic_lpf,
+            battery_player_leds: cur_settings_probe.battery_player_leds,
+            battery_led_indicator: cur_settings_probe.battery_led_indicator,
+            eco_battery_threshold_pct: cur_settings_probe.eco_battery_threshold_pct,
+            bt_auto_off_minutes: cur_settings_probe.bt_auto_off_minutes,
+            channel_test_busy: self.channel_test_busy,
+            bt_disconnect_busy: self.bt_disconnect_busy,
+            mod_bundle_busy: self.mod_bundle_busy,
             haptics_running: svc_snap_probe.haptics_status.running,
             haptics_paused: svc_snap_probe.haptics_status.paused,
             haptics_frames: svc_snap_probe.haptics_status.frames_processed,
@@ -1280,6 +1777,10 @@ impl EngineActor {
             .lightbar_rgb
             .unwrap_or(core_fields.led_base_rgb);
         let mic_dsp_config = core_fields.settings.mic_dsp.clone();
+        let battery_player_leds = core_fields.settings.battery_player_leds;
+        let battery_led_indicator = core_fields.settings.battery_led_indicator;
+        let eco_battery_threshold_pct = core_fields.settings.eco_battery_threshold_pct;
+        let bt_auto_off_minutes = core_fields.settings.bt_auto_off_minutes;
 
         let _ = self.snap_tx.send(Arc::new(EngineSnapshot {
             running: true,
@@ -1368,6 +1869,18 @@ impl EngineActor {
             recording_events: core_fields.recording_events,
             replaying_active: core_fields.replaying_active,
             has_last_recording: core_fields.has_last_recording,
+            channel_test_busy: self.channel_test_busy,
+            last_channel_test_status: self.last_channel_test_status.clone(),
+            bt_disconnect_busy: self.bt_disconnect_busy,
+            last_bt_disconnect_status: self.last_bt_disconnect_status.clone(),
+            battery_player_leds,
+            battery_led_indicator,
+            eco_battery_threshold_pct,
+            bt_auto_off_minutes,
+            haptic_lpf: resolved_haptic_lpf,
+            player_leds: resolved_player_leds,
+            mod_bundle_busy: self.mod_bundle_busy,
+            last_mod_bundle_status: self.last_mod_bundle_status.clone(),
             last_error: self.last_error.clone(),
         }));
 

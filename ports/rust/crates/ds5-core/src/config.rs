@@ -310,6 +310,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub battery_led_indicator: bool,
     #[serde(default)]
+    pub battery_player_leds: bool,
+    #[serde(default)]
+    pub haptic_lpf: bool,
+    #[serde(default)]
     pub bt_auto_off_minutes: u16,
     #[serde(default = "default_hotkey_cycle")]
     pub hotkey_cycle_preset: String,
@@ -357,6 +361,8 @@ impl Default for AppSettings {
             eco_battery_enabled: false,
             eco_battery_threshold_pct: default_eco_threshold(),
             battery_led_indicator: false,
+            battery_player_leds: false,
+            haptic_lpf: false,
             bt_auto_off_minutes: 0,
             hotkey_cycle_preset: default_hotkey_cycle(),
             hotkey_toggle_pause: default_hotkey_pause(),
@@ -597,6 +603,16 @@ impl AppSettings {
                 && let Some(v) = pg.get("idle_disarm_s").and_then(Value::as_u64)
             {
                 obj.insert("power_idle_disarm_s".into(), serde_json::json!(v));
+            }
+            if !obj.contains_key("battery_player_leds")
+                && let Some(en) = pg.get("battery_fuel_bar_enabled").and_then(Value::as_bool)
+            {
+                obj.insert("battery_player_leds".into(), Value::Bool(en));
+            }
+            if !obj.contains_key("bt_auto_off_minutes")
+                && let Some(m) = pg.get("auto_bt_disconnect_minutes").and_then(Value::as_u64)
+            {
+                obj.insert("bt_auto_off_minutes".into(), serde_json::json!(m));
             }
         }
         if let Some(dp) = obj
@@ -848,6 +864,7 @@ fn scrub_profile_backup_value(raw: &Value) -> Value {
         "audio_control2",
         "led_brightness",
         "motor_power_reduction",
+        "haptic_lpf",
         "led_mode",
         "deck_overrides",
     ];
@@ -1090,7 +1107,7 @@ impl ConfigBackup {
         if s.overlay_enabled != c.overlay_enabled || s.overlay_port != c.overlay_port {
             changed_settings.push("overlay".to_string());
         }
-        if s.haptics != c.haptics {
+        if s.haptics != c.haptics || s.haptic_lpf != c.haptic_lpf {
             changed_settings.push("haptics".to_string());
         }
         if s.mic_dsp != c.mic_dsp {
@@ -1138,6 +1155,7 @@ impl ConfigBackup {
         if s.eco_battery_enabled != c.eco_battery_enabled
             || s.eco_battery_threshold_pct != c.eco_battery_threshold_pct
             || s.battery_led_indicator != c.battery_led_indicator
+            || s.battery_player_leds != c.battery_player_leds
             || s.bt_auto_off_minutes != c.bt_auto_off_minutes
         {
             changed_settings.push("battery_power".to_string());

@@ -125,6 +125,7 @@ fn bug_016_backup_large_profiles_no_truncation_merge_chains_and_settings_validat
             audio_control2: None,
             led_brightness: Some(1),
             motor_power_reduction: None,
+            haptic_lpf: false,
             led_mode: Some("static".into()),
             deck_overrides: None,
             extra: Default::default(),

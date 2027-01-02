@@ -168,6 +168,7 @@ fn concurrency_009_locked_backup_journal_commit_marker_prevents_post_import_roll
         audio_control2: None,
         led_brightness: None,
         motor_power_reduction: None,
+        haptic_lpf: false,
         led_mode: None,
         deck_overrides: None,
         extra: Default::default(),

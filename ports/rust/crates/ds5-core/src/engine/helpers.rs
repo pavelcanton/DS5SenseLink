@@ -4,17 +4,20 @@
 
 use std::net::UdpSocket;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::Instant;
 
 use ds5_audio::wav_guard::{MAX_WAV_RESAMPLED_FRAMES, decode_wav_to_48k_stereo};
 use ds5_audio::{
-    AudioError, BtHapticsSink, HapticsConfig, HapticsMode, LiveHapticsStatus, LiveSinkMode,
-    LiveStreamFactory, MicDspConfig, MicDspProcessor, MicDspTelemetry,
+    AudioError, BtHapticsSink, HapticsConfig, HapticsMode, LiveHapticsStatus, LiveHapticsWorker,
+    LiveSinkMode, LiveStreamFactory, MAX_VCM_BURST_FRAMES, MicDspConfig, MicDspProcessor,
+    MicDspTelemetry,
 };
 use ds5_mods::{DsxAudioSink, DsxServerCallbacks, DsxUdpServer, decode_dsx_packet};
 use ds5_protocol::constants::{LedBrightness, MuteLedMode};
-use ds5_protocol::hardware::decode_edge_telemetry;
+use ds5_protocol::hardware::{PlayerLedLayout, decode_edge_telemetry};
 use ds5_protocol::recipes::decode_recipe;
 use ds5_protocol::reports::{BatteryStatus, InputState, OutputCommand};
 use ds5_protocol::triggers::{TriggerEffect, TriggerMode, trigger_preset};
@@ -31,7 +34,10 @@ use crate::config::{
     import_legacy_user_scan_dirs, read_bounded_json_classified, sweep_stale_tmp_files,
     try_quarantine_corrupt_file,
 };
-use crate::device_fx::{DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId};
+use crate::device_fx::{
+    DynamicLightbarMode, LedEffectsEngine, MultiPadManager, PadSlotId,
+    battery_percent_to_fuel_bar,
+};
 use crate::error::CoreError;
 use crate::hardware_deck::HardwareDeckState;
 use crate::health_bench::{HealthBench, HealthPassport, PassportDeviceMeta};
@@ -39,6 +45,8 @@ use crate::pnp_runtime::{PnpActions, WiretapBuffer, parse_board_revision_from_de
 use crate::profiles::ProfileConfig;
 use crate::snapshot::{EngineCommand, EngineSnapshot, SharedList};
 use crate::trigger_fx::{AudioTriggerConfig, ReactiveTriggerConfig, TriggerDetentsConfig};
+
+use super::vcm_jobs::{InternalBgEvent, unpark_actor};
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -111,11 +119,14 @@ impl PowerLedState {
 }
 
 pub(super) struct PowerLedContext<'a> {
+    pub(super) connected: bool,
+    pub(super) yield_paused: bool,
     pub(super) yield_disarm: bool,
     pub(super) power_action: PowerAction,
     pub(super) settings: &'a AppSettings,
     pub(super) easy_eco_active: bool,
     pub(super) mode: ConnectionMode,
+    pub(super) player_led_layout: Option<PlayerLedLayout>,
     pub(super) input: &'a InputState,
     pub(super) led_fx: &'a mut LedEffectsEngine,
     pub(super) vcm_peak: f32,
@@ -192,6 +203,20 @@ pub(super) fn apply_power_and_led_overrides(
     } else if state.pending_dim_exit && !cmd.explicit_led_brightness {
         cmd.led_brightness = LedBrightness::High;
         cmd.explicit_led_brightness = true;
+    }
+
+    // 5-LED Battery Fuel Bar (player_leds): active only when enabled, connected, not yielded,
+    // and not in PowerGuardian dim/sleep states.
+    if ctx.settings.battery_player_leds
+        && ctx.connected
+        && !ctx.yield_paused
+        && !ctx.yield_disarm
+        && ctx.power_action == PowerAction::Normal
+    {
+        cmd.player_leds = Some(battery_percent_to_fuel_bar(
+            ctx.input.battery_percent,
+            ctx.player_led_layout,
+        ));
     }
 }
 
@@ -288,16 +313,24 @@ pub(super) fn apply_offline_dsx_test_packet(
     packet_json: &str,
     now_s: f64,
     now_ms: u64,
-) -> Result<(), CoreError> {
+) -> Result<Option<Vec<(f32, f32)>>, CoreError> {
     let decoded = decode_dsx_packet(packet_json.as_bytes())
         .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     if !decoded.errors.is_empty() && decoded.applied_count == 0 {
         return Err(CoreError::InvalidInput(decoded.errors.join("; ")));
     }
-    if let Some(ref wav_bytes) = decoded.wav_audio {
+    let wav_frames = if let Some(ref wav_bytes) = decoded.wav_audio {
         // PROTO-017: prevalidate & decode Type 10 WAV audio via wav_guard even on offline test packets.
-        let _ = decode_wav_to_48k_stereo(wav_bytes, MAX_WAV_RESAMPLED_FRAMES)?;
-    }
+        let (left_48k, right_48k) = decode_wav_to_48k_stereo(wav_bytes, MAX_WAV_RESAMPLED_FRAMES)?;
+        let frames: Vec<(f32, f32)> = left_48k
+            .into_iter()
+            .zip(right_48k)
+            .take(MAX_VCM_BURST_FRAMES)
+            .collect();
+        if frames.is_empty() { None } else { Some(frames) }
+    } else {
+        None
+    };
     if decoded.reset_to_user {
         arbiter.clear_layer(PrioritySource::ModUdp);
     }
@@ -319,7 +352,7 @@ pub(super) fn apply_offline_dsx_test_packet(
             decoded.instruction_count, decoded.blocked_opcodes
         ),
     );
-    Ok(())
+    Ok(wav_frames)
 }
 
 /// Zero-allocation hex formatter reusing a pre-sized `String` scratch buffer (`PERF-003`).
@@ -404,56 +437,84 @@ pub(super) fn push_tx_wiretap(
     );
 }
 
-/// Bounded off-tick-thread DSX Type 10 (`AudioPlayBase64`) WAV audio sink (`PROTO-017`).
-pub(super) fn build_dsx_wav_audio_sink(
-    bg_tx: mpsc::Sender<EngineCommand>,
-    snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
-    tap: WiretapBuffer,
-    started: Instant,
-) -> DsxAudioSink {
+pub(super) struct DsxWavSinkDeps {
+    pub(super) haptics: Arc<LiveHapticsWorker>,
+    pub(super) snap_rx: watch::Receiver<Arc<EngineSnapshot>>,
+    pub(super) yield_paused: Arc<AtomicBool>,
+    pub(super) panic_active: Arc<AtomicBool>,
+    pub(super) internal_tx: mpsc::Sender<InternalBgEvent>,
+    pub(super) actor_thread: Arc<OnceLock<thread::Thread>>,
+    pub(super) tap: WiretapBuffer,
+    pub(super) started: Instant,
+}
+
+/// Bounded off-tick-thread DSX Type 10 (`AudioPlayBase64`) WAV -> real VCM audio sink (`PROTO-017`):
+/// - Decodes 8/16/24/32 PCM & 32f WAV via `ds5_audio::wav_guard` (capped <= 48,000 stereo 48 kHz frames)
+/// - Drops immediately when `yield_state.paused`, Panic Reset active, or disconnected
+/// - Mixes directly into `LiveHapticsWorker::push_vcm_burst` when Live Haptics is running
+/// - Otherwise dispatches a bounded replace-latest standalone USB 4-ch or BT `0x32` VCM burst off-tick.
+pub(super) fn build_dsx_wav_audio_sink(deps: DsxWavSinkDeps) -> DsxAudioSink {
     Arc::new(move |wav_bytes: Vec<u8>| {
         let (left_48k, right_48k) =
             decode_wav_to_48k_stereo(&wav_bytes, MAX_WAV_RESAMPLED_FRAMES)
                 .map_err(|e| scrub_pii(&e.to_string()))?;
+
+        let (snap_paused, snap_connected, snap_panic) = {
+            let s = deps.snap_rx.borrow();
+            (
+                s.yield_state.paused,
+                s.connected,
+                s.active_label == "panic_reset",
+            )
+        };
+        if deps.yield_paused.load(Ordering::Acquire)
+            || deps.panic_active.load(Ordering::Acquire)
+            || snap_paused
+            || snap_panic
+            || !snap_connected
         {
-            let s = snap_rx.borrow();
-            if s.yield_state.paused || !s.connected {
-                return Err("DSX WAV audio suppressed while yielding or disconnected".into());
-            }
+            return Err(
+                "DSX WAV audio suppressed while yielding, panic-disarmed, or disconnected".into(),
+            );
         }
+
+        let frames: Vec<(f32, f32)> = left_48k
+            .into_iter()
+            .zip(right_48k)
+            .take(MAX_VCM_BURST_FRAMES)
+            .collect();
+        if frames.is_empty() {
+            return Ok(());
+        }
+
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
-        for (&l, &r) in left_48k.iter().zip(right_48k.iter()) {
+        for &(l, r) in &frames {
             peak_l = peak_l.max(l.abs());
             peak_r = peak_r.max(r.abs());
         }
-        let duration_s = ((left_48k.len() as f64) / 48_000.0).clamp(0.04, 5.0);
-        if peak_l > 0.01 || peak_r > 0.01 {
-            let mut cmd = OutputCommand::new();
-            cmd.motor_left = (peak_l.clamp(0.0, 1.0) * 180.0).round() as u8;
-            cmd.motor_right = (peak_r.clamp(0.0, 1.0) * 180.0).round() as u8;
-            cmd.enable_rumble = true;
-            cmd.allow_unofficial_triggers = false;
-            let _ = bg_tx.try_send(EngineCommand::ApplyManualCommand {
-                source: PrioritySource::ModUdp,
-                command: Box::new(cmd),
-                label: "dsx_udp".to_string(),
-                ttl_s: Some(duration_s),
-                restore_previous: false,
-                reply: None,
-            });
-        }
-        tap.push(
-            started.elapsed().as_millis() as u64,
+        let frame_count = frames.len();
+
+        let hst = deps.haptics.status();
+        let route = if hst.running && !hst.paused {
+            deps.haptics.push_vcm_burst(frames);
+            "live_vcm_mixin"
+        } else {
+            let _ = deps
+                .internal_tx
+                .try_send(InternalBgEvent::DispatchStandaloneVcmBurst { frames });
+            "standalone_vcm_burst"
+        };
+
+        deps.tap.push(
+            deps.started.elapsed().as_millis() as u64,
             "dsx_audio",
             "DSX AudioPlayBase64 WAV decoded",
             &format!(
-                "frames_48k={} peak=({:.3},{:.3})",
-                left_48k.len(),
-                peak_l,
-                peak_r
+                "route={route} frames_48k={frame_count} peak=({peak_l:.3},{peak_r:.3})"
             ),
         );
+        unpark_actor(&deps.actor_thread);
         Ok(())
     })
 }
@@ -701,7 +762,7 @@ pub(super) struct DecodedRecipeApplication {
     pub(super) led_mode_override: Option<DynamicLightbarMode>,
 }
 
-fn map_recipe_led_mode(raw: &str) -> Option<DynamicLightbarMode> {
+pub(super) fn map_profile_led_mode(raw: &str) -> Option<DynamicLightbarMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "static" => Some(DynamicLightbarMode::Static),
         "battery" | "charging_pulse" => Some(DynamicLightbarMode::Battery),
@@ -709,6 +770,16 @@ fn map_recipe_led_mode(raw: &str) -> Option<DynamicLightbarMode> {
         "trigger_heat" => Some(DynamicLightbarMode::TriggerHeat),
         "rainbow" => Some(DynamicLightbarMode::Rainbow),
         _ => None,
+    }
+}
+
+pub(super) fn led_mode_to_profile_str(mode: DynamicLightbarMode) -> &'static str {
+    match mode {
+        DynamicLightbarMode::Static => "static",
+        DynamicLightbarMode::Battery => "battery",
+        DynamicLightbarMode::AudioPulse => "audio_pulse",
+        DynamicLightbarMode::TriggerHeat => "trigger_heat",
+        DynamicLightbarMode::Rainbow => "rainbow",
     }
 }
 
@@ -910,7 +981,7 @@ pub(super) fn decode_recipe_application(code: &str) -> Result<DecodedRecipeAppli
         .v2_overrides
         .get("lm")
         .and_then(Value::as_str)
-        .and_then(map_recipe_led_mode);
+        .and_then(map_profile_led_mode);
 
     Ok(DecodedRecipeApplication {
         name: recipe.name,
@@ -947,6 +1018,16 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
     let dev_info = p.transport.device_info();
     let overlay_port = p.settings.overlay_port;
     let mic_dsp_config = p.settings.mic_dsp.clone();
+    let battery_player_leds = p.settings.battery_player_leds;
+    let battery_led_indicator = p.settings.battery_led_indicator;
+    let eco_battery_threshold_pct = p.settings.eco_battery_threshold_pct;
+    let bt_auto_off_minutes = p.settings.bt_auto_off_minutes;
+    let haptic_lpf = p
+        .initial_resolved
+        .command
+        .haptic_lpf
+        .unwrap_or(p.settings.haptic_lpf);
+    let player_leds = p.initial_resolved.command.player_leds.unwrap_or(0x04);
     EngineSnapshot {
         running: true,
         connected: p.transport.is_connected(),
@@ -1032,6 +1113,18 @@ pub(super) fn build_initial_snapshot(p: InitSnapshotParts<'_>) -> EngineSnapshot
         recording_events: 0,
         replaying_active: false,
         has_last_recording: false,
+        channel_test_busy: false,
+        last_channel_test_status: None,
+        bt_disconnect_busy: false,
+        last_bt_disconnect_status: None,
+        battery_player_leds,
+        battery_led_indicator,
+        eco_battery_threshold_pct,
+        bt_auto_off_minutes,
+        haptic_lpf,
+        player_leds,
+        mod_bundle_busy: false,
+        last_mod_bundle_status: None,
         last_error: None,
     }
 }

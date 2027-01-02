@@ -2,6 +2,7 @@
 //! with transport-aware rate limiting (`<= 10 Hz` on Bluetooth, bounded on USB) & RGB channel-delta
 //! guard (`HW-006`) and non-finite / negative timestamp & audio guards (`MATH-019`).
 
+use ds5_protocol::hardware::PlayerLedLayout;
 use ds5_protocol::reports::InputState;
 use ds5_transport::ConnectionMode;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,49 @@ use serde::{Deserialize, Serialize};
 const BT_MIN_LED_INTERVAL_S: f64 = 0.100; // <= 10 Hz over Bluetooth
 const USB_MIN_LED_INTERVAL_S: f64 = 1.0 / 30.0; // <= 30 Hz over USB
 const RGB_CHANNEL_DELTA_THRESHOLD: u8 = 3;
+
+/// Mirrors the 5-bit DualSense player indicator mask (`bits 0..=4`) for BDM-020..BDM-060
+/// controllers whose hardware LED routing is reversed (`PROTO-003`).
+pub const fn mirror_player_led_mask(mask: u8) -> u8 {
+    let m = mask & 0x1F;
+    ((m & 0x01) << 4)
+        | ((m & 0x02) << 2)
+        | (m & 0x04)
+        | ((m & 0x08) >> 2)
+        | ((m & 0x10) >> 4)
+}
+
+/// Maps DualSense battery percentage (`0..=100`) to Sony's 5-LED symmetric fuel bar bitmask:
+/// - `<= 5%`: `0x00` (0 LEDs)
+/// - `<= 20%`: `0x04` (1 LED)
+/// - `<= 40%`: `0x0A` (2 LEDs)
+/// - `<= 60%`: `0x15` (3 LEDs)
+/// - `<= 80%`: `0x1B` (4 LEDs)
+/// - `> 80%`: `0x1F` (5 LEDs)
+///
+/// Honors `PlayerLedLayout::Mirrored` (BDM-020..BDM-060) via 5-bit reversal.
+pub const fn battery_percent_to_fuel_bar(
+    battery_percent: u8,
+    layout: Option<PlayerLedLayout>,
+) -> u8 {
+    let raw = if battery_percent <= 5 {
+        0x00
+    } else if battery_percent <= 20 {
+        0x04
+    } else if battery_percent <= 40 {
+        0x0A
+    } else if battery_percent <= 60 {
+        0x15
+    } else if battery_percent <= 80 {
+        0x1B
+    } else {
+        0x1F
+    };
+    match layout {
+        Some(PlayerLedLayout::Mirrored) => mirror_player_led_mask(raw),
+        Some(PlayerLedLayout::Full) | None => raw,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

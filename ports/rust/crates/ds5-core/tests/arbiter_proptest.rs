@@ -350,6 +350,7 @@ fn yield_policy_health_circularity_passport_and_config_backup() -> TestResult {
         audio_control2: None,
         led_brightness: None,
         motor_power_reduction: None,
+        haptic_lpf: false,
         led_mode: None,
         deck_overrides: None,
         extra: Default::default(),

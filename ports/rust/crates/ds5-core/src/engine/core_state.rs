@@ -13,6 +13,7 @@ use std::sync::Arc;
 use ds5_audio::{
     AudioEndpointController, HapticsConfig, MicDspConfig, MockAudioEndpointController,
 };
+use ds5_protocol::hardware::PlayerLedLayout;
 use ds5_protocol::reports::{InputState, OutputCommand};
 use ds5_protocol::triggers::{TriggerEffect, TriggerSide};
 use ds5_safety::pii::scrub_pii;
@@ -47,7 +48,7 @@ use crate::pnp_runtime::{
     CouchAction, CouchControlTracker, PnpActions, PnpAutomationState, PnpEvalContext,
     PnpServiceKind, WiretapBuffer,
 };
-use crate::profiles::{ProfileConfig, ProfileStore};
+use crate::profiles::{ProfileConfig, ProfileOrigin, ProfileStore, TriggerConfig};
 use crate::snapshot::SharedList;
 use crate::trigger_fx::{
     AudioTriggerConfig, AudioTriggerEngine, ReactiveTriggerConfig, ReactiveTriggerEngine,
@@ -66,7 +67,8 @@ use super::helpers::{
     PowerLedState, apply_hd_v2_override, apply_injected_telemetry_frame,
     apply_offline_dsx_test_packet, apply_power_and_led_overrides, apply_rt_v2_override,
     apply_td_v2_override, build_health_passport, decode_recipe_application,
-    load_or_quarantine_settings, reconcile_chain_service_actions, sweep_startup_tmp_files,
+    led_mode_to_profile_str, load_or_quarantine_settings, map_profile_led_mode,
+    reconcile_chain_service_actions, sweep_startup_tmp_files,
 };
 
 const GAME_POLL_INTERVAL_S: f64 = 2.0;
@@ -98,6 +100,7 @@ pub(super) struct CoreInitSnapshotSeed {
 
 pub(super) struct AutomationTickInput<'a> {
     pub(super) latest_input: &'a InputState,
+    pub(super) connected: bool,
     pub(super) received_packet: bool,
     pub(super) input_changed: bool,
     pub(super) force_flush: bool,
@@ -114,6 +117,7 @@ pub(super) struct AutomationStepPlan {
     pub(super) exited_yield: bool,
     pub(super) power_action: PowerAction,
     pub(super) entered_idle_disarm: bool,
+    pub(super) bt_auto_off_triggered: bool,
     pub(super) should_pause_haptics: bool,
     pub(super) pnp_actions: PnpActions,
     pub(super) updated_haptics_cfg: Option<HapticsConfig>,
@@ -235,6 +239,9 @@ impl CoreAutomationState {
         };
         let default_cmd = profiles.get(&selected_profile_id)?.to_output_command()?;
         let mut arbiter = CommandArbiter::new(default_cmd, &selected_profile_id)?;
+        if settings.haptic_lpf {
+            arbiter.set_haptic_lpf_override(Some(true));
+        }
 
         // BUG-010 & BUG-022: hydrate Pro settings first, then apply Easy Mode live haptics/layer
         // overlay WITHOUT clobbering saved Pro settings.haptics!
@@ -273,11 +280,17 @@ impl CoreAutomationState {
         let detents = TriggerDetentsEngine::new(TriggerDetentsConfig::default());
         let led_fx = LedEffectsEngine::new(DynamicLightbarMode::Static, led_base_rgb);
         let reactive = ReactiveTriggerEngine::new(ReactiveTriggerConfig::default());
-        let power = PowerGuardian::new(
+        let mut power = PowerGuardian::new(
             settings.power_guardian_enabled,
             settings.power_idle_dim_s,
             settings.power_idle_disarm_s,
             0.0,
+        );
+        power.set_config(
+            settings.power_guardian_enabled,
+            settings.power_idle_dim_s,
+            settings.power_idle_disarm_s,
+            settings.bt_auto_off_minutes,
         );
 
         let dsu_filter_config = ImuFilterConfig {
@@ -375,9 +388,21 @@ impl CoreAutomationState {
         self.yield_ctrl.snapshot().paused
     }
 
-    /// Resets transient trigger/Eco/shift latches across primary disconnect or reconnect (`HW-001`, `PROTO-024`).
-    pub(super) fn on_primary_link_reset(&mut self) {
+    pub(super) fn is_panic_reset_active(&self) -> bool {
+        self.arbiter
+            .has_slot_label(PrioritySource::ManualLab, "panic_reset")
+    }
+
+    pub(super) fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.clone()
+    }
+
+    /// Resets transient trigger/Eco/shift latches & BT auto-off timer across primary disconnect or reconnect (`HW-001`, `PROTO-024`).
+    pub(super) fn on_primary_link_reset(&mut self, now_s: f64) {
         self.arbiter.force_commit_disarmed();
+        let _ = self
+            .power
+            .take_bt_auto_off_trigger(ConnectionMode::Bluetooth, false, now_s);
         self.power_led_state.reset();
         self.detents.reset();
         self.deck_override_eval.reset();
@@ -478,6 +503,7 @@ impl CoreAutomationState {
             self.settings.power_guardian_enabled,
             self.settings.power_idle_dim_s,
             self.settings.power_idle_disarm_s,
+            self.settings.bt_auto_off_minutes,
         );
         self.yield_ctrl
             .set_direct_hid_yield_games(self.settings.direct_hid_yield_games.clone());
@@ -494,10 +520,81 @@ impl CoreAutomationState {
         }
         self.arbiter
             .clear_layer_if_prefix(PrioritySource::ManualLab, "panic_reset");
+        self.arbiter
+            .set_haptic_lpf_override(if self.settings.haptic_lpf {
+                Some(true)
+            } else {
+                None
+            });
         self.arbiter.select_default_profile(out_cmd, &profile.id)?;
         self.selected_profile_id = profile.id;
-        self.led_fx.set_base_rgb(profile.lightbar_rgb);
+        if let Some(ref lm) = profile.led_mode
+            && let Some(mode) = map_profile_led_mode(lm)
+        {
+            self.led_fx.set_mode(mode, Some(profile.lightbar_rgb));
+        } else {
+            self.led_fx.set_base_rgb(profile.lightbar_rgb);
+        }
         Ok(())
+    }
+
+    pub(super) fn set_haptic_lpf(
+        &mut self,
+        enabled: bool,
+        wiretap: &WiretapBuffer,
+        now_ms: u64,
+    ) -> Option<String> {
+        self.settings.haptic_lpf = enabled;
+        self.arbiter.set_haptic_lpf_override(Some(enabled));
+        wiretap.push(
+            now_ms,
+            "haptics",
+            "Hardware haptic LPF updated",
+            if enabled { "enabled" } else { "disabled" },
+        );
+        self.persist_settings_warn(wiretap, now_ms)
+    }
+
+    /// Snapshots current manual L2/R2 trigger configs, LED settings, and `haptic_lpf` into an
+    /// existing user-editable profile and saves atomically. Rejects built-in immutable profiles.
+    pub(super) fn save_current_to_profile(
+        &mut self,
+        profile_id: &str,
+        now_s: f64,
+    ) -> Result<(), CoreError> {
+        let origin = self.profiles.origin(profile_id)?;
+        if origin == ProfileOrigin::Builtin {
+            return Err(CoreError::InvalidInput(format!(
+                "cannot overwrite built-in immutable profile '{profile_id}'; save as a custom profile instead"
+            )));
+        }
+        let mut updated = self.profiles.get(profile_id)?.clone();
+        let resolved = self.arbiter.resolve(now_s);
+        if let Some(ref lt) = resolved.command.left_trigger {
+            updated.left_trigger = TriggerConfig::from_effect(lt);
+        }
+        if let Some(ref rt) = resolved.command.right_trigger {
+            updated.right_trigger = TriggerConfig::from_effect(rt);
+        }
+        updated.lightbar_rgb = self
+            .arbiter
+            .active_manual_lightbar_rgb(now_s)
+            .unwrap_or_else(|| self.led_fx.base_rgb());
+        updated.led_mode = Some(led_mode_to_profile_str(self.led_fx.mode()).to_string());
+        if let Some(pl) = resolved.command.player_leds {
+            updated.player_leds = pl;
+        }
+        if let Some(ml) = resolved.command.mute_led {
+            updated.mute_led = ml as u8;
+        }
+        if resolved.command.explicit_led_brightness {
+            updated.led_brightness = Some(resolved.command.led_brightness as u8);
+        }
+        updated.haptic_lpf = resolved
+            .command
+            .haptic_lpf
+            .unwrap_or(self.settings.haptic_lpf);
+        self.save_profile(updated)
     }
 
     pub(super) fn save_profile(&mut self, profile: ProfileConfig) -> Result<(), CoreError> {
@@ -1177,7 +1274,7 @@ impl CoreAutomationState {
         wiretap: &WiretapBuffer,
         now_s: f64,
         now_ms: u64,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Option<Vec<(f32, f32)>>, CoreError> {
         apply_offline_dsx_test_packet(
             &mut self.arbiter,
             wiretap,
@@ -1202,6 +1299,7 @@ impl CoreAutomationState {
         settings.validate()?;
         let prev = self.settings.clone();
         let prev_locked = self.settings_locked_on_load;
+        let lpf_changed = prev.haptic_lpf != settings.haptic_lpf;
         self.settings = settings;
         if let Err(err) = self.persist_settings_checked(true) {
             self.settings = prev;
@@ -1209,6 +1307,10 @@ impl CoreAutomationState {
             return Err(err);
         }
         self.sync_runtime_subsystems();
+        if lpf_changed {
+            self.arbiter
+                .set_haptic_lpf_override(Some(self.settings.haptic_lpf));
+        }
         self.resync_selected_profile_and_rgb();
         Ok(())
     }
@@ -1444,6 +1546,9 @@ impl CoreAutomationState {
             yield_state.pause_live_haptics || power_action == PowerAction::SuspendedPause;
         let entered_idle_disarm = power_action == PowerAction::IdleDisarm && !self.prev_idle_disarm;
         self.prev_idle_disarm = power_action == PowerAction::IdleDisarm;
+        let bt_auto_off_triggered =
+            self.power
+                .take_bt_auto_off_trigger(wire_mode, inp.connected, now_s);
 
         AutomationStepPlan {
             game_polled,
@@ -1453,6 +1558,7 @@ impl CoreAutomationState {
             exited_yield,
             power_action,
             entered_idle_disarm,
+            bt_auto_off_triggered,
             should_pause_haptics,
             pnp_actions,
             updated_haptics_cfg,
@@ -1461,11 +1567,14 @@ impl CoreAutomationState {
 
     /// Phase 2 of tick: evaluates Deck overrides (`QW-FEAT-02`, `BUG-021`), `ReactiveTriggerEngine`
     /// (`HW-002`, `BUG-022`), `AudioTriggerEngine` (`PROTO-023`), `resolve_gear_safe` (`HW-001`),
-    /// Eco/Dim LED overrides (`PROTO-024`), and timed 20 ms micro-detent pulses (`BUG-022`).
+    /// Eco/Dim LED overrides (`PROTO-024`), 5-LED fuel bar, and timed 20 ms micro-detent pulses (`BUG-022`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_tick_output(
         &mut self,
         latest_input: &InputState,
+        connected: bool,
         wire_mode: ConnectionMode,
+        player_led_layout: Option<PlayerLedLayout>,
         yield_state: &YieldState,
         power_action: PowerAction,
         vcm_peak: f32,
@@ -1550,11 +1659,14 @@ impl CoreAutomationState {
         apply_power_and_led_overrides(
             &mut resolved.command,
             &mut PowerLedContext {
+                connected,
+                yield_paused: yield_state.paused,
                 yield_disarm: yield_state.disarm_triggers,
                 power_action,
                 settings: &self.settings,
                 easy_eco_active,
                 mode: wire_mode,
+                player_led_layout,
                 input: latest_input,
                 led_fx: &mut self.led_fx,
                 vcm_peak,

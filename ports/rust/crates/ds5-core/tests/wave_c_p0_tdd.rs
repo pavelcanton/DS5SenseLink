@@ -50,6 +50,7 @@ fn sample_profile(id: &str, name: &str) -> ProfileConfig {
         audio_control2: None,
         led_brightness: None,
         motor_power_reduction: None,
+        haptic_lpf: false,
         led_mode: None,
         deck_overrides: None,
         extra: Default::default(),

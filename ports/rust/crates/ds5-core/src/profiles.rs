@@ -362,6 +362,8 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub motor_power_reduction: Option<u8>,
     #[serde(default)]
+    pub haptic_lpf: bool,
+    #[serde(default)]
     pub led_mode: Option<String>,
     /// Optional per-profile Edge paddle & touchpad-zone trigger overrides (`QW-FEAT-02`, Zero-SendInput).
     #[serde(default)]
@@ -471,6 +473,7 @@ impl ProfileConfig {
         cmd.audio_control = self.audio_control;
         cmd.audio_control2 = self.audio_control2;
         cmd.motor_power_reduction = self.motor_power_reduction;
+        cmd.haptic_lpf = Some(self.haptic_lpf);
         cmd.preserve_audio_haptics = Some(self.preserve_audio_haptics);
         cmd.allow_unofficial_triggers = allow_unofficial;
         cmd.validate()?;
@@ -734,6 +737,7 @@ pub fn builtin_profiles() -> BTreeMap<String, ProfileConfig> {
                 audio_control2: None,
                 led_brightness: None,
                 motor_power_reduction: None,
+                haptic_lpf: false,
                 led_mode: None,
                 deck_overrides: None,
                 extra: BTreeMap::new(),

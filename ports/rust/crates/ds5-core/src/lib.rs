@@ -28,7 +28,10 @@ pub use config::{
     AppSettings, AutoChainRule, BackupImportDiff, BackupImportMode, CONFIG_BACKUP_KIND,
     ConfigBackup, DesktopPrefs, EasyModeState, EasyPresetId, check_json_depth_iterative,
 };
-pub use device_fx::{DynamicLightbarMode, PadSlotId, PadSlotStatus};
+pub use device_fx::{
+    DynamicLightbarMode, PadSlotId, PadSlotStatus, battery_percent_to_fuel_bar,
+    mirror_player_led_mask,
+};
 pub use easy_preset::{
     EasyPresetController, PlaygroundOutcome, PlaygroundSensation, evaluate_playground_safety,
     scale_trigger_effect,
