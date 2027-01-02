@@ -142,6 +142,119 @@ pub fn play_usb_vcm_burst_stereo_48k_on_device(
     })
 }
 
+/// Generates a click-free raised-cosine (Hann) faded test sine wave into `sink`, polling `cancel`
+/// before every 10 ms chunk and before each 10 ms silent drain chunk so Panic Reset, Yield, or
+/// shutdown aborts mid-flight cleanly (`BUG-007`).
+pub fn write_channel_test_waveform_cancellable(
+    sink: &mut dyn UsbRenderSink,
+    target: ChannelTestTarget,
+    duration_ms: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AudioError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(());
+    }
+    let dur_ms = duration_ms.clamp(50, 3_000);
+    let total_frames = (u64::from(USB_AUDIO_SAMPLE_RATE) * u64::from(dur_ms) / 1000) as usize;
+    let fade_frames = (total_frames / 4).clamp(1, 480);
+    let freq_hz: f32 = match target {
+        ChannelTestTarget::FrontLeft | ChannelTestTarget::FrontRight => 440.0,
+        ChannelTestTarget::HapticLeft | ChannelTestTarget::HapticRight => 85.0,
+        ChannelTestTarget::All => 110.0,
+    };
+    let amp = 0.35_f32 * 32_767.0_f32;
+    let mut chunk = [0i16; 480 * 4];
+    let mut phase = 0.0_f32;
+    let inc = TAU * freq_hz / (USB_AUDIO_SAMPLE_RATE as f32);
+    let mut written = 0usize;
+
+    while written < total_frames {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        let n = (total_frames - written).min(480);
+        for i in 0..n {
+            let global_idx = written + i;
+            let env = hann_fade_gain(global_idx, total_frames, fade_frames);
+            let s = (phase.sin() * amp * env).round().clamp(-32_768.0, 32_767.0) as i16;
+            phase = (phase + inc) % TAU;
+            let base = i * 4;
+            chunk[base] = matches!(
+                target,
+                ChannelTestTarget::FrontLeft | ChannelTestTarget::All
+            )
+            .then_some(s)
+            .unwrap_or(0);
+            chunk[base + 1] = matches!(
+                target,
+                ChannelTestTarget::FrontRight | ChannelTestTarget::All
+            )
+            .then_some(s)
+            .unwrap_or(0);
+            chunk[base + 2] = matches!(
+                target,
+                ChannelTestTarget::HapticLeft | ChannelTestTarget::All
+            )
+            .then_some(s)
+            .unwrap_or(0);
+            chunk[base + 3] = matches!(
+                target,
+                ChannelTestTarget::HapticRight | ChannelTestTarget::All
+            )
+            .then_some(s)
+            .unwrap_or(0);
+        }
+        sink.write_4ch_pcm16(&chunk[..n * 4])?;
+        written += n;
+    }
+
+    // Drain trailing 20 ms shared-mode ring buffer with silence unless cancelled.
+    let drain_silence = [0i16; 480 * 4];
+    for _ in 0..2 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        sink.write_4ch_pcm16(&drain_silence)?;
+    }
+    Ok(())
+}
+
+/// Generates a click-free raised-cosine (Hann) faded test sine wave into `sink` followed by a
+/// 20 ms silent buffer drain so the endpoint finishes playback cleanly before stop (`BUG-007`).
+pub fn write_channel_test_waveform(
+    sink: &mut dyn UsbRenderSink,
+    target: ChannelTestTarget,
+    duration_ms: u32,
+) -> Result<(), AudioError> {
+    write_channel_test_waveform_cancellable(sink, target, duration_ms, None)
+}
+
+/// Run a short safe Hann-faded sine-wave channel test on the DualSense 4-channel (`0x0033`) WASAPI
+/// endpoint, polling `cancel` before device open and before every 10 ms chunk so Panic Reset,
+/// Yield, or shutdown can abort mid-flight.
+pub fn run_channel_test_cancellable(
+    target: ChannelTestTarget,
+    duration_ms: u32,
+    device_id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AudioError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(());
+    }
+    with_dualsense_render_mta(device_id, |sink| {
+        write_channel_test_waveform_cancellable(sink, target, duration_ms, cancel)
+    })
+}
+
+/// Run a short safe Hann-faded sine-wave channel test on the DualSense 4-channel (`0x0033`) WASAPI endpoint.
+pub fn run_channel_test(
+    target: ChannelTestTarget,
+    duration_ms: u32,
+    device_id: Option<&str>,
+) -> Result<(), AudioError> {
+    run_channel_test_cancellable(target, duration_ms, device_id, None)
+}
+
 /// Pure, deterministic encoder converting bounded (`<= 48,000` frames = 1 s) 48 kHz stereo VCM
 /// samples into 64-byte Bluetooth `0x32` TLV `0x12` payloads (32 stereo `i8` samples @ 3 kHz each,
 /// 16:1 decimation via [`encode_bt_haptics_tlv`]).
@@ -267,12 +380,21 @@ pub fn render_channel_test_bt_0x32_packets(target: ChannelTestTarget) -> Vec<Vec
 
 type PendingBurst = (u64, Vec<(f32, f32)>);
 
+#[derive(Default)]
+struct BurstSlotState {
+    paused: bool,
+    pending: Option<PendingBurst>,
+}
+
 /// Bounded single-slot replace-latest VCM burst handoff between control threads and the
-/// real-time audio worker thread. The RT consumer never blocks (`try_lock` + atomic fast path).
+/// real-time audio worker thread. The RT consumer never blocks (`try_lock` + atomic fast path),
+/// while `push` and `set_paused` synchronize strictly under `pending`'s mutex to eliminate any
+/// TOCTOU window where a burst could sneak in after pause and replay on unpause.
 pub(crate) struct VcmBurstSlot {
     latest_seq: AtomicU64,
     clear_seq: AtomicU64,
-    pending: Mutex<Option<PendingBurst>>,
+    paused_fast: AtomicBool,
+    pending: Mutex<BurstSlotState>,
 }
 
 impl Default for VcmBurstSlot {
@@ -286,23 +408,45 @@ impl VcmBurstSlot {
         Self {
             latest_seq: AtomicU64::new(0),
             clear_seq: AtomicU64::new(0),
-            pending: Mutex::new(None),
+            paused_fast: AtomicBool::new(false),
+            pending: Mutex::new(BurstSlotState::default()),
         }
     }
 
-    pub(crate) fn push(&self, mut stereo_48k: Vec<(f32, f32)>) {
-        if stereo_48k.is_empty() {
-            return;
+    pub(crate) fn push(&self, mut stereo_48k: Vec<(f32, f32)>) -> bool {
+        if stereo_48k.is_empty() || self.paused_fast.load(Ordering::Acquire) {
+            return false;
         }
         stereo_48k.truncate(MAX_VCM_BURST_FRAMES);
         for (l, r) in &mut stereo_48k {
             *l = sanitize_unit(*l);
             *r = sanitize_unit(*r);
         }
+        let (accepted, dropped) = {
+            let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if g.paused {
+                (false, Some(stereo_48k))
+            } else {
+                let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                (true, g.pending.replace((seq, stereo_48k)).map(|(_, b)| b))
+            }
+        };
+        drop(dropped);
+        accepted
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
         let prev = {
             let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            g.replace((seq, stereo_48k))
+            g.paused = paused;
+            self.paused_fast.store(paused, Ordering::Release);
+            if paused {
+                let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                self.clear_seq.store(seq, Ordering::Release);
+                g.pending.take()
+            } else {
+                None
+            }
         };
         drop(prev);
     }
@@ -312,9 +456,29 @@ impl VcmBurstSlot {
             let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1;
             self.clear_seq.store(seq, Ordering::Release);
-            g.take()
+            g.pending.take()
         };
         drop(prev);
+    }
+
+    #[inline]
+    pub(crate) fn clear_seq(&self) -> u64 {
+        self.clear_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn latest_seq(&self) -> u64 {
+        self.latest_seq.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking RT poll helper: returns `None` if a control thread currently holds the slot lock.
+    pub(crate) fn try_take_pending(&self) -> Option<(u64, u64, Option<PendingBurst>)> {
+        let mut g = self.pending.try_lock().ok()?;
+        let locked_seq = self.latest_seq.load(Ordering::Acquire);
+        let locked_clear = self.clear_seq.load(Ordering::Acquire);
+        let item = if g.paused { None } else { g.pending.take() };
+        drop(g);
+        Some((locked_seq, locked_clear, item))
     }
 }
 
@@ -345,26 +509,16 @@ impl RtBurstPlayer {
 
     /// Non-blocking poll: never stalls the RT audio thread.
     pub(crate) fn poll(&mut self, slot: &VcmBurstSlot) {
-        let cseq = slot.clear_seq.load(Ordering::Acquire);
+        let cseq = slot.clear_seq();
         if cseq > self.active_seq {
             self.clear_local();
             self.active_seq = cseq;
         }
-        let lseq = slot.latest_seq.load(Ordering::Acquire);
+        let lseq = slot.latest_seq();
         if lseq == self.seen_seq {
             return;
         }
-        let taken = match slot.pending.try_lock() {
-            Ok(mut g) => {
-                let locked_seq = slot.latest_seq.load(Ordering::Acquire);
-                let locked_clear = slot.clear_seq.load(Ordering::Acquire);
-                let item = g.take();
-                drop(g);
-                Some((locked_seq, locked_clear, item))
-            }
-            Err(_) => None,
-        };
-        let Some((locked_seq, locked_clear, item)) = taken else {
+        let Some((locked_seq, locked_clear, item)) = slot.try_take_pending() else {
             return;
         };
         self.seen_seq = locked_seq;
@@ -403,5 +557,45 @@ impl RtBurstPlayer {
             self.clear_local();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn burst_slot_pause_synchronizes_against_concurrent_push_without_replay() {
+        let slot = Arc::new(VcmBurstSlot::new());
+        let mut player = RtBurstPlayer::default();
+
+        for _ in 0..40 {
+            slot.set_paused(false);
+            let stop_push = Arc::new(AtomicBool::new(false));
+            let s_clone = Arc::clone(&slot);
+            let stop_clone = Arc::clone(&stop_push);
+            let pusher = thread::spawn(move || {
+                while !stop_clone.load(Ordering::Acquire) {
+                    let _ = s_clone.push(vec![(0.8, -0.8); 64]);
+                }
+            });
+
+            thread::yield_now();
+            slot.set_paused(true);
+            // Pushers may still be racing against the paused slot; none may enqueue a burst.
+            thread::yield_now();
+            stop_push.store(true, Ordering::Release);
+            let _ = pusher.join();
+
+            // Unpausing after all pre-pause/during-pause pushes completed must never replay stale data.
+            slot.set_paused(false);
+            player.poll(&slot);
+            assert!(
+                !player.has_remaining(),
+                "burst pushed before/during set_paused(true) must never replay after unpause"
+            );
+        }
     }
 }

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,9 +26,10 @@ use ds5_audio::{
     WasapiCaptureTarget,
 };
 use ds5_core::{
-    AppSettings, CoreError, DynamicLightbarMode, EngineCommand, EngineConfig, EngineHandle,
-    EnginePlatform, EngineRuntime, EngineSnapshot, PowerGuardian, ProfileConfig, ProfileStore,
-    battery_percent_to_fuel_bar, mirror_player_led_mask,
+    AppSettings, BackupImportMode, CoreError, DeckAction, DeckOverrides, DynamicLightbarMode,
+    EasyPresetId, EngineCommand, EngineConfig, EngineHandle, EnginePlatform, EngineRuntime,
+    EngineSnapshot, PowerGuardian, ProfileConfig, ProfileStore, battery_percent_to_fuel_bar,
+    mirror_player_led_mask,
 };
 use ds5_mods::{HttpFetcher, HttpResponse, ModCatalogEntry, ModsError, validate_allowlisted_https_url};
 use ds5_protocol::constants::valid_flag1;
@@ -373,6 +374,7 @@ struct TestPlatform {
     clock_offset_ms: Arc<AtomicU64>,
     usb_channel_test_calls: Arc<AtomicUsize>,
     usb_channel_test_delay_ms: u64,
+    usb_channel_test_saw_cancel: Arc<AtomicBool>,
     stream_factory_vcm: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
     mod_fetcher: Option<Arc<dyn HttpFetcher>>,
     mod_catalog: Option<Vec<ModCatalogEntry>>,
@@ -385,6 +387,7 @@ impl TestPlatform {
             clock_offset_ms: Arc::new(AtomicU64::new(0)),
             usb_channel_test_calls: Arc::new(AtomicUsize::new(0)),
             usb_channel_test_delay_ms: 0,
+            usb_channel_test_saw_cancel: Arc::new(AtomicBool::new(false)),
             stream_factory_vcm: None,
             mod_fetcher: None,
             mod_catalog: None,
@@ -420,10 +423,23 @@ impl EnginePlatform for TestPlatform {
         &self,
         _target: ChannelTestTarget,
         _duration_ms: u32,
+        cancel: &AtomicBool,
     ) -> Result<(), AudioError> {
         self.usb_channel_test_calls.fetch_add(1, Ordering::SeqCst);
-        if self.usb_channel_test_delay_ms > 0 {
-            thread::sleep(Duration::from_millis(self.usb_channel_test_delay_ms));
+        let mut rem = Duration::from_millis(self.usb_channel_test_delay_ms);
+        while !rem.is_zero() {
+            if cancel.load(Ordering::Acquire) {
+                self.usb_channel_test_saw_cancel
+                    .store(true, Ordering::Release);
+                return Ok(());
+            }
+            let step = rem.min(Duration::from_millis(5));
+            thread::sleep(step);
+            rem = rem.saturating_sub(step);
+        }
+        if cancel.load(Ordering::Acquire) {
+            self.usb_channel_test_saw_cancel
+                .store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -1235,5 +1251,271 @@ fn mod_bundle_preview_install_commit_and_mid_bundle_rollback_zero_pii() -> TestR
     assert!(post_plan.target_already_installed);
     assert_eq!(post_plan.already_installed_deps, vec!["dep_loader".to_string()]);
     rt_ok.stop();
+    Ok(())
+}
+
+#[test]
+fn usb_channel_test_aborts_mid_flight_on_panic_reset() -> TestResult {
+    let bt_backend = Arc::new(MockBtBackend::new(Ok(BtDisconnectOutcome {
+        masked_mac: "02:11:22:**:**:**".into(),
+        radios_tried: 1,
+    })));
+    let mut plat = TestPlatform::new(bt_backend);
+    plat.usb_channel_test_delay_ms = 600;
+    let usb_calls = Arc::clone(&plat.usb_channel_test_calls);
+    let saw_cancel = Arc::clone(&plat.usb_channel_test_saw_cancel);
+    let synth_usb = Arc::new(SyntheticUsbTransport::new("0x00000300"));
+    let mut rt = EngineRuntime::start_with_platform(
+        Arc::clone(&synth_usb) as _,
+        EngineConfig::default(),
+        None,
+        Some(Arc::new(MockAudioEndpointController::default())),
+        Arc::new(plat),
+    )?;
+    let handle = rt.handle();
+
+    let started = Instant::now();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle.send(EngineCommand::RunChannelTest {
+        target: ChannelTestTarget::All,
+        reply: Some(tx),
+    })?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.channel_test_busy && usb_calls.load(Ordering::SeqCst) == 1
+    }));
+
+    // Panic Reset must propagate cancel token into run_usb_channel_test and abort mid-flight.
+    handle.query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) })?;
+    let res = rx.blocking_recv()?;
+    let elapsed = started.elapsed();
+    assert!(res.is_err(), "Panic Reset must abort in-flight USB channel test");
+    assert!(
+        saw_cancel.load(Ordering::Acquire),
+        "run_usb_channel_test must observe cancel flag set mid-flight"
+    );
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "USB channel test should abort promptly instead of waiting full 600 ms (elapsed {elapsed:?})"
+    );
+    assert!(wait_for_snapshot(
+        &handle,
+        Duration::from_secs(2),
+        |s| !s.channel_test_busy
+    ));
+    rt.stop();
+    Ok(())
+}
+
+#[test]
+fn import_config_backup_syncs_and_rolls_back_haptic_lpf_override() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mock = Arc::new(MockTransport::new(ConnectionMode::Usb));
+    let mut rt = EngineRuntime::start(
+        Arc::clone(&mock) as _,
+        EngineConfig {
+            data_dir: Some(tmp.path().to_path_buf()),
+            ..EngineConfig::default()
+        },
+        None,
+        Some(Arc::new(MockAudioEndpointController::default())),
+    )?;
+    let handle = rt.handle();
+
+    // Activate hardware haptic_lpf override = true.
+    handle.set_haptic_lpf(true)?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |sn| {
+        sn.haptic_lpf && sn.settings.haptic_lpf
+    }));
+    let on_rep = mock.sent_reports().last().cloned().ok_or("missing LPF ON report")?;
+    assert_eq!(on_rep.command.haptic_lpf, Some(true));
+    assert_eq!(on_rep.raw_bytes[40], 1);
+
+    // Seed a custom disk profile so Merge mode can deterministically fail on case-collision AFTER
+    // apply_res mutates settings & arbiter, exercising the rollback path.
+    let mut custom: ProfileConfig = handle
+        .snapshot()
+        .profiles
+        .iter()
+        .find(|p| p.id == "default")
+        .cloned()
+        .ok_or("missing default profile")?;
+    custom.id = "CustomLpfCase".into();
+    custom.name = "Custom LPF Case".into();
+    handle.request(|reply| EngineCommand::SaveProfile {
+        profile: Box::new(custom.clone()),
+        reply: Some(reply),
+    })?;
+
+    let exported = handle.request(|reply| EngineCommand::ExportConfigBackup { reply })?;
+    let mut backup_lpf_false: serde_json::Value = serde_json::from_str(&exported)?;
+    backup_lpf_false["settings"]["haptic_lpf"] = serde_json::Value::Bool(false);
+
+    // 1. Rollback branch: Merge backup with haptic_lpf: false + colliding profile casing fails
+    //    inside apply_backup_profiles -> rollback MUST restore active haptic_lpf == true!
+    let mut rollback_backup = backup_lpf_false.clone();
+    let mut colliding = custom;
+    colliding.id = "customlpfcase".into();
+    rollback_backup["profiles"] = serde_json::json!([serde_json::to_value(&colliding)?]);
+    let rollback_json = serde_json::to_string(&rollback_backup)?;
+    let rb_res = handle.request(|reply| EngineCommand::ImportConfigBackup {
+        json: rollback_json,
+        mode: BackupImportMode::Merge,
+        reply,
+    });
+    assert!(rb_res.is_err(), "colliding Merge import must fail and roll back");
+    let snap_after_rb = handle.snapshot();
+    assert!(snap_after_rb.haptic_lpf, "rollback must restore arbiter haptic_lpf=true");
+    assert!(snap_after_rb.settings.haptic_lpf);
+    let rb_rep = mock.sent_reports().last().cloned().ok_or("missing post-rollback report")?;
+    assert_eq!(rb_rep.command.haptic_lpf, Some(true));
+    assert_eq!(rb_rep.raw_bytes[40], 1);
+
+    // 2. Valid import with haptic_lpf: false MUST clear active true override on snapshot & wire!
+    let lpf_false_json = serde_json::to_string(&backup_lpf_false)?;
+    handle.request(|reply| EngineCommand::ImportConfigBackup {
+        json: lpf_false_json,
+        mode: BackupImportMode::Replace,
+        reply,
+    })?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |sn| {
+        !sn.haptic_lpf && !sn.settings.haptic_lpf
+    }));
+    let off_rep = mock.sent_reports().last().cloned().ok_or("missing post-import LPF OFF report")?;
+    assert_eq!(off_rep.command.haptic_lpf, Some(false));
+    assert_ne!(off_rep.raw_bytes[2] & valid_flag1::HAPTIC_LPF, 0);
+    assert_eq!(off_rep.raw_bytes[40], 0);
+
+    // 3. Reverse direction: importing backup with haptic_lpf: true re-enables override on wire!
+    let mut backup_lpf_true = backup_lpf_false;
+    backup_lpf_true["settings"]["haptic_lpf"] = serde_json::Value::Bool(true);
+    let lpf_true_json = serde_json::to_string(&backup_lpf_true)?;
+    handle.request(|reply| EngineCommand::ImportConfigBackup {
+        json: lpf_true_json,
+        mode: BackupImportMode::Replace,
+        reply,
+    })?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |sn| {
+        sn.haptic_lpf && sn.settings.haptic_lpf
+    }));
+    let re_on_rep = mock.sent_reports().last().cloned().ok_or("missing post-import LPF ON report")?;
+    assert_eq!(re_on_rep.command.haptic_lpf, Some(true));
+    assert_eq!(re_on_rep.raw_bytes[40], 1);
+
+    rt.stop();
+    Ok(())
+}
+
+#[test]
+fn deck_cycle_preset_resolves_trigger_presets_profiles_and_easy_presets() -> TestResult {
+    let mock = Arc::new(MockTransport::new(ConnectionMode::Usb));
+    let mut rt = EngineRuntime::start(
+        Arc::clone(&mock) as _,
+        EngineConfig::default(),
+        None,
+        Some(Arc::new(MockAudioEndpointController::default())),
+    )?;
+    let handle = rt.handle();
+
+    let mut custom: ProfileConfig = handle
+        .snapshot()
+        .profiles
+        .iter()
+        .find(|p| p.id == "default")
+        .cloned()
+        .ok_or("missing default profile")?;
+    custom.id = "deck_cycle_test".into();
+    custom.name = "Deck Cycle Test".into();
+    custom.deck_overrides = Some(DeckOverrides {
+        edge_left_paddle: DeckAction::CycleTriggerPreset {
+            presets: vec![
+                "heavy_rifle".into(),
+                "bow_draw".into(),
+                "off".into(),
+                "fps_shooter".into(),
+                "fps".into(),
+                "nonexistent_preset".into(),
+            ],
+        },
+        ..DeckOverrides::default()
+    });
+    handle.request(|reply| EngineCommand::SaveProfile {
+        profile: Box::new(custom),
+        reply: Some(reply),
+    })?;
+    handle.request(|reply| EngineCommand::SelectProfile {
+        profile_id: "deck_cycle_test".into(),
+        reply: Some(reply),
+    })?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.selected_profile_id == "deck_cycle_test"
+    }));
+
+    let tap_left_paddle = |h: &EngineHandle| -> Result<(), Box<dyn Error>> {
+        h.send(EngineCommand::SimulateMockInput {
+            patch: SimulatedInputPatch {
+                buttons_2: Some(0x40),
+                ..Default::default()
+            },
+        })?;
+        assert!(wait_for_snapshot(h, Duration::from_secs(2), |s| {
+            (s.input.buttons_2 & 0x40) != 0
+        }));
+        h.send(EngineCommand::SimulateMockInput {
+            patch: SimulatedInputPatch {
+                buttons_2: Some(0x00),
+                ..Default::default()
+            },
+        })?;
+        assert!(wait_for_snapshot(h, Duration::from_secs(2), |s| {
+            (s.input.buttons_2 & 0x40) == 0
+        }));
+        Ok(())
+    };
+
+    // 1. Official trigger preset fallback: "heavy_rifle" -> Weapon(pos=3, end=6, strength=8).
+    tap_left_paddle(&handle)?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.active_label == "deck:heavy_rifle"
+            && s.left_trigger.mode == TriggerMode::Weapon
+            && s.right_trigger.mode == TriggerMode::Weapon
+            && s.right_trigger.strength == 8
+    }));
+
+    // 2. Unofficial trigger preset fallback: "bow_draw" -> Bow(pos=1, end=7, strength=6, snap_force=7).
+    tap_left_paddle(&handle)?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.active_label == "deck:bow_draw"
+            && s.left_trigger.mode == TriggerMode::Bow
+            && s.right_trigger.mode == TriggerMode::Bow
+            && s.right_trigger.snap_force == 7
+    }));
+
+    // 3. Trigger preset fallback: "off" -> Off on both L2 and R2.
+    tap_left_paddle(&handle)?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.active_label == "deck:off"
+            && s.left_trigger.mode == TriggerMode::Off
+            && s.right_trigger.mode == TriggerMode::Off
+    }));
+
+    // 4. Profile resolution still works: "fps_shooter".
+    tap_left_paddle(&handle)?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.active_label == "deck:fps_shooter"
+    }));
+
+    // 5. EasyPresetId resolution still works: "fps".
+    tap_left_paddle(&handle)?;
+    assert!(wait_for_snapshot(&handle, Duration::from_secs(2), |s| {
+        s.easy_mode.preset == EasyPresetId::Fps
+    }));
+
+    // 6. Unknown preset name cleanly no-ops without error.
+    tap_left_paddle(&handle)?;
+    let final_snap = handle.snapshot();
+    assert_eq!(final_snap.easy_mode.preset, EasyPresetId::Fps);
+    assert!(final_snap.last_error.is_none());
+
+    rt.stop();
     Ok(())
 }

@@ -5,7 +5,6 @@
 //! `running = false` cleanup (`BUG-008`), clean Auto USB vs BT routing, pause/yield USB stream
 //! release, silent-loopback Rumble-to-VCM synthesis, and interruptible stop (`CONCURRENCY-004`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -183,7 +182,6 @@ impl TickSnapshot {
 pub struct LiveHapticsWorker {
     shared: Arc<Mutex<SharedState>>,
     burst_slot: Arc<VcmBurstSlot>,
-    paused_flag: Arc<AtomicBool>,
     stop_signal: WorkerStopSignal,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -202,7 +200,6 @@ impl LiveHapticsWorker {
                 denied_pids: DeniedPidCache::default(),
             })),
             burst_slot: Arc::new(VcmBurstSlot::new()),
-            paused_flag: Arc::new(AtomicBool::new(false)),
             stop_signal: WorkerStopSignal::new(),
             handle: Mutex::new(None),
         })
@@ -213,10 +210,7 @@ impl LiveHapticsWorker {
     ///
     /// Suppressed while the worker is paused/yielding. Empty inputs are ignored.
     pub fn push_vcm_burst(&self, stereo_48k: Vec<(f32, f32)>) {
-        if self.paused_flag.load(Ordering::Acquire) {
-            return;
-        }
-        self.burst_slot.push(stereo_48k);
+        let _ = self.burst_slot.push(stereo_48k);
     }
 
     /// Immediately clear any pending or currently playing VCM mix-in burst (for Panic Reset / Yield).
@@ -244,11 +238,8 @@ impl LiveHapticsWorker {
     }
 
     pub fn set_paused(&self, paused: bool, reason: impl Into<String>) {
-        self.paused_flag.store(paused, Ordering::Release);
-        if paused {
-            self.burst_slot.clear();
-        }
         let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        self.burst_slot.set_paused(paused);
         g.status.paused = paused;
         g.status.pause_reason = if paused { reason.into() } else { String::new() };
         if paused {
@@ -327,6 +318,7 @@ impl LiveHapticsWorker {
             let _ = prev.join();
         }
         self.stop_signal.reset();
+        self.burst_slot.clear();
 
         let init_cfg = {
             let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());

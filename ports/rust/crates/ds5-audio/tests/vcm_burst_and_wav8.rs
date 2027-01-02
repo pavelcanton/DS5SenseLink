@@ -20,7 +20,8 @@ use ds5_audio::{
     AudioError, ChannelTestTarget, MAX_BT_0X32_BURST_PACKETS, MAX_VCM_BURST_FRAMES,
     encode_stereo_48k_to_bt_0x32_packets, encode_stereo_48k_to_bt_tlv_chunks,
     play_usb_vcm_burst_stereo_48k, render_channel_test_bt_0x32_packets,
-    render_channel_test_bt_tlv_chunks, write_usb_vcm_burst_stereo_48k,
+    render_channel_test_bt_tlv_chunks, run_channel_test_cancellable,
+    write_channel_test_waveform_cancellable, write_usb_vcm_burst_stereo_48k,
 };
 use ds5_protocol::constants::{BT_CRC_SEED_OUTPUT, BT_TLV_SIZED_FLAG, BtTlvTag};
 use ds5_protocol::crc32::verify_bt_frame_crc32;
@@ -569,6 +570,125 @@ fn live_worker_vcm_burst_mixin_and_tail_flush_on_bt_0x32() -> TestResult {
         seen_after.store(cur, Ordering::Release);
         cur >= prev_count + 2
     }));
+
+    worker.stop();
+    Ok(())
+}
+
+#[test]
+fn channel_test_waveform_and_runner_honor_cancellation() -> TestResult {
+    // 1. Pre-cancelled waveform writer emits zero frames.
+    let pre_cancelled = AtomicBool::new(true);
+    let (mut pre_sink, pre_rec) = RecordingUsbSink::new();
+    write_channel_test_waveform_cancellable(
+        &mut pre_sink,
+        ChannelTestTarget::All,
+        350,
+        Some(&pre_cancelled),
+    )?;
+    assert!(pre_rec.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+
+    // 2. Mid-flight cancellation after 1 chunk (480 frames) aborts immediately without drain.
+    let mid_cancel = Arc::new(AtomicBool::new(false));
+    let (mut mid_sink, mid_rec) = RecordingUsbSink::new();
+    mid_sink.cancel_after_chunks = Some((1, Arc::clone(&mid_cancel)));
+    write_channel_test_waveform_cancellable(
+        &mut mid_sink,
+        ChannelTestTarget::HapticLeft,
+        350,
+        Some(&mid_cancel),
+    )?;
+    assert_eq!(
+        mid_rec.lock().unwrap_or_else(|p| p.into_inner()).len(),
+        480 * 4
+    );
+
+    // 3. Uncancelled 50 ms HapticLeft writes 2,400 tone frames + 960 silent drain frames on ch3 only.
+    let (mut full_sink, full_rec) = RecordingUsbSink::new();
+    write_channel_test_waveform_cancellable(
+        &mut full_sink,
+        ChannelTestTarget::HapticLeft,
+        50,
+        None,
+    )?;
+    let pcm = full_rec.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert_eq!(pcm.len(), (2_400 + 960) * 4);
+    let mut max_ch3 = 0i32;
+    for frame in pcm.as_chunks::<4>().0 {
+        assert_eq!(frame[0], 0);
+        assert_eq!(frame[1], 0);
+        assert_eq!(frame[3], 0);
+        max_ch3 = max_ch3.max(i32::from(frame[2]).abs());
+    }
+    assert!(max_ch3 > 5_000, "expected audible HapticLeft sine peak");
+    assert!(pcm[2_400 * 4..].iter().all(|&s| s == 0));
+
+    // 4. Pre-cancelled public run_channel_test_cancellable returns Ok(()) without opening WASAPI.
+    run_channel_test_cancellable(ChannelTestTarget::All, 350, None, Some(&pre_cancelled))?;
+    Ok(())
+}
+
+#[test]
+fn live_worker_clears_prestart_burst_and_suppresses_concurrent_pause_race() -> TestResult {
+    let worker = LiveHapticsWorker::new(HapticsConfig {
+        audio_to_haptics_enabled: false,
+        ..Default::default()
+    })?;
+    let silent = Arc::new(AtomicBool::new(true));
+    let usb_rec = Arc::new(Mutex::new(Vec::<i16>::new()));
+
+    // 1. A burst pushed before start_with_factory MUST be cleared on start (never played!).
+    worker.push_vcm_burst(vec![(0.9, -0.9); 960]);
+    worker.start_with_factory(
+        LiveSinkMode::Usb4Ch,
+        None,
+        None,
+        Box::new(BurstTestFactory {
+            silent: Arc::clone(&silent),
+            constant_level: 0.0,
+            usb_rec: Some(Arc::clone(&usb_rec)),
+        }),
+    )?;
+    assert!(wait_until(Duration::from_millis(250), || {
+        worker.status().running
+    }));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        usb_rec.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+        "pre-start burst must be cleared by start_with_factory"
+    );
+
+    // 2. Concurrent push_vcm_burst vs set_paused(true) must never replay a suppressed burst on unpause.
+    let worker = Arc::new(worker);
+    for iter in 0..12 {
+        let stop_push = Arc::new(AtomicBool::new(false));
+        let w_push = Arc::clone(&worker);
+        let stop_clone = Arc::clone(&stop_push);
+        let pusher = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                w_push.push_vcm_burst(vec![(0.85, -0.85); 480]);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(3));
+        worker.set_paused(true, "yield");
+        std::thread::sleep(Duration::from_millis(4));
+        stop_push.store(true, Ordering::Release);
+        let _ = pusher.join();
+
+        assert!(wait_until(Duration::from_millis(250), || {
+            let st = worker.status();
+            st.paused && st.vcm_peak == 0.0
+        }));
+        usb_rec.lock().unwrap_or_else(|p| p.into_inner()).clear();
+
+        worker.set_paused(false, "");
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            usb_rec.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+            "iteration {iter}: suppressed burst replayed after unpause"
+        );
+    }
 
     worker.stop();
     Ok(())

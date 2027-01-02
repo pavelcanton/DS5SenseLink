@@ -4,7 +4,7 @@
 //! `BUG-007`, `HW-005`, `PROTO-007`, `PERF-006`, `TEST-001`, `TEST-009`).
 
 use std::any::Any;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -16,7 +16,6 @@ use crate::dsp_haptics::BT_HAPTICS_TLV_BYTES;
 use crate::error::AudioError;
 use crate::resampler::{FixedStereoRing, StereoLinearResampler, downmix_frame_to_stereo};
 use crate::session_probe::ProcessLoopbackMode;
-use crate::wasapi_win32::ChannelTestTarget;
 
 pub const MIN_PPL_WINDOWS_BUILD: u32 = 20_348;
 const MAX_PACKETS_PER_READ: usize = 32;
@@ -402,78 +401,6 @@ pub fn validate_capture_target_preconditions(
     }
 }
 
-/// Generates a click-free raised-cosine (Hann) faded test sine wave into `sink` followed by a
-/// 20 ms silent buffer drain so the endpoint finishes playback cleanly before stop (`BUG-007`).
-pub fn write_channel_test_waveform(
-    sink: &mut dyn UsbRenderSink,
-    target: ChannelTestTarget,
-    duration_ms: u32,
-) -> Result<(), AudioError> {
-    let dur_ms = duration_ms.clamp(50, 3_000);
-    let total_frames = (u64::from(USB_AUDIO_SAMPLE_RATE) * u64::from(dur_ms) / 1000) as usize;
-    let fade_frames = (total_frames / 4).clamp(1, 480);
-    let freq_hz: f32 = match target {
-        ChannelTestTarget::FrontLeft | ChannelTestTarget::FrontRight => 440.0,
-        ChannelTestTarget::HapticLeft | ChannelTestTarget::HapticRight => 85.0,
-        ChannelTestTarget::All => 110.0,
-    };
-    let amp = 0.35_f32 * 32_767.0_f32;
-    let mut chunk = [0i16; 480 * 4];
-    let mut phase = 0.0_f32;
-    let inc = TAU * freq_hz / (USB_AUDIO_SAMPLE_RATE as f32);
-    let mut written = 0usize;
-
-    while written < total_frames {
-        let n = (total_frames - written).min(480);
-        for i in 0..n {
-            let global_idx = written + i;
-            let env = if global_idx < fade_frames {
-                0.5 * (1.0 - (PI * (global_idx as f32) / (fade_frames as f32)).cos())
-            } else if global_idx >= total_frames.saturating_sub(fade_frames) {
-                let rem = total_frames.saturating_sub(1).saturating_sub(global_idx);
-                0.5 * (1.0 - (PI * (rem as f32) / (fade_frames as f32)).cos())
-            } else {
-                1.0
-            };
-            let s = (phase.sin() * amp * env).round().clamp(-32_768.0, 32_767.0) as i16;
-            phase = (phase + inc) % TAU;
-            let base = i * 4;
-            chunk[base] = matches!(
-                target,
-                ChannelTestTarget::FrontLeft | ChannelTestTarget::All
-            )
-            .then_some(s)
-            .unwrap_or(0);
-            chunk[base + 1] = matches!(
-                target,
-                ChannelTestTarget::FrontRight | ChannelTestTarget::All
-            )
-            .then_some(s)
-            .unwrap_or(0);
-            chunk[base + 2] = matches!(
-                target,
-                ChannelTestTarget::HapticLeft | ChannelTestTarget::All
-            )
-            .then_some(s)
-            .unwrap_or(0);
-            chunk[base + 3] = matches!(
-                target,
-                ChannelTestTarget::HapticRight | ChannelTestTarget::All
-            )
-            .then_some(s)
-            .unwrap_or(0);
-        }
-        sink.write_4ch_pcm16(&chunk[..n * 4])?;
-        written += n;
-    }
-
-    // Drain trailing 20 ms shared-mode ring buffer with silence before Stop() runs on drop.
-    let drain_silence = [0i16; 480 * 4];
-    sink.write_4ch_pcm16(&drain_silence)?;
-    sink.write_4ch_pcm16(&drain_silence)?;
-    Ok(())
-}
-
 /// Interruptible worker stop signal backed by an `AtomicBool` and (on Windows) a manual-reset
 /// kernel `HANDLE` event so both `ActivateAudioInterfaceAsync` and retry sleeps wake in `< 1 ms`
 /// (`CONCURRENCY-004`).
@@ -707,17 +634,6 @@ pub(crate) fn with_dualsense_render_mta<T>(
     }
 }
 
-/// Run a short safe Hann-faded sine-wave channel test on the DualSense 4-channel (`0x0033`) WASAPI endpoint.
-pub fn run_channel_test(
-    target: ChannelTestTarget,
-    duration_ms: u32,
-    device_id: Option<&str>,
-) -> Result<(), AudioError> {
-    with_dualsense_render_mta(device_id, |sink| {
-        write_channel_test_waveform(sink, target, duration_ms)
-    })
-}
-
 #[cfg(windows)]
 pub use win32_streams::parse_raw_wave_format;
 #[cfg(windows)]
@@ -785,8 +701,7 @@ mod win32_streams {
         validate_capture_target_preconditions,
     };
     use crate::wasapi_win32::{
-        ChannelTestTarget, enumerate_wasapi_render_endpoints, is_dualsense_mmdevice,
-        read_mmdevice_id,
+        enumerate_wasapi_render_endpoints, is_dualsense_mmdevice, read_mmdevice_id,
     };
 
     const DUALSENSE_4CH_MASK: u32 = 0x0033;
@@ -1951,11 +1866,7 @@ mod win32_streams {
             let _ = open_dualsense_render_mta_win32(Some("invalid-endpoint-id"));
         })
         .join();
-        let _ = crate::wasapi_streams::run_channel_test(
-            ChannelTestTarget::FrontLeft,
-            50,
-            Some("invalid-endpoint-id"),
-        );
+        let _ = with_dualsense_render_mta_win32(Some("invalid-endpoint-id"), |_| Ok(()));
         Ok(())
     }
 }

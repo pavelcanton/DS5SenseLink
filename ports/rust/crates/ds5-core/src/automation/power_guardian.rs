@@ -106,11 +106,12 @@ impl PowerGuardian {
         bt_auto_off_minutes: u16,
     ) {
         let dim = idle_dim_s.max(10);
+        let threshold_changed = self.bt_auto_off_minutes != bt_auto_off_minutes;
         self.enabled = enabled;
         self.idle_dim_s = f64::from(dim);
         self.idle_disarm_s = f64::from(idle_disarm_s.max(dim.saturating_add(10)));
         self.bt_auto_off_minutes = bt_auto_off_minutes;
-        if bt_auto_off_minutes == 0 {
+        if !enabled || threshold_changed || bt_auto_off_minutes == 0 {
             self.bt_auto_off_triggered = false;
         }
     }
@@ -231,5 +232,29 @@ mod tests {
         assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, false, 130.0));
         assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 189.0));
         assert!(pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 190.0));
+    }
+
+    #[test]
+    fn set_config_resets_bt_auto_off_latch_on_disable_or_threshold_change() {
+        let mut pg = PowerGuardian::new(true, 60, 120, 0.0);
+        pg.set_config(true, 60, 120, 1);
+        assert!(pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 60.0));
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 61.0));
+
+        // Unrelated dim/disarm change while enabled with identical threshold preserves latch.
+        pg.set_config(true, 90, 180, 1);
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 62.0));
+
+        // Changing bt_auto_off_minutes (1 -> 2) clears latch so new threshold triggers cleanly.
+        pg.set_config(true, 90, 180, 2);
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 119.0));
+        assert!(pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 120.0));
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 121.0));
+
+        // Disabling PowerGuardian clears latch even when bt_auto_off_minutes stays unchanged.
+        pg.set_config(false, 90, 180, 2);
+        assert!(!pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 122.0));
+        pg.set_config(true, 90, 180, 2);
+        assert!(pg.take_bt_auto_off_trigger(ConnectionMode::Bluetooth, true, 123.0));
     }
 }

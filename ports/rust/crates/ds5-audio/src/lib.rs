@@ -17,8 +17,9 @@ pub use burst::{
     BT_0X32_PACKET_CADENCE, DEFAULT_CHANNEL_TEST_DURATION_MS, MAX_BT_0X32_BURST_PACKETS,
     MAX_VCM_BURST_FRAMES, encode_stereo_48k_to_bt_0x32_packets, encode_stereo_48k_to_bt_tlv_chunks,
     play_usb_vcm_burst_stereo_48k, play_usb_vcm_burst_stereo_48k_on_device,
-    render_channel_test_bt_0x32_packets, render_channel_test_bt_tlv_chunks,
-    write_usb_vcm_burst_stereo_48k,
+    render_channel_test_bt_0x32_packets, render_channel_test_bt_tlv_chunks, run_channel_test,
+    run_channel_test_cancellable, write_channel_test_waveform,
+    write_channel_test_waveform_cancellable, write_usb_vcm_burst_stereo_48k,
 };
 pub use dsp_haptics::{
     AudioToHapticsProcessor, HapticsConfig, HapticsMode, RumbleToVcmSynthesizer,
@@ -33,7 +34,7 @@ pub use resampler::StereoLinearResampler;
 pub use session_probe::{
     ActiveAudioSession, DeniedPidCache, ProcessLoopbackMode, list_active_audio_sessions,
 };
-pub use wasapi_streams::{DefaultAudioDeviceWatcher, WasapiCaptureTarget, run_channel_test};
+pub use wasapi_streams::{DefaultAudioDeviceWatcher, WasapiCaptureTarget};
 pub use wasapi_win32::{
     AudioEndpointController, ChannelTestTarget, MockAudioEndpointController,
     WasapiEndpointDescriptor, Win32AudioEndpointController, enumerate_wasapi_render_endpoints,

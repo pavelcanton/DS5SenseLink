@@ -188,10 +188,11 @@ fn execute_channel_test(job: &ChannelTestLaunch) -> (String, Result<String, Core
         return (msg, Err(CoreError::Transport(TransportError::NotConnected)));
     }
 
-    match job
-        .platform
-        .run_usb_channel_test(job.target, DEFAULT_CHANNEL_TEST_DURATION_MS)
-    {
+    match job.platform.run_usb_channel_test(
+        job.target,
+        DEFAULT_CHANNEL_TEST_DURATION_MS,
+        &job.cancel,
+    ) {
         Ok(()) => {
             if job.cancel.load(Ordering::Acquire) {
                 let msg = format!("Channel test ({label}) aborted");

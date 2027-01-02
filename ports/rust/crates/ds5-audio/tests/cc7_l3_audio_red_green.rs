@@ -30,7 +30,6 @@ use ds5_audio::wasapi_streams::{
     CaptureClientBackend, CaptureSampleFormat, DualSenseRenderOpenBackend, EventRenderEngine,
     MIN_PPL_WINDOWS_BUILD, PacketCaptureEngine, RenderClientBackend, WasapiCaptureTarget,
     WorkerStopSignal, open_dualsense_render_with_backend, validate_capture_target_preconditions,
-    write_channel_test_waveform,
 };
 use ds5_audio::wasapi_win32::{
     AudioEndpointController, ChannelTestTarget, EndpointDiscoveryBackend,
@@ -39,7 +38,7 @@ use ds5_audio::wasapi_win32::{
     unmute_and_set_dualsense_volume_with_backend,
 };
 use ds5_audio::wav_guard::{MAX_WAV_BYTES, decode_wav_to_48k_stereo, validate_wav_container};
-use ds5_audio::AudioError;
+use ds5_audio::{AudioError, write_channel_test_waveform};
 
 type TestResult = Result<(), Box<dyn Error>>;
 

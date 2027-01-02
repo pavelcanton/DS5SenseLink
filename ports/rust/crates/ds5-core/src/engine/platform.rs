@@ -50,13 +50,14 @@ pub trait EnginePlatform: Send + Sync {
         Arc::new(Win32BtDisconnectBackend::new())
     }
 
-    /// Executes a 4-channel USB WASAPI channel test off-tick (defaults to `ds5_audio::run_channel_test`).
+    /// Executes a 4-channel USB WASAPI channel test off-tick (defaults to `ds5_audio::run_channel_test_cancellable`).
     fn run_usb_channel_test(
         &self,
         target: ChannelTestTarget,
         duration_ms: u32,
+        cancel: &AtomicBool,
     ) -> Result<(), AudioError> {
-        ds5_audio::run_channel_test(target, duration_ms, None)
+        ds5_audio::run_channel_test_cancellable(target, duration_ms, None, Some(cancel))
     }
 
     /// Plays a bounded stereo 48 kHz VCM burst into the DualSense USB 4-channel WASAPI render sink.

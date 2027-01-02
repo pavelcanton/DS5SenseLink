@@ -15,7 +15,7 @@ use ds5_audio::{
 };
 use ds5_protocol::hardware::PlayerLedLayout;
 use ds5_protocol::reports::{InputState, OutputCommand};
-use ds5_protocol::triggers::{TriggerEffect, TriggerSide};
+use ds5_protocol::triggers::{TriggerEffect, TriggerSide, trigger_preset};
 use ds5_safety::pii::scrub_pii;
 use ds5_telemetry::{ImuFilterConfig, TelemetryFrame};
 use ds5_transport::ConnectionMode;
@@ -1074,10 +1074,15 @@ impl CoreAutomationState {
         };
 
         let mut live_haptics = backup.settings.haptics.clone();
+        let lpf_changed = prev_settings.haptic_lpf != backup.settings.haptic_lpf;
         let apply_res = (|| -> Result<(), CoreError> {
             self.pending_easy_output = None;
             self.settings = backup.settings;
             self.sync_runtime_subsystems();
+            if lpf_changed {
+                self.arbiter
+                    .set_haptic_lpf_override(Some(self.settings.haptic_lpf));
+            }
             self.persist_settings_checked(true)?;
 
             self.auto_chains.replace_all(merged_chains)?;
@@ -1098,6 +1103,10 @@ impl CoreAutomationState {
             self.settings_locked_on_load = prev_locked;
             self.settings = prev_settings;
             self.sync_runtime_subsystems();
+            if lpf_changed {
+                self.arbiter
+                    .set_haptic_lpf_override(Some(self.settings.haptic_lpf));
+            }
             let settings_ok = self.persist_settings_checked(true).is_ok();
             let chains_ok = self.auto_chains.replace_all(prev_chains).is_ok();
             let profiles_ok = restore_profiles_verbatim(&mut self.profiles, &prev_raw_profiles);
@@ -1616,6 +1625,20 @@ impl CoreAutomationState {
                         } else if let Ok(prof) = self.profiles.get(&preset_id).cloned()
                             && let Ok(cmd) = prof.to_output_command()
                         {
+                            let _ = self.arbiter.set_layer(
+                                PrioritySource::ManualLab,
+                                cmd,
+                                &format!("deck:{preset_id}"),
+                                None,
+                                false,
+                                now_s,
+                            );
+                        } else if let Some(eff) = trigger_preset(&preset_id) {
+                            let mut cmd = OutputCommand::new();
+                            cmd.allow_unofficial_triggers = eff.mode.is_unofficial();
+                            cmd.preserve_audio_haptics = Some(true);
+                            cmd.left_trigger = Some(eff.clone());
+                            cmd.right_trigger = Some(eff);
                             let _ = self.arbiter.set_layer(
                                 PrioritySource::ManualLab,
                                 cmd,
