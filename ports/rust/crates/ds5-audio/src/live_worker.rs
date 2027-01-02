@@ -5,12 +5,16 @@
 //! `running = false` cleanup (`BUG-008`), clean Auto USB vs BT routing, pause/yield USB stream
 //! release, silent-loopback Rumble-to-VCM synthesis, and interruptible stop (`CONCURRENCY-004`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ds5_protocol::constants::USB_AUDIO_SAMPLE_RATE;
 use ds5_safety::pii::sanitize_audio_error;
 use serde::{Deserialize, Serialize};
+
+use crate::burst::{RtBurstPlayer, VcmBurstSlot};
 
 use crate::dsp_haptics::{
     AudioToHapticsProcessor, BT_HAPTICS_CHUNK_FRAMES, HapticsConfig, RumbleToVcmSynthesizer,
@@ -178,6 +182,8 @@ impl TickSnapshot {
 
 pub struct LiveHapticsWorker {
     shared: Arc<Mutex<SharedState>>,
+    burst_slot: Arc<VcmBurstSlot>,
+    paused_flag: Arc<AtomicBool>,
     stop_signal: WorkerStopSignal,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -195,9 +201,27 @@ impl LiveHapticsWorker {
                 status: LiveHapticsStatus::default(),
                 denied_pids: DeniedPidCache::default(),
             })),
+            burst_slot: Arc::new(VcmBurstSlot::new()),
+            paused_flag: Arc::new(AtomicBool::new(false)),
             stop_signal: WorkerStopSignal::new(),
             handle: Mutex::new(None),
         })
+    }
+
+    /// Enqueue a bounded (`<= 48,000` frames = 1 s) 48 kHz stereo VCM burst into the single-slot
+    /// replace-latest mix-in buffer consumed non-blockingly by the active RT haptics thread.
+    ///
+    /// Suppressed while the worker is paused/yielding. Empty inputs are ignored.
+    pub fn push_vcm_burst(&self, stereo_48k: Vec<(f32, f32)>) {
+        if self.paused_flag.load(Ordering::Acquire) {
+            return;
+        }
+        self.burst_slot.push(stereo_48k);
+    }
+
+    /// Immediately clear any pending or currently playing VCM mix-in burst (for Panic Reset / Yield).
+    pub fn clear_vcm_burst(&self) {
+        self.burst_slot.clear();
     }
 
     pub fn update_config(&self, config: HapticsConfig) -> Result<(), AudioError> {
@@ -220,6 +244,10 @@ impl LiveHapticsWorker {
     }
 
     pub fn set_paused(&self, paused: bool, reason: impl Into<String>) {
+        self.paused_flag.store(paused, Ordering::Release);
+        if paused {
+            self.burst_slot.clear();
+        }
         let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         g.status.paused = paused;
         g.status.pause_reason = if paused { reason.into() } else { String::new() };
@@ -304,7 +332,7 @@ impl LiveHapticsWorker {
             let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             g.config.clone()
         };
-        let mut loop_ctx = RtLoopState::new(init_cfg)?;
+        let mut loop_ctx = RtLoopState::new(init_cfg, Arc::clone(&self.burst_slot))?;
 
         {
             let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -553,6 +581,7 @@ impl LiveHapticsWorker {
     }
 
     pub fn stop(&self) {
+        self.burst_slot.clear();
         let mut handle_slot = self.handle.lock().unwrap_or_else(|p| p.into_inner());
         self.stop_signal.signal();
         if let Some(h) = handle_slot.take() {
@@ -632,6 +661,8 @@ struct RtLoopState {
     proc: AudioToHapticsProcessor,
     rumble_synth: RumbleToVcmSynthesizer,
     fft: SpectrumAnalyzer16,
+    burst_slot: Arc<VcmBurstSlot>,
+    burst_player: RtBurstPlayer,
     in_l: [f32; 512],
     in_r: [f32; 512],
     vcm_l: [f32; 512],
@@ -653,7 +684,7 @@ struct StepOutcome {
 }
 
 impl RtLoopState {
-    fn new(cfg: HapticsConfig) -> Result<Self, AudioError> {
+    fn new(cfg: HapticsConfig, burst_slot: Arc<VcmBurstSlot>) -> Result<Self, AudioError> {
         let sr = cfg.sample_rate;
         let proc = AudioToHapticsProcessor::new(cfg)?;
         let rumble_synth = RumbleToVcmSynthesizer::new(sr)?;
@@ -661,6 +692,8 @@ impl RtLoopState {
             proc,
             rumble_synth,
             fft: SpectrumAnalyzer16::new(),
+            burst_slot,
+            burst_player: RtBurstPlayer::default(),
             in_l: [0.0; 512],
             in_r: [0.0; 512],
             vcm_l: [0.0; 512],
@@ -689,6 +722,7 @@ impl RtLoopState {
         self.proc.reset();
         self.rumble_synth.reset();
         self.fft.reset();
+        self.burst_player.clear_local();
         self.bt_acc_len = 0;
         self.last_audio_at = None;
         self.silent_polls = 0;
@@ -793,6 +827,46 @@ impl RtLoopState {
         usb_broken
     }
 
+    fn flush_bt_tail(
+        &mut self,
+        bt_sink: &mut Option<Box<dyn BtHapticsSink>>,
+        stop_signal: &WorkerStopSignal,
+        commit: &mut PendingTickCommit,
+    ) {
+        if self.bt_acc_len == 0 {
+            return;
+        }
+        let Some(bt) = bt_sink else {
+            self.bt_acc_len = 0;
+            return;
+        };
+        self.bt_acc_l[self.bt_acc_len..BT_HAPTICS_CHUNK_FRAMES].fill(0.0);
+        self.bt_acc_r[self.bt_acc_len..BT_HAPTICS_CHUNK_FRAMES].fill(0.0);
+        if let Some(prev_tx) = self.last_bt_tx {
+            let elapsed = prev_tx.elapsed();
+            if elapsed < BT_MIN_PACKET_INTERVAL
+                && stop_signal.wait_timeout(BT_MIN_PACKET_INTERVAL - elapsed)
+            {
+                self.bt_acc_len = 0;
+                return;
+            }
+        }
+        if let Ok(tlv) = encode_bt_haptics_tlv(&self.bt_acc_l, &self.bt_acc_r) {
+            self.last_bt_tx = Some(Instant::now());
+            match bt.send_bt_tlv(&tlv) {
+                Ok(()) => {
+                    if commit.new_error.is_none() {
+                        commit.clear_error = true;
+                    }
+                }
+                Err(err) => {
+                    commit.new_error = Some(sanitize_audio_error(&err.to_string()));
+                }
+            }
+        }
+        self.bt_acc_len = 0;
+    }
+
     fn step(
         &mut self,
         tick: &TickSnapshot,
@@ -803,15 +877,23 @@ impl RtLoopState {
         commit: &mut PendingTickCommit,
     ) -> StepOutcome {
         let mut outcome = StepOutcome::default();
+        self.burst_player.poll(&self.burst_slot);
         let rumble_active = tick.rumble_on
             && tick.rumble_gain > 0.0
             && (tick.motors.0 > 0 || tick.motors.1 > 0);
+        let burst_active = self.burst_player.has_remaining();
 
         match capture.read_stereo(&mut self.in_l, &mut self.in_r) {
             Ok(0) => {
-                if rumble_active {
+                if rumble_active || burst_active {
                     let tick_start = Instant::now();
-                    let n = SILENT_RUMBLE_TICK_FRAMES;
+                    let n = if rumble_active {
+                        SILENT_RUMBLE_TICK_FRAMES
+                    } else {
+                        self.burst_player
+                            .remaining()
+                            .min(SILENT_RUMBLE_TICK_FRAMES)
+                    };
                     self.silent_polls = 0;
                     self.in_l[..n].fill(0.0);
                     self.in_r[..n].fill(0.0);
@@ -821,13 +903,18 @@ impl RtLoopState {
                         &mut self.vcm_l[..n],
                         &mut self.vcm_r[..n],
                     );
-                    self.rumble_synth.synthesize_add(
-                        tick.motors.0,
-                        tick.motors.1,
-                        tick.rumble_gain,
-                        &mut self.vcm_l[..n],
-                        &mut self.vcm_r[..n],
-                    );
+                    if rumble_active {
+                        self.rumble_synth.synthesize_add(
+                            tick.motors.0,
+                            tick.motors.1,
+                            tick.rumble_gain,
+                            &mut self.vcm_l[..n],
+                            &mut self.vcm_r[..n],
+                        );
+                    }
+                    let mixed_burst = self
+                        .burst_player
+                        .mix_add_into(&mut self.vcm_l[..n], &mut self.vcm_r[..n]);
                     outcome.usb_broken = self.dispatch_vcm_frames(
                         n,
                         tick,
@@ -836,8 +923,13 @@ impl RtLoopState {
                         stop_signal,
                         commit,
                     );
-                    // Pace synthetic 10 ms tick when backed by non-blocking mock or BT sinks.
-                    let target_cadence = Duration::from_millis(10);
+                    if mixed_burst && !rumble_active && !self.burst_player.has_remaining() {
+                        self.flush_bt_tail(bt_sink, stop_signal, commit);
+                    }
+                    // Pace synthetic tick proportionally when backed by non-blocking mock or BT sinks.
+                    let target_cadence = Duration::from_micros(
+                        ((n as u64) * 1_000_000) / u64::from(USB_AUDIO_SAMPLE_RATE),
+                    );
                     let elapsed = tick_start.elapsed();
                     if elapsed < target_cadence {
                         let _ = stop_signal.wait_timeout(target_cadence - elapsed);
@@ -875,6 +967,9 @@ impl RtLoopState {
                         &mut self.vcm_r[..n],
                     );
                 }
+                let _ = self
+                    .burst_player
+                    .mix_add_into(&mut self.vcm_l[..n], &mut self.vcm_r[..n]);
                 outcome.usb_broken = self.dispatch_vcm_frames(
                     n,
                     tick,

@@ -1,6 +1,7 @@
 //! Zero-alloc Studio Audio-to-Haptics DSP v2, Mic DSP, and Win11 WASAPI RT layer (Layer 1).
 
 pub mod biquad;
+pub mod burst;
 pub mod dsp_haptics;
 pub mod dsp_mic;
 pub mod error;
@@ -12,6 +13,13 @@ pub mod wasapi_streams;
 pub mod wasapi_win32;
 pub mod wav_guard;
 
+pub use burst::{
+    BT_0X32_PACKET_CADENCE, DEFAULT_CHANNEL_TEST_DURATION_MS, MAX_BT_0X32_BURST_PACKETS,
+    MAX_VCM_BURST_FRAMES, encode_stereo_48k_to_bt_0x32_packets, encode_stereo_48k_to_bt_tlv_chunks,
+    play_usb_vcm_burst_stereo_48k, play_usb_vcm_burst_stereo_48k_on_device,
+    render_channel_test_bt_0x32_packets, render_channel_test_bt_tlv_chunks,
+    write_usb_vcm_burst_stereo_48k,
+};
 pub use dsp_haptics::{
     AudioToHapticsProcessor, HapticsConfig, HapticsMode, RumbleToVcmSynthesizer,
 };

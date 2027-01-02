@@ -28,6 +28,7 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_LE: [u8; 16] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WavEncoding {
+    Pcm8,
     Pcm16,
     Pcm24,
     Pcm32,
@@ -79,15 +80,20 @@ fn parse_fmt_chunk(chunk: &[u8]) -> Result<(u16, u16, u32, u16, WavEncoding), Au
                 ));
             }
             let valid_bits = u16::from_le_bytes([chunk[18], chunk[19]]);
-            if valid_bits > bits {
+            if valid_bits == 0 || valid_bits > bits {
                 return Err(AudioError::InvalidConfig(
-                    "WAVEFORMATEXTENSIBLE wValidBitsPerSample exceeds bits_per_sample".into(),
+                    "WAVEFORMATEXTENSIBLE wValidBitsPerSample out of range".into(),
                 ));
             }
             let subformat = &chunk[24..40];
             if subformat == KSDATAFORMAT_SUBTYPE_PCM_LE {
                 false
             } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_LE {
+                if valid_bits != bits {
+                    return Err(AudioError::InvalidConfig(
+                        "WAVEFORMATEXTENSIBLE float wValidBitsPerSample mismatch".into(),
+                    ));
+                }
                 true
             } else {
                 return Err(AudioError::InvalidConfig(
@@ -103,6 +109,7 @@ fn parse_fmt_chunk(chunk: &[u8]) -> Result<(u16, u16, u32, u16, WavEncoding), Au
     };
 
     let encoding = match (is_float, bits) {
+        (false, 8) => WavEncoding::Pcm8,
         (false, 16) => WavEncoding::Pcm16,
         (false, 24) => WavEncoding::Pcm24,
         (false, 32) => WavEncoding::Pcm32,
@@ -243,6 +250,7 @@ pub fn validate_wav_container(
 #[inline]
 fn decode_sample(bytes: &[u8], encoding: WavEncoding) -> f32 {
     let v = match encoding {
+        WavEncoding::Pcm8 => (f32::from(bytes[0]) - 128.0) / 128.0,
         WavEncoding::Pcm16 => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32_768.0,
         WavEncoding::Pcm24 => {
             let signed = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8;

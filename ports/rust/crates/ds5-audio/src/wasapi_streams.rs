@@ -690,23 +690,32 @@ impl DefaultAudioDeviceWatcher {
     }
 }
 
+pub(crate) fn with_dualsense_render_mta<T>(
+    device_id: Option<&str>,
+    f: impl FnOnce(&mut dyn UsbRenderSink) -> Result<T, AudioError>,
+) -> Result<T, AudioError> {
+    #[cfg(windows)]
+    {
+        win32_streams::with_dualsense_render_mta_win32(device_id, f)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device_id, f);
+        Err(AudioError::DeviceUnavailable(
+            "Win32 WASAPI DualSense render unavailable on this platform".into(),
+        ))
+    }
+}
+
 /// Run a short safe Hann-faded sine-wave channel test on the DualSense 4-channel (`0x0033`) WASAPI endpoint.
 pub fn run_channel_test(
     target: ChannelTestTarget,
     duration_ms: u32,
     device_id: Option<&str>,
 ) -> Result<(), AudioError> {
-    #[cfg(windows)]
-    {
-        win32_streams::run_channel_test_win32(target, duration_ms, device_id)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (target, duration_ms, device_id);
-        Err(AudioError::DeviceUnavailable(
-            "Win32 WASAPI channel test unavailable on this platform".into(),
-        ))
-    }
+    with_dualsense_render_mta(device_id, |sink| {
+        write_channel_test_waveform(sink, target, duration_ms)
+    })
 }
 
 #[cfg(windows)]
@@ -773,7 +782,7 @@ mod win32_streams {
         CaptureClientBackend, CaptureSampleFormat, CaptureSource, DefaultAudioDeviceWatcher,
         DualSenseRenderOpenBackend, LiveStreamFactory, PacketCaptureEngine, RenderClientBackend,
         UsbRenderSink, WasapiCaptureTarget, WorkerStopSignal, open_dualsense_render_with_backend,
-        validate_capture_target_preconditions, write_channel_test_waveform,
+        validate_capture_target_preconditions,
     };
     use crate::wasapi_win32::{
         ChannelTestTarget, enumerate_wasapi_render_endpoints, is_dualsense_mmdevice,
@@ -1502,9 +1511,10 @@ mod win32_streams {
         } else {
             let endpoints = enumerate_wasapi_render_endpoints()?;
             endpoints
-                .into_iter()
-                .find(|e| e.is_dualsense)
-                .map(|e| e.id)
+                .iter()
+                .find(|e| e.is_dualsense && e.channels == 4)
+                .or_else(|| endpoints.iter().find(|e| e.is_dualsense))
+                .map(|e| e.id.clone())
                 .ok_or_else(|| {
                     AudioError::DeviceUnavailable(
                         "No DualSense 4-ch USB audio endpoint found".into(),
@@ -1513,9 +1523,15 @@ mod win32_streams {
         };
         let wide = HSTRING::from(target_id);
         // SAFETY: Valid COM call retrieving IMMDevice by endpoint ID string. (WAIVER-003)
-        unsafe { enumerator.GetDevice(&wide) }.map_err(|e| {
+        let device = unsafe { enumerator.GetDevice(&wide) }.map_err(|e| {
             AudioError::DeviceUnavailable(sanitize_audio_error(&format!("GetDevice failed: {e}")))
-        })
+        })?;
+        if !is_dualsense_mmdevice(&device) {
+            return Err(AudioError::InvalidConfig(
+                "Target WASAPI render endpoint is not a Sony DualSense USB audio device".into(),
+            ));
+        }
+        Ok(device)
     }
 
     struct Win32DualSenseRenderOpen<'a> {
@@ -1628,14 +1644,13 @@ mod win32_streams {
         open_dualsense_render_with_backend(&mut opener)
     }
 
-    pub(crate) fn run_channel_test_win32(
-        target: ChannelTestTarget,
-        duration_ms: u32,
+    pub(crate) fn with_dualsense_render_mta_win32<T>(
         device_id: Option<&str>,
-    ) -> Result<(), AudioError> {
+        f: impl FnOnce(&mut dyn UsbRenderSink) -> Result<T, AudioError>,
+    ) -> Result<T, AudioError> {
         let _com = ComMtaGuard::enter()?;
         let mut sink = open_dualsense_render_mta_win32(device_id)?;
-        write_channel_test_waveform(sink.as_mut(), target, duration_ms)
+        f(sink.as_mut())
     }
 
     pub(crate) struct Win32LiveStreamFactory {
