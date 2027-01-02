@@ -4,13 +4,14 @@ on:
   push:
     branches:
       - main
+      - rust-v1
   pull_request:
 
 permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/rust-v1' }}
 
 jobs:
   verify:
@@ -76,6 +77,126 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+  rust-verify:
+    name: Windows Rust Workspace & Zero-PII Release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Set up stable Rust toolchain with clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install stable --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check Rust OBS Overlay JavaScript syntax
+        shell: pwsh
+        run: node --check ports/rust/assets/overlay/overlay.js
+
+      - name: Run cargo clippy
+        shell: pwsh
+        working-directory: ports/rust
+        env:
+          CARGO_BUILD_JOBS: "3"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run cargo test
+        shell: pwsh
+        working-directory: ports/rust
+        env:
+          CARGO_BUILD_JOBS: "3"
+        run: cargo test --workspace --locked -- --test-threads=2
+
+      - name: Zero-PII release build smoke check
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "3"
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ports/rust/build_release.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = Resolve-Path -LiteralPath "ports/rust/target/release/DS5SenseLink.exe"
+          & $exe.Path --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bytes = [System.IO.File]::ReadAllBytes($exe.Path)
+          $latin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+          $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+
+          $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+          $needles = New-Object System.Collections.Generic.List[string]
+          if (-not [string]::IsNullOrWhiteSpace($userHome)) {
+            $trimmed = $userHome.TrimEnd('\', '/')
+            [void]$needles.Add($trimmed)
+            [void]$needles.Add($trimmed.Replace('\', '/'))
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+            [void]$needles.Add("Users\$($env:USERNAME)")
+            [void]$needles.Add("Users/$($env:USERNAME)")
+          }
+
+          $hits = 0
+          foreach ($needle in ($needles | Select-Object -Unique)) {
+            if ($latin1.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $utf16.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              $hits++
+            }
+          }
+          if ($hits -gt 0) {
+            Write-Error "Zero-PII release check failed: runner home path leaked in DS5SenseLink.exe ($hits match(es))"
+            exit 1
+          }
+          Write-Host "Zero-PII release binary check passed: 0 runner home path matches."
+
+  rust-deny:
+    name: Rust Dependency Policy (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Install pinned cargo-deny
+        run: cargo install --locked cargo-deny --version 0.22.3
+
+      - name: Run cargo-deny policy checks
+        working-directory: ports/rust
+        run: cargo deny --locked check licenses bans sources
+
   sast:
     name: Semgrep Security Audit
     runs-on: ubuntu-latest
@@ -99,8 +220,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install semgrep pip-audit
 
-      - name: Run Semgrep SAST
+      - name: Run Semgrep SAST (Python & Workflows)
         run: semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts dualsense_bridge.spec .github
+
+      - name: Run Semgrep SAST (Rust Invariants & Overlay)
+        run: semgrep --error --config ports/rust/.semgrep/dualsense_invariants.yml ports/rust/crates ports/rust/assets
 
       - name: Run pip-audit on requirements.lock
         run: pip-audit --strict --require-hashes --disable-pip -r requirements.lock

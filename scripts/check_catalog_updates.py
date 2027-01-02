@@ -33,6 +33,20 @@ MODS_CATALOG_PATH = DATA_DIR / "mods_catalog.json"
 GAMES_CATALOG_PATH = DATA_DIR / "games_catalog.json"
 BUYERS_GUIDE_PATH = DATA_DIR / "buyers_guide.json"
 
+RUST_DATA_DIR = REPO_ROOT / "ports" / "rust" / "assets" / "data"
+RUST_MODS_CATALOG_PATH = RUST_DATA_DIR / "mods_catalog.json"
+RUST_GAMES_CATALOG_PATH = RUST_DATA_DIR / "games_catalog.json"
+RUST_BUYERS_GUIDE_PATH = RUST_DATA_DIR / "buyers_guide.json"
+
+_NEXUS_NULL_URL_SENTINEL = "https://api.nexusmods.com/v1/games/placeholder/mods/1/files.json"
+_PINNED_SHA256_HEX_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_PIN_UPDATE_FIELDS: tuple[str, ...] = (
+    "version",
+    "release_api_url",
+    "page_url",
+    "pinned_sha256",
+)
+
 _MAX_API_JSON_BYTES = 512 * 1024
 _STREAM_CHUNK_BYTES = 65_536
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -715,33 +729,55 @@ def _extract_github_owner_repo(url: str, *, expected_host: str, is_api: bool) ->
     return f"{owner}/{repo}".lower()
 
 
-def _validate_mods_catalog(mods_raw: Any) -> None:
+def _validate_mods_catalog(
+    mods_raw: Any,
+    *,
+    allow_null_nexus_api_url: bool = False,
+    require_pinned_sha256_on_github: bool = False,
+) -> None:
     if not isinstance(mods_raw, list) or not mods_raw:
         raise ValueError("mods_catalog.json must be a non-empty JSON array")
     seen_mods: set[str] = set()
     for row in mods_raw:
-        mod_entry = ModCatalogEntry.model_validate(row)
+        row_for_model = row
+        if (
+            allow_null_nexus_api_url
+            and isinstance(row, dict)
+            and row.get("tier") == "nexusmods"
+            and row.get("release_api_url") is None
+        ):
+            row_for_model = {**row, "release_api_url": _NEXUS_NULL_URL_SENTINEL}
+        mod_entry = ModCatalogEntry.model_validate(row_for_model)
         mod_key = mod_entry.id.casefold()
         if mod_key in seen_mods:
             raise ValueError(f"Duplicate mod id in mods_catalog.json: {mod_entry.id!r}")
         seen_mods.add(mod_key)
-        if mod_entry.tier == "github_release" and mod_entry.repo:
-            declared_repo = mod_entry.repo.strip().lower()
-            api_repo = _extract_github_owner_repo(
-                mod_entry.release_api_url, expected_host="api.github.com", is_api=True
-            )
-            if not api_repo or api_repo != declared_repo:
-                raise ValueError(
-                    f"Mismatched repo {mod_entry.repo!r} vs release_api_url for {mod_entry.id!r}"
-                )
-            if mod_entry.page_url:
-                page_repo = _extract_github_owner_repo(
-                    mod_entry.page_url, expected_host="github.com", is_api=False
-                )
-                if not page_repo or page_repo != declared_repo:
+        if mod_entry.tier == "github_release":
+            if require_pinned_sha256_on_github:
+                pin = mod_entry.pinned_sha256
+                if not isinstance(pin, str) or not _PINNED_SHA256_HEX_RE.match(pin):
                     raise ValueError(
-                        f"Mismatched repo {mod_entry.repo!r} vs page_url for {mod_entry.id!r}"
+                        f"Rust catalog github_release mod {mod_entry.id!r} "
+                        "must declare a 64-hex pinned_sha256"
                     )
+            if mod_entry.repo:
+                declared_repo = mod_entry.repo.strip().lower()
+                api_repo = _extract_github_owner_repo(
+                    mod_entry.release_api_url, expected_host="api.github.com", is_api=True
+                )
+                if not api_repo or api_repo != declared_repo:
+                    raise ValueError(
+                        f"Mismatched repo {mod_entry.repo!r} vs release_api_url "
+                        f"for {mod_entry.id!r}"
+                    )
+                if mod_entry.page_url:
+                    page_repo = _extract_github_owner_repo(
+                        mod_entry.page_url, expected_host="github.com", is_api=False
+                    )
+                    if not page_repo or page_repo != declared_repo:
+                        raise ValueError(
+                            f"Mismatched repo {mod_entry.repo!r} vs page_url for {mod_entry.id!r}"
+                        )
 
 
 def _validate_buyers_guide(guide_raw: Any) -> None:
@@ -809,15 +845,137 @@ def _validate_catalog_cross_refs(games_raw: Any, mods_raw: Any) -> None:
     _check_requires_acyclic(req_map)
 
 
-def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
-    """Validate games_catalog.json, mods_catalog.json, buyers_guide.json, and cross-refs."""
+def _validate_catalog_dir(
+    data_dir: pathlib.Path,
+    *,
+    allow_null_nexus_api_url: bool = False,
+    require_pinned_sha256_on_github: bool = False,
+) -> None:
     games_raw = _strict_json_loads((data_dir / "games_catalog.json").read_text(encoding="utf-8"))
     mods_raw = _strict_json_loads((data_dir / "mods_catalog.json").read_text(encoding="utf-8"))
     guide_raw = _strict_json_loads((data_dir / "buyers_guide.json").read_text(encoding="utf-8"))
     _validate_games_catalog(games_raw)
-    _validate_mods_catalog(mods_raw)
+    _validate_mods_catalog(
+        mods_raw,
+        allow_null_nexus_api_url=allow_null_nexus_api_url,
+        require_pinned_sha256_on_github=require_pinned_sha256_on_github,
+    )
     _validate_buyers_guide(guide_raw)
     _validate_catalog_cross_refs(games_raw, mods_raw)
+
+
+def validate_rust_bundled_catalogs(data_dir: pathlib.Path = RUST_DATA_DIR) -> None:
+    """Validate Rust bundled catalogs (ports/rust/assets/data) if the directory exists."""
+    if not data_dir.is_dir():
+        return
+    _validate_catalog_dir(
+        data_dir,
+        allow_null_nexus_api_url=True,
+        require_pinned_sha256_on_github=True,
+    )
+
+
+def validate_all_bundled_catalogs(
+    data_dir: pathlib.Path | None = None,
+    *,
+    rust_data_dir: pathlib.Path | None = None,
+) -> None:
+    """Validate bundled Python and/or Rust JSON catalogs and cross-references."""
+    if data_dir is not None:
+        _validate_catalog_dir(data_dir)
+        if rust_data_dir is not None:
+            validate_rust_bundled_catalogs(rust_data_dir)
+        return
+    py_dir = DATA_DIR
+    rs_dir = RUST_DATA_DIR if rust_data_dir is None else rust_data_dir
+    validated_any = False
+    if py_dir.is_dir():
+        _validate_catalog_dir(py_dir)
+        validated_any = True
+    if rs_dir.is_dir():
+        validate_rust_bundled_catalogs(rs_dir)
+        validated_any = True
+    if not validated_any:
+        raise FileNotFoundError(
+            f"Neither Python ({py_dir}) nor Rust ({rs_dir}) catalog directory exists"
+        )
+
+
+def _memoize_fetcher(fetcher: ReleaseFetcher) -> ReleaseFetcher:
+    cache: dict[str, ReleasePayload] = {}
+
+    def _cached(url: str) -> ReleasePayload:
+        if url not in cache:
+            cache[url] = fetcher(url)
+        return cache[url]
+
+    return _cached
+
+
+def _apply_pin_fields_only(
+    original_row: dict[str, Any], updated_row: dict[str, Any]
+) -> dict[str, Any]:
+    """Return a copy of original_row with ONLY the 4 GitHub release pin fields patched."""
+    patched = dict(original_row)
+    for field in _PIN_UPDATE_FIELDS:
+        if field in updated_row:
+            patched[field] = updated_row[field]
+    return patched
+
+
+def _load_mods_rows(path: pathlib.Path) -> list[Any]:
+    raw_rows: Any = _strict_json_loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw_rows, list):
+        raise ValueError(f"{path.name} must be a JSON array")
+    return raw_rows
+
+
+def _update_catalog_rows(
+    raw_rows: Sequence[Any],
+    fetch_fn: ReleaseFetcher,
+    *,
+    verify_repo: bool = False,
+    require_pinned_sha256: bool = False,
+) -> tuple[list[Any], list[ModUpdateChange]]:
+    updated_rows: list[Any] = []
+    changes: list[ModUpdateChange] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            print(f"[warn] Skipping non-dict catalog row: {type(row).__name__}", file=sys.stderr)
+            updated_rows.append(row)
+            continue
+        if row.get("tier") != "github_release":
+            updated_rows.append(row)
+            continue
+        try:
+            new_row, change = _check_single_mod(row, fetch_fn, verify_repo=verify_repo)
+        except GitHubApiError:
+            raise
+        except Exception as exc:
+            safe_id = scrub_pii_text(str(row.get("id")))
+            print(
+                f"[warn] Skipping invalid update for {safe_id}: {scrub_pii_text(str(exc))}",
+                file=sys.stderr,
+            )
+            new_row, change = row, None
+        if change is not None:
+            new_sha = new_row.get("pinned_sha256")
+            if require_pinned_sha256 and (
+                not isinstance(new_sha, str) or not _PINNED_SHA256_HEX_RE.match(new_sha)
+            ):
+                safe_id = scrub_pii_text(str(row.get("id")))
+                print(
+                    f"[warn] Skipping Rust catalog pin update for {safe_id}: "
+                    "upstream release missing 64-hex pinned_sha256",
+                    file=sys.stderr,
+                )
+                updated_rows.append(row)
+                continue
+            updated_rows.append(_apply_pin_fields_only(row, new_row))
+            changes.append(change)
+        else:
+            updated_rows.append(row)
+    return updated_rows, changes
 
 
 def _build_batch_fetcher(
@@ -853,50 +1011,73 @@ def _build_batch_fetcher(
 
 
 def check_mods_updates(
-    mods_path: pathlib.Path = MODS_CATALOG_PATH,
+    mods_path: pathlib.Path | None = None,
     *,
     fetcher: ReleaseFetcher | None = None,
     write: bool = False,
     verify_repo: bool = False,
+    rust_mods_path: pathlib.Path | None = None,
 ) -> list[ModUpdateChange]:
-    """Query GitHub API for pinned mods and optionally persist validated updates."""
-    raw_rows: Any = _strict_json_loads(mods_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_rows, list):
-        raise ValueError("mods_catalog.json must be a JSON array")
-    if fetcher is not None:
-        fetch_fn = fetcher
-    elif _default_github_fetch is _ORIG_DEFAULT_FETCH:
-        fetch_fn = _build_batch_fetcher(raw_rows, verify_repo=verify_repo)
-    else:
-        fetch_fn = _default_github_fetch
-
-    updated_rows: list[Any] = []
-    changes: list[ModUpdateChange] = []
-    for row in raw_rows:
-        if not isinstance(row, dict):
-            print(f"[warn] Skipping non-dict catalog row: {type(row).__name__}", file=sys.stderr)
-            updated_rows.append(row)
-            continue
-        try:
-            new_row, change = _check_single_mod(row, fetch_fn, verify_repo=verify_repo)
-        except GitHubApiError:
-            raise
-        except Exception as exc:
-            safe_id = scrub_pii_text(str(row.get("id")))
-            print(
-                f"[warn] Skipping invalid update for {safe_id}: {scrub_pii_text(str(exc))}",
-                file=sys.stderr,
-            )
-            new_row, change = row, None
-        updated_rows.append(new_row)
-        if change is not None:
-            changes.append(change)
-    if write and changes:
-        _atomic_write_text(
-            mods_path,
-            json.dumps(updated_rows, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+    """Query GitHub API once and persist validated pin updates to Python/Rust catalogs."""
+    effective_rust_path: pathlib.Path | None
+    if mods_path is None:
+        effective_py_path = MODS_CATALOG_PATH
+        effective_rust_path = (
+            RUST_MODS_CATALOG_PATH if rust_mods_path is None else rust_mods_path
         )
-    return changes
+    else:
+        effective_py_path = mods_path
+        effective_rust_path = rust_mods_path
+
+    py_rows: list[Any] | None = (
+        _load_mods_rows(effective_py_path) if effective_py_path.is_file() else None
+    )
+    rust_rows: list[Any] | None = (
+        _load_mods_rows(effective_rust_path)
+        if effective_rust_path is not None and effective_rust_path.is_file()
+        else None
+    )
+    if py_rows is None and rust_rows is None:
+        raise FileNotFoundError(f"Catalog file not found: {effective_py_path}")
+
+    combined_rows: list[Any] = [*(py_rows or ()), *(rust_rows or ())]
+    if fetcher is not None:
+        fetch_fn = _memoize_fetcher(fetcher)
+    elif _default_github_fetch is _ORIG_DEFAULT_FETCH:
+        fetch_fn = _build_batch_fetcher(combined_rows, verify_repo=verify_repo)
+    else:
+        fetch_fn = _memoize_fetcher(_default_github_fetch)
+
+    py_changes: list[ModUpdateChange] = []
+    if py_rows is not None:
+        py_updated_rows, py_changes = _update_catalog_rows(
+            py_rows, fetch_fn, verify_repo=verify_repo, require_pinned_sha256=False
+        )
+        if write and py_changes:
+            _atomic_write_text(
+                effective_py_path,
+                json.dumps(py_updated_rows, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            )
+
+    rust_changes: list[ModUpdateChange] = []
+    if rust_rows is not None and effective_rust_path is not None:
+        rust_updated_rows, rust_changes = _update_catalog_rows(
+            rust_rows, fetch_fn, verify_repo=verify_repo, require_pinned_sha256=True
+        )
+        if write and rust_changes:
+            _atomic_write_text(
+                effective_rust_path,
+                json.dumps(rust_updated_rows, indent=2, ensure_ascii=False, allow_nan=False)
+                + "\n",
+            )
+
+    merged_changes: list[ModUpdateChange] = list(py_changes)
+    seen_ids = {ch.mod_id.casefold() for ch in merged_changes}
+    for ch in rust_changes:
+        if ch.mod_id.casefold() not in seen_ids:
+            seen_ids.add(ch.mod_id.casefold())
+            merged_changes.append(ch)
+    return merged_changes
 
 
 def _escape_md(text: str) -> str:

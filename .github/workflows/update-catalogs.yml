@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: catalog-updates
+  group: catalog-updates-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -47,7 +47,9 @@ jobs:
           set -euo pipefail
           python scripts/check_catalog_updates.py --write --summary-out "${RUNNER_TEMP}/catalog_pr_body.md"
           python -c "from scripts.check_catalog_updates import validate_all_bundled_catalogs; validate_all_bundled_catalogs()"
-          python -m pytest -q --no-cov tests/test_catalog_sync.py
+          if [[ -f tests/test_catalog_sync.py ]]; then
+            python -m pytest -q --no-cov tests/test_catalog_sync.py
+          fi
 
       - name: Open or update catalog refresh Pull Request
         if: steps.check.outputs.has_updates == 'true'
@@ -55,35 +57,56 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPDATE_COUNT: ${{ steps.check.outputs.update_count }}
+          BASE_BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [[ ! "${UPDATE_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
             echo "Invalid UPDATE_COUNT value" >&2
             exit 1
           fi
+          case "${BASE_BRANCH}" in
+            main)
+              HEAD_BRANCH="chore/catalog-updates"
+              ;;
+            rust-v1)
+              HEAD_BRANCH="chore/catalog-updates-rust-v1"
+              ;;
+            *)
+              echo "Unsupported base branch: ${BASE_BRANCH}" >&2
+              exit 1
+              ;;
+          esac
           gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch --depth=1 origin +refs/heads/chore/catalog-updates:refs/remotes/origin/chore/catalog-updates || true
-          REMOTE_OID="$(git ls-remote --heads origin refs/heads/chore/catalog-updates | awk '{print $1}')"
+          git fetch --depth=1 origin "+refs/heads/${HEAD_BRANCH}:refs/remotes/origin/${HEAD_BRANCH}" || true
+          REMOTE_OID="$(git ls-remote --heads origin "refs/heads/${HEAD_BRANCH}" | awk '{print $1}')"
           if [[ -n "${REMOTE_OID}" && ! "${REMOTE_OID}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid REMOTE_OID value" >&2
             exit 1
           fi
-          git checkout -B chore/catalog-updates
-          git add src/dualsense_bridge/data/mods_catalog.json
-          if git diff --cached --quiet; then
+          git checkout -B "${HEAD_BRANCH}"
+          STAGED_ANY=0
+          for catalog_file in \
+            "src/dualsense_bridge/data/mods_catalog.json" \
+            "ports/rust/assets/data/mods_catalog.json"; do
+            if [[ -f "${catalog_file}" ]]; then
+              git add -- "${catalog_file}"
+              STAGED_ANY=1
+            fi
+          done
+          if [[ "${STAGED_ANY}" -eq 0 ]] || git diff --cached --quiet; then
             echo "No staged changes after check."
             exit 0
           fi
           PR_TITLE="chore(catalog): weekly Mod Hub release updates (${UPDATE_COUNT})"
           git commit -m "chore(catalog): update pinned mod releases (${UPDATE_COUNT})"
           if [[ -n "${REMOTE_OID}" ]]; then
-            git push --force-with-lease="chore/catalog-updates:${REMOTE_OID}" origin chore/catalog-updates
+            git push --force-with-lease="${HEAD_BRANCH}:${REMOTE_OID}" origin "${HEAD_BRANCH}"
           else
-            git push --force-with-lease="chore/catalog-updates:" origin chore/catalog-updates
+            git push --force-with-lease="${HEAD_BRANCH}:" origin "${HEAD_BRANCH}"
           fi
-          OPEN_PR="$(gh pr list --head chore/catalog-updates --state open --base main --json number --jq '.[0].number // empty')"
+          OPEN_PR="$(gh pr list --head "${HEAD_BRANCH}" --state open --base "${BASE_BRANCH}" --json number --jq '.[0].number // empty')"
           if [[ -n "${OPEN_PR}" && ! "${OPEN_PR}" =~ ^[0-9]+$ ]]; then
             echo "Invalid OPEN_PR value" >&2
             exit 1
@@ -94,8 +117,8 @@ jobs:
               --body-file "${RUNNER_TEMP}/catalog_pr_body.md"
           else
             gh pr create \
-              --base main \
-              --head chore/catalog-updates \
+              --base "${BASE_BRANCH}" \
+              --head "${HEAD_BRANCH}" \
               --title "${PR_TITLE}" \
               --body-file "${RUNNER_TEMP}/catalog_pr_body.md"
           fi
