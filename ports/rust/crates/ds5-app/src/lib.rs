@@ -369,7 +369,7 @@ pub(crate) fn block_on_or_stop<F: std::future::Future>(
     *park_thread.lock().unwrap_or_else(|p| p.into_inner()) = Some(cur.clone());
     let waker = std::task::Waker::from(Arc::new(ThreadUnparkWake(cur)));
     let mut cx = std::task::Context::from_waker(&waker);
-    let mut pinned = Box::pin(fut);
+    let mut pinned = std::pin::pin!(fut);
 
     loop {
         if stop.load(Ordering::Acquire) {

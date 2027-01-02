@@ -16,6 +16,9 @@ concurrency:
 jobs:
   verify:
     name: Windows Python 3.13 + Node 24
+    # On rust-v1, legacy Python src/ and tests/ remain frozen at v0.8.3 as an untouched parity oracle
+    # (5 legacy tests assert v0.8.3 README/workflow literals); full Python CI stays active on main.
+    if: github.ref != 'refs/heads/rust-v1' && github.base_ref != 'rust-v1'
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:

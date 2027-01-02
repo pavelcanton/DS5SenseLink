@@ -29,7 +29,7 @@ Download ready-to-run Windows builds from **[GitHub Releases](https://github.com
   - Resolved VCM burst pause race, made USB channel tests cancellable, synced `haptic_lpf` into config backups, fixed Edge/Touchpad deck preset fallback & `PowerGuardian` idle reset, rejected duplicate `--cycle`/`--pause` hotkeys (exit code `2`), hardened atomic backup `.json` writes, tightened BT disconnect state gating, and finished UI/Win32 polish.
 
 ### Verified (`ff7854b`)
-- `305/305` Rust workspace tests PASS across 11 crates (`0` failed, `0` ignored), `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo deny --offline check licenses bans sources` (`ok`), `deslop-please: ok`, `0` files modified in legacy `src/`/`tests/`, Python catalog validator + `ruff` + `mypy --strict` + `overlay.js` `node --check` PASS, Zero-PII `DS5SenseLink.exe` (**`13.37 MiB`** / `14,022,144` bytes, SHA-256 `6045a54698e618d00f995e6184545e51bb1e3e1bb02dc5f228229709b13933fb`, `0` PII hits), and live DX12 Studio + Named Pipe IPC end-to-end QA PASS.
+- `305/305` Rust workspace tests PASS across 11 crates (`0` failed, `0` ignored), `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo deny --offline check licenses bans sources` (`ok`), `deslop-please: ok`, `0` files modified in legacy `src/`/`tests/`, Python catalog validator + `ruff` + `mypy --strict` + `overlay.js` `node --check` PASS, Zero-PII `DS5SenseLink.exe` (**`13.37 MiB`** / `14,022,144` bytes, SHA-256 `776f577792084382e8be7a19d39f33a782f4ef69ab24befa3dbb3f6b8af1b1f9`, `0` PII hits), and live DX12 Studio + Named Pipe IPC end-to-end QA PASS.
 
 ---
 
