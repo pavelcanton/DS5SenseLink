@@ -217,8 +217,12 @@ fn tdd_sec_001_harden_dacl_current_user_sid_ancestor_junction_and_fail_closed() 
     let user_sid = query_whoami_sid()?;
     let sddl = query_path_sddl(&hardened_dir)?;
     let dacl_part = sddl.split("D:").nth(1).unwrap_or("");
+    // Windows ConvertSecurityDescriptorToStringSecurityDescriptorW abbreviates the built-in
+    // Local Administrator SID (`S-1-5-21-...-500`, e.g. GitHub Actions `runneradmin`) as `LA`.
+    let grants_user = dacl_part.contains(&format!(";;;{user_sid})"))
+        || (user_sid.ends_with("-500") && dacl_part.contains(";;;LA)"));
     assert!(
-        dacl_part.contains(&format!(";;;{user_sid})")),
+        grants_user,
         "SEC-001: protected DACL must grant explicit ACE to current TokenUser SID {user_sid}, got SDDL: {sddl}"
     );
     // Verify we did not lock ourselves out of creating child files inside the hardened directory.
