@@ -5,12 +5,13 @@
 //! S3 / Session-Lock / Shutdown disarm barriers (`CONCURRENCY-014`, `HW-010`, `TEST-001`, `TEST-012`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ds5_core::automation::YieldReason;
 use ds5_core::{EasyPresetId, EngineHandle, EngineSnapshot};
+pub use ds5_gui::HotkeyStatus;
 use ds5_overlay::{OverlayServerHandle, OverlayStatus};
 use ds5_protocol::reports::BatteryStatus;
 use ds5_transport::ConnectionMode;
@@ -29,11 +30,15 @@ pub const CMD_OVERLAY: usize = 1003;
 pub const CMD_EXIT: usize = 1004;
 pub const CMD_PANIC_RESET: usize = 1005;
 pub const CMD_COPY_OBS_URL: usize = 1006;
+pub const CMD_BT_DISCONNECT: usize = 1007;
 pub const CMD_PRESET_AUTO: usize = 1101;
 pub const CMD_PRESET_FPS: usize = 1102;
 pub const CMD_PRESET_RACE: usize = 1103;
 pub const CMD_PRESET_STORY: usize = 1104;
 pub const CMD_PRESET_ECO: usize = 1105;
+
+/// Custom Win32 STA message (`WM_APP + 4`) triggering live `UnregisterHotKey` + `RegisterHotKey` reload.
+pub const WM_RELOAD_HOTKEYS: u32 = 0x8000 + 4;
 
 const LOW_BATTERY_WARN_THRESHOLD_PCT: u8 = 15;
 const HIGH_BT_JITTER_P95_US: u64 = 18_000;
@@ -255,6 +260,15 @@ pub fn menu_cmd_to_preset(cmd_id: usize) -> Option<EasyPresetId> {
     }
 }
 
+/// Returns `true` when the System Tray 1-click Bluetooth power-off item should be enabled
+/// (connected Bluetooth pad — or Bluetooth Mock simulator — with no disconnect already running).
+pub fn is_tray_bt_disconnect_enabled(snap: &EngineSnapshot) -> bool {
+    let is_bt = snap.device.connection_mode == ConnectionMode::Bluetooth
+        || (snap.device.connection_mode == ConnectionMode::Mock
+            && snap.device.path.ends_with("/bluetooth"));
+    is_bt && snap.connected && !snap.bt_disconnect_busy
+}
+
 /// Configuration bundle for starting the Win32 STA tray/hotkey/power pump.
 pub struct TrayPowerConfig {
     pub enable_tray_icon: bool,
@@ -266,23 +280,21 @@ pub struct TrayPowerConfig {
     pub wakeup: Option<Arc<(Mutex<()>, Condvar)>>,
 }
 
-/// Snapshot of registered global hotkey state (`CONCURRENCY-014`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HotkeyStatus {
-    pub enabled: bool,
-    pub cycle_preset_registered: bool,
-    pub toggle_pause_registered: bool,
-}
-
 pub(crate) struct InitBarrierState {
     pub(crate) initialized: bool,
-    pub(crate) status: HotkeyStatus,
+}
+
+pub(crate) struct ReloadSyncState {
+    pub(crate) generation: u64,
+    pub(crate) stopped: bool,
 }
 
 pub struct TrayPowerHandle {
     #[cfg(windows)]
     hwnd_raw: Arc<Mutex<isize>>,
     init_state: Arc<(Mutex<InitBarrierState>, Condvar)>,
+    live_hotkey_status: Arc<RwLock<HotkeyStatus>>,
+    reload_sync: Arc<(Mutex<ReloadSyncState>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -292,17 +304,25 @@ impl TrayPowerHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let init_state = Arc::new((
-            Mutex::new(InitBarrierState {
-                initialized: false,
-                status: HotkeyStatus {
-                    enabled: cfg.enable_hotkeys,
-                    cycle_preset_registered: false,
-                    toggle_pause_registered: false,
-                },
-            }),
+            Mutex::new(InitBarrierState { initialized: false }),
             Condvar::new(),
         ));
         let init_bg = Arc::clone(&init_state);
+        let initial_enabled = cfg.enable_hotkeys || cfg.engine.snapshot().settings.hotkeys_enabled;
+        let live_hotkey_status = Arc::new(RwLock::new(HotkeyStatus {
+            enabled: initial_enabled,
+            cycle_preset_registered: false,
+            toggle_pause_registered: false,
+        }));
+        let live_hk_bg = Arc::clone(&live_hotkey_status);
+        let reload_sync = Arc::new((
+            Mutex::new(ReloadSyncState {
+                generation: 0,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let reload_sync_bg = Arc::clone(&reload_sync);
         #[cfg(windows)]
         let hwnd_raw = Arc::new(Mutex::new(0isize));
         #[cfg(windows)]
@@ -316,14 +336,21 @@ impl TrayPowerHandle {
                     cfg,
                     hwnd_slot: hwnd_bg,
                     init_state: init_bg,
+                    live_hotkey_status: live_hk_bg,
+                    reload_sync: reload_sync_bg,
                     stop_flag: stop_bg,
                 });
                 #[cfg(not(windows))]
                 {
-                    let _ = (cfg, stop_bg);
-                    let mut st = init_bg.0.lock().unwrap_or_else(|p| p.into_inner());
-                    st.initialized = true;
-                    init_bg.1.notify_all();
+                    let _ = (cfg, stop_bg, live_hk_bg);
+                    {
+                        let mut st = init_bg.0.lock().unwrap_or_else(|p| p.into_inner());
+                        st.initialized = true;
+                        init_bg.1.notify_all();
+                    }
+                    let mut rs = reload_sync_bg.0.lock().unwrap_or_else(|p| p.into_inner());
+                    rs.stopped = true;
+                    reload_sync_bg.1.notify_all();
                 }
             })
             .map_err(|e| format!("spawn Win32 STA thread: {e}"))?;
@@ -332,9 +359,60 @@ impl TrayPowerHandle {
             #[cfg(windows)]
             hwnd_raw,
             init_state,
+            live_hotkey_status,
+            reload_sync,
             stop_flag,
             join: Mutex::new(Some(jh)),
         })
+    }
+
+    /// Returns the live shared `Arc<RwLock<ds5_gui::HotkeyStatus>>` updated on every registration or hot-reload.
+    pub fn shared_hotkey_status(&self) -> Arc<RwLock<HotkeyStatus>> {
+        Arc::clone(&self.live_hotkey_status)
+    }
+
+    /// Returns a `ds5_gui::HotkeyStatusReaderFn` closure backed by the live shared `RwLock`.
+    pub fn hotkey_status_reader(&self) -> ds5_gui::HotkeyStatusReaderFn {
+        let shared = Arc::clone(&self.live_hotkey_status);
+        Arc::new(move || shared.read().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    /// Triggers a bounded, deadlock-free `WM_RELOAD_HOTKEYS` reload on the STA thread and returns
+    /// the freshly updated `HotkeyStatus`.
+    pub fn reload_hotkeys_sync(&self) -> HotkeyStatus {
+        let _ = self.get_hotkey_status(0.5);
+        #[cfg(windows)]
+        {
+            reload_hotkeys_via_handles(
+                &self.hwnd_raw,
+                &self.live_hotkey_status,
+                &self.reload_sync,
+                true,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            self.live_hotkey_status
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    /// Returns an `Arc` hook callable by `NamedPipeServer` to synchronously reload hotkeys
+    /// after `ctl hotkeys set` without retaining ownership of `TrayPowerHandle`.
+    pub fn hotkey_reload_hook(&self) -> Arc<dyn Fn() -> HotkeyStatus + Send + Sync> {
+        let live = Arc::clone(&self.live_hotkey_status);
+        #[cfg(windows)]
+        {
+            let hwnd_slot = Arc::clone(&self.hwnd_raw);
+            let reload_sync = Arc::clone(&self.reload_sync);
+            Arc::new(move || reload_hotkeys_via_handles(&hwnd_slot, &live, &reload_sync, true))
+        }
+        #[cfg(not(windows))]
+        {
+            Arc::new(move || live.read().unwrap_or_else(|p| p.into_inner()).clone())
+        }
     }
 
     /// Queries global hotkey registration status, synchronizing on the STA init Condvar up to `wait_s` (`CONCURRENCY-014`).
@@ -365,12 +443,17 @@ impl TrayPowerHandle {
                 }
             }
         }
-        Ok(guard.status.clone())
+        drop(guard);
+        Ok(self
+            .live_hotkey_status
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
     }
 
     /// Synchronously dispatches a Win32 message to the STA hidden `HWND` (used by integration tests
     /// to verify `WM_POWERBROADCAST`, Modern Standby `PBT_POWERSETTINGCHANGE`, `WM_WTSSESSION_CHANGE`,
-    /// `WM_HOTKEY`, `WM_ENDSESSION`, `WM_COMMAND`, and `HMENU` construction on the live STA thread, `TEST-012`).
+    /// `WM_HOTKEY`, `WM_RELOAD_HOTKEYS`, `WM_ENDSESSION`, `WM_COMMAND`, and `HMENU` construction on the live STA thread, `TEST-012`).
     #[doc(hidden)]
     pub fn send_sta_message(&self, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
         let _ = self.get_hotkey_status(2.0);
@@ -407,6 +490,56 @@ impl TrayPowerHandle {
     }
 }
 
+#[cfg(windows)]
+fn reload_hotkeys_via_handles(
+    hwnd_slot: &Arc<Mutex<isize>>,
+    live_hotkey_status: &Arc<RwLock<HotkeyStatus>>,
+    reload_sync: &Arc<(Mutex<ReloadSyncState>, Condvar)>,
+    force_adopt_settings: bool,
+) -> HotkeyStatus {
+    let target_gen = {
+        let rs = reload_sync.0.lock().unwrap_or_else(|p| p.into_inner());
+        if rs.stopped {
+            return live_hotkey_status
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+        }
+        rs.generation.saturating_add(1)
+    };
+    let posted = {
+        let guard = hwnd_slot.lock().unwrap_or_else(|p| p.into_inner());
+        if *guard != 0 {
+            win32_sta::post_reload_hotkeys(*guard, force_adopt_settings);
+            true
+        } else {
+            false
+        }
+    };
+    if posted {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut rs = reload_sync.0.lock().unwrap_or_else(|p| p.into_inner());
+        while rs.generation < target_gen && !rs.stopped {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_g, timeout_res) = reload_sync
+                .1
+                .wait_timeout(rs, deadline.duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            rs = next_g;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+    }
+    live_hotkey_status
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
 impl Drop for TrayPowerHandle {
     fn drop(&mut self) {
         self.stop();
@@ -417,7 +550,7 @@ impl Drop for TrayPowerHandle {
 mod win32_sta {
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -446,30 +579,31 @@ mod win32_sta {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE,
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON,
-        LR_DEFAULTSIZE, LoadIconW, LoadImageW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-        TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE,
-        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
-        WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
-        WTS_SESSION_UNLOCK,
+        LR_DEFAULTSIZE, LoadIconW, LoadImageW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+        WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
     use crate::win32_shell::copy_loopback_url_to_clipboard;
 
     use super::{
-        CMD_COPY_OBS_URL, CMD_EXIT, CMD_OPEN, CMD_OVERLAY, CMD_PANIC_RESET, CMD_PAUSE,
-        CMD_PRESET_AUTO, CMD_PRESET_ECO, CMD_PRESET_FPS, CMD_PRESET_RACE, CMD_PRESET_STORY,
-        InitBarrierState, MOD_ALT_BIT, MOD_CONTROL_BIT, MOD_NOREPEAT_BIT, TrayPowerConfig,
-        TrayWarningThrottle, encode_sz_tip_utf16, format_tray_tooltip, menu_cmd_to_preset,
-        parse_hotkey_binding,
+        CMD_BT_DISCONNECT, CMD_COPY_OBS_URL, CMD_EXIT, CMD_OPEN, CMD_OVERLAY, CMD_PANIC_RESET,
+        CMD_PAUSE, CMD_PRESET_AUTO, CMD_PRESET_ECO, CMD_PRESET_FPS, CMD_PRESET_RACE,
+        CMD_PRESET_STORY, HotkeyStatus, InitBarrierState, ReloadSyncState, TrayPowerConfig,
+        TrayWarningThrottle, encode_sz_tip_utf16, format_tray_tooltip,
+        is_tray_bt_disconnect_enabled, menu_cmd_to_preset, parse_hotkey_binding,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_TELEMETRY_TICK: u32 = WM_APP + 2;
     const WM_TRAY_BUILD_MENU_DRYRUN: u32 = WM_APP + 3;
+    const WM_RELOAD_HOTKEYS: u32 = WM_APP + 4;
     const TRAY_UID: u32 = 1;
     const HOTKEY_CYCLE_PRESET: i32 = 1;
     const HOTKEY_TOGGLE_PAUSE: i32 = 2;
@@ -485,7 +619,16 @@ mod win32_sta {
         pub(crate) cfg: TrayPowerConfig,
         pub(crate) hwnd_slot: Arc<Mutex<isize>>,
         pub(crate) init_state: Arc<(Mutex<InitBarrierState>, Condvar)>,
+        pub(crate) live_hotkey_status: Arc<RwLock<HotkeyStatus>>,
+        pub(crate) reload_sync: Arc<(Mutex<ReloadSyncState>, Condvar)>,
         pub(crate) stop_flag: Arc<AtomicBool>,
+    }
+
+    struct ActiveHotkeyReg {
+        effective_enabled: bool,
+        last_settings_enabled: bool,
+        cycle_registered: bool,
+        pause_registered: bool,
     }
 
     struct StaContext {
@@ -501,6 +644,11 @@ mod win32_sta {
         menu_open: AtomicBool,
         last_tooltip: Mutex<String>,
         warn_throttle: Mutex<TrayWarningThrottle>,
+        hotkey_reg: Mutex<ActiveHotkeyReg>,
+        live_hotkey_status: Arc<RwLock<HotkeyStatus>>,
+        reload_sync: Arc<(Mutex<ReloadSyncState>, Condvar)>,
+        started_at: Instant,
+        seen_initial_display_state: AtomicBool,
     }
 
     impl StaContext {
@@ -525,11 +673,24 @@ mod win32_sta {
 
     pub(crate) fn post_cancel_and_close(raw_hwnd: isize) {
         let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-        // SAFETY: Posting WM_CANCELMODE (to dismiss open TrackPopupMenu) then WM_CLOSE while holding hwnd_slot lock (WAIVER-006).
+        // SAFETY: [WAIVER-006] Posting WM_CANCELMODE (to dismiss open TrackPopupMenu) then WM_CLOSE while holding hwnd_slot lock.
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+    }
+
+    pub(crate) fn post_reload_hotkeys(raw_hwnd: isize, force_adopt_settings: bool) {
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        // SAFETY: [WAIVER-006] Posting async WM_RELOAD_HOTKEYS to live STA HWND while caller holds hwnd_slot lock.
+        let _ = unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_RELOAD_HOTKEYS,
+                WPARAM(usize::from(force_adopt_settings)),
+                LPARAM(0),
+            )
+        };
     }
 
     pub(crate) fn send_sync_message(
@@ -539,20 +700,111 @@ mod win32_sta {
         lparam: isize,
     ) -> isize {
         let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-        // SAFETY: Sending synchronous message to our live STA HWND (`SendMessageW` marshals across threads safely) (WAIVER-006).
+        // SAFETY: [WAIVER-006] Sending synchronous message to our live STA HWND (`SendMessageW` marshals across threads safely).
         unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
     }
 
-    fn signal_init_ready(
-        init_state: &Arc<(Mutex<InitBarrierState>, Condvar)>,
-        cycle_ok: bool,
-        pause_ok: bool,
-    ) {
+    fn signal_init_ready(init_state: &Arc<(Mutex<InitBarrierState>, Condvar)>) {
         let mut st = init_state.0.lock().unwrap_or_else(|p| p.into_inner());
-        st.status.cycle_preset_registered = cycle_ok;
-        st.status.toggle_pause_registered = pause_ok;
         st.initialized = true;
         init_state.1.notify_all();
+    }
+
+    fn mark_reload_sync_stopped(reload_sync: &Arc<(Mutex<ReloadSyncState>, Condvar)>) {
+        let mut rs = reload_sync.0.lock().unwrap_or_else(|p| p.into_inner());
+        rs.stopped = true;
+        reload_sync.1.notify_all();
+    }
+
+    /// Unregisters any currently active hotkeys on `hwnd`, then (when enabled) parses and registers
+    /// the current modifier-required `AppSettings` hotkey bindings via `RegisterHotKey`, updating the
+    /// shared live `Arc<RwLock<HotkeyStatus>>` (`ZERO SetWindowsHookEx / WH_KEYBOARD_LL`).
+    fn reload_hotkeys_on_sta(
+        hwnd: HWND,
+        ctx: &StaContext,
+        force_adopt_settings_enabled: bool,
+    ) -> HotkeyStatus {
+        let snap = ctx.engine.snapshot();
+        let mut reg = ctx.hotkey_reg.lock().unwrap_or_else(|p| p.into_inner());
+
+        // SAFETY: [WAIVER-006] Unregistering previously registered Win32 RegisterHotKey IDs owned by this STA HWND.
+        unsafe {
+            if reg.cycle_registered {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CYCLE_PRESET);
+                reg.cycle_registered = false;
+            }
+            if reg.pause_registered {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PAUSE);
+                reg.pause_registered = false;
+            }
+        }
+
+        if force_adopt_settings_enabled || reg.last_settings_enabled != snap.settings.hotkeys_enabled
+        {
+            reg.effective_enabled = snap.settings.hotkeys_enabled;
+            reg.last_settings_enabled = snap.settings.hotkeys_enabled;
+        }
+
+        if reg.effective_enabled {
+            if let Ok((cyc_mods, cyc_vk)) = parse_hotkey_binding(&snap.settings.hotkey_cycle_preset)
+            {
+                // SAFETY: [WAIVER-006] Standard Win32 RegisterHotKey with modifier-required combo on our STA HWND (ZERO hooks).
+                reg.cycle_registered = unsafe {
+                    RegisterHotKey(
+                        Some(hwnd),
+                        HOTKEY_CYCLE_PRESET,
+                        HOT_KEY_MODIFIERS(cyc_mods),
+                        cyc_vk,
+                    )
+                }
+                .is_ok();
+            }
+            if let Ok((pau_mods, pau_vk)) = parse_hotkey_binding(&snap.settings.hotkey_toggle_pause)
+            {
+                // SAFETY: [WAIVER-006] Standard Win32 RegisterHotKey with modifier-required combo on our STA HWND (ZERO hooks).
+                reg.pause_registered = unsafe {
+                    RegisterHotKey(
+                        Some(hwnd),
+                        HOTKEY_TOGGLE_PAUSE,
+                        HOT_KEY_MODIFIERS(pau_mods),
+                        pau_vk,
+                    )
+                }
+                .is_ok();
+            }
+        }
+
+        let status = HotkeyStatus {
+            enabled: reg.effective_enabled,
+            cycle_preset_registered: reg.cycle_registered,
+            toggle_pause_registered: reg.pause_registered,
+        };
+        *ctx.live_hotkey_status
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = status.clone();
+        status
+    }
+
+    fn unregister_active_hotkeys_on_exit(hwnd: HWND, ctx: &StaContext) {
+        let mut reg = ctx.hotkey_reg.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: [WAIVER-006] Unregistering any active RegisterHotKey IDs owned by `hwnd` before DestroyWindow.
+        unsafe {
+            if reg.cycle_registered {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CYCLE_PRESET);
+                reg.cycle_registered = false;
+            }
+            if reg.pause_registered {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PAUSE);
+                reg.pause_registered = false;
+            }
+        }
+        *ctx.live_hotkey_status
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = HotkeyStatus {
+            enabled: false,
+            cycle_preset_registered: false,
+            toggle_pause_registered: false,
+        };
     }
 
     /// Loads the embedded branded icon resource (winresource ID `1` via `"#1"`), falling back cleanly to `IDI_APPLICATION` (`QW-FEAT-03`).
@@ -654,14 +906,36 @@ mod win32_sta {
         (tx, jh)
     }
 
-    fn spawn_telemetry_watcher(
+    /// Event-driven watcher over `engine.subscribe()` (0% idle CPU, zero 50ms sleep polling):
+    /// - Immediately posts `WM_RELOAD_HOTKEYS` whenever `settings.hotkeys_enabled`,
+    ///   `settings.hotkey_cycle_preset`, or `settings.hotkey_toggle_pause` changes (even when tray icon is off!).
+    /// - When `enable_tray_icon` is true, posts coalesced `WM_TRAY_TELEMETRY_TICK` notifications.
+    fn spawn_snapshot_watcher(
         engine: EngineHandle,
+        enable_tray_icon: bool,
         hwnd_slot: Arc<Mutex<isize>>,
         stop_flag: Arc<AtomicBool>,
         park_slot: Arc<Mutex<Option<thread::Thread>>>,
     ) -> Option<JoinHandle<()>> {
         let mut rx = engine.subscribe();
-        let _ = rx.borrow_and_update();
+        let init_snap = Arc::clone(&rx.borrow_and_update());
+        let mut prev_hk = (
+            init_snap.settings.hotkeys_enabled,
+            init_snap.settings.hotkey_cycle_preset.clone(),
+            init_snap.settings.hotkey_toggle_pause.clone(),
+        );
+        let mut prev_tray_key = (
+            init_snap.connected,
+            init_snap.device.connection_mode,
+            init_snap.input.battery_percent,
+            init_snap.input.battery_status,
+            init_snap.yield_state.paused,
+            init_snap.yield_state.reason,
+            init_snap.easy_mode.preset,
+            init_snap.bt_disconnect_busy,
+        );
+        let mut last_telem_post: Option<Instant> = None;
+
         thread::Builder::new()
             .name("ds5-tray-telemetry".to_string())
             .spawn(move || {
@@ -674,26 +948,50 @@ mod win32_sta {
                     if res.is_err() || stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    let _ = rx.borrow_and_update();
-                    let raw = *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner());
-                    if raw != 0 {
-                        let hwnd = HWND(raw as *mut core::ffi::c_void);
-                        // SAFETY: Posting async telemetry tick to live STA HWND under hwnd_slot lock (WAIVER-006).
-                        let _ = unsafe {
-                            PostMessageW(
-                                Some(hwnd),
-                                WM_TRAY_TELEMETRY_TICK,
-                                WPARAM(0),
-                                LPARAM(0),
-                            )
-                        };
-                    }
-                    // Coalesce rapid 125 Hz input bursts to at most 1 NIM_MODIFY per 500 ms (`QW-FEAT-03`).
-                    for _ in 0..5 {
-                        if stop_flag.load(Ordering::Acquire) {
-                            return;
+                    let next = Arc::clone(&rx.borrow_and_update());
+                    let next_hk = (
+                        next.settings.hotkeys_enabled,
+                        next.settings.hotkey_cycle_preset.clone(),
+                        next.settings.hotkey_toggle_pause.clone(),
+                    );
+                    if next_hk != prev_hk {
+                        prev_hk = next_hk;
+                        let guard = hwnd_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        if *guard != 0 {
+                            post_reload_hotkeys(*guard, false);
                         }
-                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if enable_tray_icon {
+                        let next_tray_key = (
+                            next.connected,
+                            next.device.connection_mode,
+                            next.input.battery_percent,
+                            next.input.battery_status,
+                            next.yield_state.paused,
+                            next.yield_state.reason,
+                            next.easy_mode.preset,
+                            next.bt_disconnect_busy,
+                        );
+                        let discrete_changed = next_tray_key != prev_tray_key;
+                        let cooldown_ready = last_telem_post
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                        if discrete_changed || cooldown_ready {
+                            prev_tray_key = next_tray_key;
+                            last_telem_post = Some(Instant::now());
+                            let guard = hwnd_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            if *guard != 0 {
+                                let hwnd = HWND(*guard as *mut core::ffi::c_void);
+                                // SAFETY: [WAIVER-006] Posting async telemetry tick to live STA HWND while holding hwnd_slot lock.
+                                let _ = unsafe {
+                                    PostMessageW(
+                                        Some(hwnd),
+                                        WM_TRAY_TELEMETRY_TICK,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    )
+                                };
+                            }
+                        }
                     }
                 }
             })
@@ -705,12 +1003,15 @@ mod win32_sta {
             cfg,
             hwnd_slot,
             init_state,
+            live_hotkey_status,
+            reload_sync,
             stop_flag,
         } = args;
 
-        // SAFETY: Querying own executable HMODULE (WAIVER-006).
+        // SAFETY: [WAIVER-006] Querying own executable HMODULE.
         let Ok(hinst) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
-            signal_init_ready(&init_state, false, false);
+            mark_reload_sync_stopped(&reload_sync);
+            signal_init_ready(&init_state);
             return;
         };
 
@@ -729,10 +1030,10 @@ mod win32_sta {
             lpszClassName: class_name,
             ..Default::default()
         };
-        // SAFETY: Registering thread-local STA window class; unregistered on exit below (WAIVER-006).
+        // SAFETY: [WAIVER-006] Registering thread-local STA window class; unregistered on exit below.
         let _ = unsafe { RegisterClassW(&wc) };
 
-        // SAFETY: Registering Explorer crash recovery broadcast message ("TaskbarCreated") (WAIVER-006).
+        // SAFETY: [WAIVER-006] Registering Explorer crash recovery broadcast message ("TaskbarCreated").
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let (branded_icon, owns_branded_icon) = load_branded_or_default_icon(hinst);
 
@@ -746,6 +1047,7 @@ mod win32_sta {
 
         let init_snap = cfg.engine.snapshot();
         let initial_tip = format_tray_tooltip(&init_snap, &cfg.overlay.status(), None);
+        let boot_hotkeys_enabled = cfg.enable_hotkeys || init_snap.settings.hotkeys_enabled;
 
         let ctx = Box::new(StaContext {
             engine: cfg.engine.clone(),
@@ -760,10 +1062,20 @@ mod win32_sta {
             menu_open: AtomicBool::new(false),
             last_tooltip: Mutex::new(initial_tip.clone()),
             warn_throttle: Mutex::new(TrayWarningThrottle::new()),
+            hotkey_reg: Mutex::new(ActiveHotkeyReg {
+                effective_enabled: boot_hotkeys_enabled,
+                last_settings_enabled: init_snap.settings.hotkeys_enabled,
+                cycle_registered: false,
+                pause_registered: false,
+            }),
+            live_hotkey_status: Arc::clone(&live_hotkey_status),
+            reload_sync: Arc::clone(&reload_sync),
+            started_at: Instant::now(),
+            seen_initial_display_state: AtomicBool::new(false),
         });
         let ctx_ptr = Box::into_raw(ctx);
 
-        // SAFETY: Creating hidden top-level window (NOT HWND_MESSAGE, so WM_POWERBROADCAST & TaskbarCreated arrive) (WAIVER-006).
+        // SAFETY: [WAIVER-006] Creating hidden top-level window (NOT HWND_MESSAGE, so WM_POWERBROADCAST & TaskbarCreated arrive).
         let Ok(hwnd) = (unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -783,19 +1095,20 @@ mod win32_sta {
             let _ = worker_tx.send(StaWorkerTask::StopWorker);
             let _ = worker_jh.join();
             if owns_branded_icon && !branded_icon.is_invalid() {
-                // SAFETY: Destroying owned HICON on early window failure (WAIVER-006).
+                // SAFETY: [WAIVER-006] Destroying owned HICON on early window failure.
                 let _ = unsafe { DestroyIcon(branded_icon) };
             }
-            // SAFETY: Unregistering window class and reclaiming `StaContext` Box on early failure (WAIVER-006).
+            // SAFETY: [WAIVER-006] Unregistering window class and reclaiming `StaContext` Box on early failure.
             unsafe {
                 let _ = UnregisterClassW(class_name, Some(hinst.into()));
                 let _ = Box::from_raw(ctx_ptr);
             }
-            signal_init_ready(&init_state, false, false);
+            mark_reload_sync_stopped(&reload_sync);
+            signal_init_ready(&init_state);
             return;
         };
 
-        // SAFETY: Storing owned `StaContext` pointer in GWLP_USERDATA until cleared before DestroyWindow (WAIVER-006).
+        // SAFETY: [WAIVER-006] Storing owned `StaContext` pointer in GWLP_USERDATA until cleared before DestroyWindow.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize) };
         {
             let mut slot = hwnd_slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -805,18 +1118,18 @@ mod win32_sta {
             }
         }
 
-        // SAFETY: Subscribing to Windows session lock/unlock events (WAIVER-006).
+        // SAFETY: [WAIVER-006] Subscribing to Windows session lock/unlock events.
         let _ = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
 
         // HW-010: Register for Windows 10/11 Modern Standby S0 Low Power Idle suspend/resume
         // AND console display state notifications per Microsoft Learn!
-        // SAFETY: Registering valid STA HWND for Modern Standby suspend/resume notifications (WAIVER-006).
+        // SAFETY: [WAIVER-006] Registering valid STA HWND for Modern Standby suspend/resume notifications.
         let suspend_notify: Option<HPOWERNOTIFY> = unsafe {
             RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)
         }
         .ok();
         let console_display_guid = GUID_CONSOLE_DISPLAY_STATE;
-        // SAFETY: Registering valid STA HWND for GUID_CONSOLE_DISPLAY_STATE Modern Standby display transitions (WAIVER-006).
+        // SAFETY: [WAIVER-006] Registering valid STA HWND for GUID_CONSOLE_DISPLAY_STATE Modern Standby display transitions.
         let display_notify: Option<HPOWERNOTIFY> = unsafe {
             RegisterPowerSettingNotification(
                 HANDLE(hwnd.0),
@@ -830,58 +1143,31 @@ mod win32_sta {
             add_or_modify_tray_icon(hwnd, branded_icon, &initial_tip, false);
         }
 
-        let telem_park_slot = Arc::new(Mutex::new(None));
-        let telem_jh = if cfg.enable_tray_icon {
-            spawn_telemetry_watcher(
-                cfg.engine.clone(),
-                Arc::clone(&hwnd_slot),
-                Arc::clone(&stop_flag),
-                Arc::clone(&telem_park_slot),
-            )
-        } else {
-            None
-        };
-
-        let mut cycle_ok = false;
-        let mut pause_ok = false;
-        if cfg.enable_hotkeys {
-            // CONCURRENCY-014: honor custom hotkey bindings from `AppSettings` (fallback to Ctrl+Alt+F9 / F10).
-            let (cyc_mods, cyc_vk) = parse_hotkey_binding(&init_snap.settings.hotkey_cycle_preset)
-                .unwrap_or((MOD_CONTROL_BIT | MOD_ALT_BIT | MOD_NOREPEAT_BIT, 0x78));
-            let (pau_mods, pau_vk) = parse_hotkey_binding(&init_snap.settings.hotkey_toggle_pause)
-                .unwrap_or((MOD_CONTROL_BIT | MOD_ALT_BIT | MOD_NOREPEAT_BIT, 0x79));
-
-            // SAFETY: Standard Win32 RegisterHotKey on our STA HWND (ZERO WH_KEYBOARD_LL hooks) (WAIVER-006).
-            cycle_ok = unsafe {
-                RegisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_CYCLE_PRESET,
-                    HOT_KEY_MODIFIERS(cyc_mods),
-                    cyc_vk,
-                )
-            }
-            .is_ok();
-            // SAFETY: Standard Win32 RegisterHotKey on our STA HWND (WAIVER-006).
-            pause_ok = unsafe {
-                RegisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_TOGGLE_PAUSE,
-                    HOT_KEY_MODIFIERS(pau_mods),
-                    pau_vk,
-                )
-            }
-            .is_ok();
+        // SAFETY: [WAIVER-006] `ctx_ptr` is owned on this STA thread and remains valid until reclaimed at pump exit.
+        if let Some(ctx_ref) = unsafe { ctx_ptr.as_ref() } {
+            let _ = reload_hotkeys_on_sta(hwnd, ctx_ref, false);
         }
-        signal_init_ready(&init_state, cycle_ok, pause_ok);
+
+        // Always watch `engine.subscribe()` for live hotkey setting changes even when tray icon is off.
+        let telem_park_slot = Arc::new(Mutex::new(None));
+        let telem_jh = spawn_snapshot_watcher(
+            cfg.engine.clone(),
+            cfg.enable_tray_icon,
+            Arc::clone(&hwnd_slot),
+            Arc::clone(&stop_flag),
+            Arc::clone(&telem_park_slot),
+        );
+
+        signal_init_ready(&init_state);
 
         let mut msg = MSG::default();
         while !stop_flag.load(Ordering::Relaxed) {
-            // SAFETY: Standard Win32 blocking GetMessageW pump (0% idle CPU, zero 50ms polling) (WAIVER-006).
+            // SAFETY: [WAIVER-006] Standard Win32 blocking GetMessageW pump (0% idle CPU, zero 50ms polling).
             let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if status.0 <= 0 {
                 break;
             }
-            // SAFETY: Translating and dispatching retrieved STA message (WAIVER-006).
+            // SAFETY: [WAIVER-006] Translating and dispatching retrieved STA message.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -891,8 +1177,9 @@ mod win32_sta {
         stop_flag.store(true, Ordering::SeqCst);
 
         // CONCURRENCY-014: clear `hwnd_slot` under lock BEFORE `DestroyWindow(hwnd)` so external
-        // callers (`stop()` / telemetry watcher) can NEVER `PostMessageW` to a destroyed/recycled HWND!
+        // callers (`stop()` / telemetry watcher / reload hook) can NEVER `PostMessageW` to a destroyed/recycled HWND!
         *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) = 0;
+        mark_reload_sync_stopped(&reload_sync);
 
         if let Some(th) = telem_park_slot
             .lock()
@@ -907,16 +1194,9 @@ mod win32_sta {
         let _ = worker_tx.send(StaWorkerTask::StopWorker);
         let _ = worker_jh.join();
 
-        if cfg.enable_hotkeys {
-            // SAFETY: Unregistering hotkeys owned by `hwnd` before window destruction (WAIVER-006).
-            unsafe {
-                if cycle_ok {
-                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CYCLE_PRESET);
-                }
-                if pause_ok {
-                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PAUSE);
-                }
-            }
+        // SAFETY: [WAIVER-006] `ctx_ptr` is still valid before GWLP_USERDATA clear and Box::from_raw below.
+        if let Some(ctx_ref) = unsafe { ctx_ptr.as_ref() } {
+            unregister_active_hotkeys_on_exit(hwnd, ctx_ref);
         }
         if cfg.enable_tray_icon {
             remove_tray_icon(hwnd);
@@ -1055,31 +1335,50 @@ mod win32_sta {
                     let ok = build_context_popup_menu(ctx).is_some();
                     return LRESULT(isize::from(ok));
                 }
+                WM_RELOAD_HOTKEYS => {
+                    let force_adopt = wparam.0 != 0;
+                    let _ = reload_hotkeys_on_sta(hwnd, ctx, force_adopt);
+                    let mut rs = ctx.reload_sync.0.lock().unwrap_or_else(|p| p.into_inner());
+                    rs.generation = rs.generation.saturating_add(1);
+                    ctx.reload_sync.1.notify_all();
+                    return LRESULT(1);
+                }
                 WM_POWERBROADCAST => {
                     let ev = wparam.0 as u32;
                     if ev == PBT_APMSUSPEND {
+                        ctx.seen_initial_display_state.store(true, Ordering::Release);
                         flush_power_suspend_bounded(&ctx.engine);
                     } else if ev == PBT_APMRESUMESUSPEND || ev == PBT_APMRESUMEAUTOMATIC {
+                        ctx.seen_initial_display_state.store(true, Ordering::Release);
                         let _ = ctx.engine.send(EngineCommand::NotifyPowerEvent {
                             event: PowerEvent::Resumed,
                             reply: None,
                         });
                     } else if ev == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
                         let pbs = lparam.0 as *const POWERBROADCAST_SETTING;
-                        // SAFETY: OS guarantees `lparam` points to a valid `POWERBROADCAST_SETTING` during `PBT_POWERSETTINGCHANGE` (WAIVER-006).
+                        // SAFETY: [WAIVER-006] OS guarantees `lparam` points to a valid `POWERBROADCAST_SETTING` during `PBT_POWERSETTINGCHANGE`.
                         let setting = unsafe { &*pbs };
                         if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE
                             && setting.DataLength >= 4
                         {
-                            // SAFETY: `DataLength >= 4` guarantees 4 readable bytes starting at `setting.Data` (WAIVER-006).
+                            // SAFETY: [WAIVER-006] `DataLength >= 4` guarantees 4 readable bytes starting at `setting.Data`.
                             let display_state = unsafe {
                                 u32::from_le_bytes(
                                     *setting.Data.as_ptr().cast::<[u8; 4]>(),
                                 )
                             };
+                            let is_initial_probe =
+                                !ctx.seen_initial_display_state.swap(true, Ordering::AcqRel);
                             // 0 = Display Off (Modern Standby S0 screen-off entry), 1 = On, 2 = Dimmed.
+                            // RegisterPowerSettingNotification immediately delivers one initial snapshot
+                            // of the current display state; ignore a boot-time Display-Off probe so
+                            // headless / monitor-off launches do not start permanently suspended.
                             if display_state == 0 {
-                                flush_power_suspend_bounded(&ctx.engine);
+                                if !is_initial_probe
+                                    || ctx.started_at.elapsed() >= Duration::from_secs(2)
+                                {
+                                    flush_power_suspend_bounded(&ctx.engine);
+                                }
                             } else if display_state == 1 {
                                 let _ = ctx.engine.send(EngineCommand::NotifyPowerEvent {
                                     event: PowerEvent::Resumed,
@@ -1154,6 +1453,11 @@ mod win32_sta {
                                     .send(EngineCommand::DisarmTriggers { reply: None });
                             }
                             CMD_PAUSE => toggle_manual_pause_clean(&ctx.engine),
+                            CMD_BT_DISCONNECT => {
+                                let _ = ctx
+                                    .engine
+                                    .send(EngineCommand::DisconnectBluetooth { reply: None });
+                            }
                             // CONCURRENCY-014: offload blocking overlay start/stop & shutdown off `wnd_proc`!
                             CMD_OVERLAY => {
                                 let _ = ctx.worker_tx.send(StaWorkerTask::ToggleOverlay);
@@ -1243,6 +1547,16 @@ mod win32_sta {
             (false, true) => w!("Resume Bridge"),
             (false, false) => w!("Pause (Yield)"),
         };
+        let bt_disc_lbl = if is_ru {
+            w!("Отключить DualSense (BT)")
+        } else {
+            w!("Disconnect DualSense (BT)")
+        };
+        let bt_disc_flags = if is_tray_bt_disconnect_enabled(&snap) {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         let ov_lbl = match (is_ru, ov_on) {
             (true, true) => w!("Выключить OBS Оверлей"),
             (true, false) => w!("Включить OBS Оверлей"),
@@ -1272,6 +1586,7 @@ mod win32_sta {
             }
             let _ = AppendMenuW(root_menu.0, MF_STRING, CMD_PANIC_RESET, panic_lbl);
             let _ = AppendMenuW(root_menu.0, MF_STRING, CMD_PAUSE, pause_lbl);
+            let _ = AppendMenuW(root_menu.0, bt_disc_flags, CMD_BT_DISCONNECT, bt_disc_lbl);
             let _ = AppendMenuW(root_menu.0, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(root_menu.0, MF_STRING, CMD_OVERLAY, ov_lbl);
             let _ = AppendMenuW(root_menu.0, MF_STRING, CMD_COPY_OBS_URL, copy_obs_lbl);

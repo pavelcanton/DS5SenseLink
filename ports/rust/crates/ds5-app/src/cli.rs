@@ -6,6 +6,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use ds5_audio::ChannelTestTarget;
 use ds5_core::BackupImportMode;
 use ds5_gui::RendererChoice;
 use ds5_protocol::triggers::TriggerSide;
@@ -195,6 +196,45 @@ impl From<BackupModeArg> for BackupImportMode {
         match value {
             BackupModeArg::Merge => Self::Merge,
             BackupModeArg::Replace => Self::Replace,
+        }
+    }
+}
+
+/// Audio / haptics channel test target (`front-left`, `front-right`, `haptic-left`, `haptic-right`, `all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ChannelTestTargetArg {
+    /// Front-left speaker / headphone channel (USB 4-ch only).
+    FrontLeft,
+    /// Front-right speaker / headphone channel (USB 4-ch only).
+    FrontRight,
+    /// Left voice-coil haptic actuator (USB 4-ch or Bluetooth `0x32`).
+    HapticLeft,
+    /// Right voice-coil haptic actuator (USB 4-ch or Bluetooth `0x32`).
+    HapticRight,
+    /// Sequential sweep across all audio and voice-coil haptic channels.
+    All,
+}
+
+impl ChannelTestTargetArg {
+    pub fn as_kebab(self) -> &'static str {
+        match self {
+            Self::FrontLeft => "front-left",
+            Self::FrontRight => "front-right",
+            Self::HapticLeft => "haptic-left",
+            Self::HapticRight => "haptic-right",
+            Self::All => "all",
+        }
+    }
+}
+
+impl From<ChannelTestTargetArg> for ChannelTestTarget {
+    fn from(value: ChannelTestTargetArg) -> Self {
+        match value {
+            ChannelTestTargetArg::FrontLeft => Self::FrontLeft,
+            ChannelTestTargetArg::FrontRight => Self::FrontRight,
+            ChannelTestTargetArg::HapticLeft => Self::HapticLeft,
+            ChannelTestTargetArg::HapticRight => Self::HapticRight,
+            ChannelTestTargetArg::All => Self::All,
         }
     }
 }
@@ -446,8 +486,34 @@ pub enum CtlAction {
         #[command(subcommand)]
         sub: StartStopCtl,
     },
-    /// Safely disarm triggers and pause output before powering off a Bluetooth controller (never unpairs).
+    /// Disarm triggers, close HID, and programmatically disconnect Bluetooth ACL link (never unpairs).
     BtDisconnect,
+    /// Run a bounded 4-channel USB or Bluetooth `0x32` audio/haptics channel test.
+    ChannelTest {
+        /// Target channel (`front-left`, `front-right`, `haptic-left`, `haptic-right`, `all`).
+        #[arg(value_enum)]
+        target: ChannelTestTargetArg,
+    },
+    /// Query or toggle Windows `HKCU\...\Run` login autostart (current executable only).
+    Autostart {
+        #[command(subcommand)]
+        sub: CtlAutostartSub,
+    },
+    /// Query or live-reload opt-in Win32 `RegisterHotKey` global shortcuts.
+    Hotkeys {
+        #[command(subcommand)]
+        sub: HotkeysCtl,
+    },
+    /// Enable or disable the DualSense hardware haptic low-pass filter (`haptic_lpf`).
+    HapticLpf {
+        #[command(subcommand)]
+        sub: OnOffCtl,
+    },
+    /// Plan or transactionally install Mod Hub dependency bundles.
+    Mod {
+        #[command(subcommand)]
+        sub: ModCtl,
+    },
     /// Select active Multi-Pad controller slot (`0..=3` for P1..P4).
     Slot {
         #[command(subcommand)]
@@ -470,6 +536,59 @@ pub enum ProfileCtl {
     Select {
         /// Target profile ID slug.
         id: String,
+    },
+    /// Snapshot current manual triggers, LEDs, and haptic LPF into an existing user-editable profile.
+    SaveCurrent {
+        /// Target custom profile ID slug (built-in profiles are read-only).
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CtlAutostartSub {
+    /// Query whether Windows HKCU Run login autostart is currently enabled.
+    Status,
+    /// Enable Windows HKCU Run login autostart for the current executable.
+    On,
+    /// Disable Windows HKCU Run login autostart.
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HotkeysCtl {
+    /// Query live global hotkey bindings and OS `RegisterHotKey` registration status.
+    Status,
+    /// Update global hotkey settings and live-reload OS `RegisterHotKey` registrations.
+    Set {
+        /// Enable or disable global hotkeys (`true` or `false`).
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Modifier-required shortcut combo for cycling presets (e.g. `Ctrl+Alt+F9`).
+        #[arg(long)]
+        cycle: Option<String>,
+        /// Modifier-required shortcut combo for toggling manual pause (e.g. `Ctrl+Alt+F10`).
+        #[arg(long)]
+        pause: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModCtl {
+    /// Compute a cycle-safe topological dependency install plan for a catalog mod.
+    Plan {
+        /// Target catalog mod ID (e.g. `oldkrab_rdr2_dualsense`).
+        mod_id: String,
+    },
+    /// Transactionally install a mod and its dependencies with automatic reverse rollback on failure.
+    InstallBundle {
+        /// Target catalog mod ID.
+        mod_id: String,
+        /// Target catalog game ID (e.g. `rdr2`).
+        #[arg(long)]
+        game_id: String,
+        /// Target game installation directory (refuses system directories and symlinks).
+        #[arg(long)]
+        game_dir: String,
     },
 }
 

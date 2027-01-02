@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,8 @@ use ds5_doctor::{
     export_markdown as export_doctor_md, export_support_bundle_with_passport, run_diagnostics,
 };
 use ds5_gui::{
-    BUNDLED_LICENSE_TEXT, BUNDLED_NOTICE_TEXT, BUNDLED_THIRD_PARTY_LICENSES, RendererChoice,
-    StudioLaunchConfig,
+    AutostartController, BUNDLED_LICENSE_TEXT, BUNDLED_NOTICE_TEXT, BUNDLED_THIRD_PARTY_LICENSES,
+    HotkeyStatus, RendererChoice, StudioLaunchConfig, StudioPlatformHooks,
 };
 use ds5_mods::{
     CatalogGame, CatalogManager, DEFAULT_DSX_UDP_PORT, SafeRustlsFetcher,
@@ -55,13 +55,13 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     AutostartAction, BackupCtl, CLI_JSON_SCHEMA_VERSION, Cli, CliError, Commands, CtlAction,
-    CtlJsonEnvelope, EasyCtl, OnOffCtl, OverlayCtl, ProfileCtl, RecipeCtl, SlotCtl, StartStopCtl,
-    ToggleCtl, TriggerCtl,
+    CtlAutostartSub, CtlJsonEnvelope, EasyCtl, HotkeysCtl, ModCtl, OnOffCtl, OverlayCtl,
+    ProfileCtl, RecipeCtl, SlotCtl, StartStopCtl, ToggleCtl, TriggerCtl,
 };
 use crate::ipc_pipe::{
-    IpcRequest, IpcResponse, NamedPipeServer, NamedPipeServerConfig, current_user_sid_and_hash,
-    is_pipe_unreachable_error, parse_easy_preset_alias, resolve_pipe_and_mutex_for_sid_hash,
-    resolve_pipe_path, send_pipe_request,
+    IpcRequest, IpcResponse, IpcRuntimeHooks, NamedPipeServer, NamedPipeServerConfig,
+    current_user_sid_and_hash, is_pipe_unreachable_error, parse_easy_preset_alias,
+    resolve_pipe_and_mutex_for_sid_hash, resolve_pipe_path, send_pipe_request,
 };
 use crate::oracle::read_bounded_safe_input;
 use crate::single_instance::SingleInstanceGuard;
@@ -843,19 +843,57 @@ pub fn run_serve(opts: ServeOptions) -> Result<(), CliError> {
         Arc::clone(&wakeup),
     );
 
-    let ipc_server = match NamedPipeServer::start(NamedPipeServerConfig {
-        pipe_path,
+    // Always run the hidden Win32 STA pump for serve/GUI sessions (even when tray icon is off
+    // or `--hotkeys` wasn't passed at boot) so live `WM_RELOAD_HOTKEYS` and Modern Standby
+    // power disarm barriers work dynamically while keeping `hotkeys_enabled: false` strictly opt-in at boot.
+    let tray_power = match TrayPowerHandle::start(TrayPowerConfig {
+        enable_tray_icon: !opts.headless && (opts.enable_tray || opts.minimized),
+        enable_hotkeys: opts.enable_hotkeys || handle.snapshot().settings.hotkeys_enabled,
         engine: handle.clone(),
         overlay: overlay.clone(),
         show_request: Arc::clone(&show_request),
         shutdown_request: Arc::clone(&shutdown_request),
         wakeup: Some(Arc::clone(&wakeup)),
-        headless: opts.headless,
     }) {
+        Ok(tp) => tp,
+        Err(e) => {
+            stop_watcher.store(true, Ordering::Release);
+            unpark_watcher_thread(&watcher_park_slot);
+            overlay.stop();
+            engine_rt.stop();
+            if let Some(jh) = watcher_jh {
+                let _ = jh.join();
+            }
+            pid_guard.release();
+            return Err(CliError::runtime(e));
+        }
+    };
+    let initial_hotkey_status = tray_power.get_hotkey_status(0.25).unwrap_or_default();
+    let shared_hotkey_status = tray_power.shared_hotkey_status();
+    let autostart_ctrl: Arc<dyn AutostartController> =
+        Arc::new(autostart::Win32AutostartController::production());
+
+    let ipc_server = match NamedPipeServer::start_with_hooks(
+        NamedPipeServerConfig {
+            pipe_path,
+            engine: handle.clone(),
+            overlay: overlay.clone(),
+            show_request: Arc::clone(&show_request),
+            shutdown_request: Arc::clone(&shutdown_request),
+            wakeup: Some(Arc::clone(&wakeup)),
+            headless: opts.headless,
+        },
+        IpcRuntimeHooks {
+            hotkey_status: Some(Arc::clone(&shared_hotkey_status)),
+            hotkey_reload: Some(tray_power.hotkey_reload_hook()),
+            autostart_controller: Some(Arc::clone(&autostart_ctrl)),
+        },
+    ) {
         Ok(srv) => srv,
         Err(e) => {
             stop_watcher.store(true, Ordering::Release);
             unpark_watcher_thread(&watcher_park_slot);
+            tray_power.stop();
             overlay.stop();
             engine_rt.stop();
             if let Some(jh) = watcher_jh {
@@ -883,6 +921,7 @@ pub fn run_serve(opts: ServeOptions) -> Result<(), CliError> {
         stop_watcher.store(true, Ordering::Release);
         unpark_watcher_thread(&watcher_park_slot);
         ipc_server.stop();
+        tray_power.stop();
         overlay.stop();
         engine_rt.stop();
         if let Some(jh) = watcher_jh {
@@ -895,31 +934,6 @@ pub fn run_serve(opts: ServeOptions) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let tray_power = match TrayPowerHandle::start(TrayPowerConfig {
-        enable_tray_icon: opts.enable_tray || opts.minimized,
-        enable_hotkeys: opts.enable_hotkeys || handle.snapshot().settings.hotkeys_enabled,
-        engine: handle.clone(),
-        overlay: overlay.clone(),
-        show_request: Arc::clone(&show_request),
-        shutdown_request: Arc::clone(&shutdown_request),
-        wakeup: Some(Arc::clone(&wakeup)),
-    }) {
-        Ok(tp) => tp,
-        Err(e) => {
-            stop_watcher.store(true, Ordering::Release);
-            unpark_watcher_thread(&watcher_park_slot);
-            ipc_server.stop();
-            overlay.stop();
-            engine_rt.stop();
-            if let Some(jh) = watcher_jh {
-                let _ = jh.join();
-            }
-            pid_guard.release();
-            return Err(CliError::runtime(e));
-        }
-    };
-    let _ = tray_power.get_hotkey_status(0.25);
-
     // Deferred viewport: when launched with `--minimized`, consume <25 MB RAM / 0% GPU
     // with zero GPU context & zero 50ms sleep polling until user clicks Open in Tray (`PERF-014`).
     if opts.minimized {
@@ -927,14 +941,20 @@ pub fn run_serve(opts: ServeOptions) -> Result<(), CliError> {
     }
 
     let gui_res = if !shutdown_request.load(Ordering::Relaxed) && handle.snapshot().running {
-        ds5_gui::run_studio_app(StudioLaunchConfig {
+        let launch_cfg = StudioLaunchConfig {
             engine: handle.clone(),
             overlay: overlay.clone(),
             show_request: Arc::clone(&show_request),
             shutdown_request: Arc::clone(&shutdown_request),
             renderer: opts.renderer,
             zip_picker: Some(Arc::new(win32_shell::pick_local_zip_file)),
-        })
+        };
+        let hooks = build_studio_platform_hooks(
+            autostart_ctrl,
+            initial_hotkey_status,
+            shared_hotkey_status,
+        );
+        ds5_gui::run_studio_app_with_hooks(launch_cfg, hooks)
     } else {
         Ok(())
     };
@@ -942,8 +962,8 @@ pub fn run_serve(opts: ServeOptions) -> Result<(), CliError> {
     let _ = handle.query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) });
     stop_watcher.store(true, Ordering::Release);
     unpark_watcher_thread(&watcher_park_slot);
-    tray_power.stop();
     ipc_server.stop();
+    tray_power.stop();
     overlay.stop();
     engine_rt.stop();
     if let Some(jh) = watcher_jh {
@@ -954,6 +974,26 @@ pub fn run_serve(opts: ServeOptions) -> Result<(), CliError> {
     }
     pid_guard.release();
     gui_res.map_err(|e| CliError::runtime(e.to_string()))
+}
+
+/// Builds the OS integration `StudioPlatformHooks` passed to `ds5_gui::run_studio_app_with_hooks`.
+pub fn build_studio_platform_hooks(
+    autostart_controller: Arc<dyn AutostartController>,
+    initial_hotkey_status: HotkeyStatus,
+    shared_hotkey_status: Arc<RwLock<HotkeyStatus>>,
+) -> StudioPlatformHooks {
+    StudioPlatformHooks {
+        autostart_controller: Some(autostart_controller),
+        json_save_picker: Some(Arc::new(win32_shell::pick_backup_json_save_file)),
+        json_open_picker: Some(Arc::new(win32_shell::pick_backup_json_open_file)),
+        hotkey_status: Some(initial_hotkey_status),
+        hotkey_status_reader: Some(Arc::new(move || {
+            shared_hotkey_status
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        })),
+    }
 }
 
 fn emit_ctl_json_response(resp: &IpcResponse, error_code: Option<&str>) {
@@ -1088,6 +1128,16 @@ pub fn run_ctl(params: CtlInvokeParams) -> Result<(), CliError> {
                     op: "profile_select".into(),
                     args: json!({"id": id}),
                 },
+                ProfileCtl::SaveCurrent { id } => {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() {
+                        return Err(CliError::invalid_arg("profile ID must not be empty"));
+                    }
+                    IpcRequest {
+                        op: "profile_save_current".into(),
+                        args: json!({"id": trimmed}),
+                    }
+                }
             },
             CtlAction::Trigger { sub } => match sub {
                 TriggerCtl::Apply {
@@ -1281,6 +1331,96 @@ pub fn run_ctl(params: CtlInvokeParams) -> Result<(), CliError> {
             CtlAction::BtDisconnect => IpcRequest {
                 op: "bt_disconnect".into(),
                 args: Value::Null,
+            },
+            CtlAction::ChannelTest { target } => IpcRequest {
+                op: "channel_test".into(),
+                args: json!({"target": target.as_kebab()}),
+            },
+            CtlAction::Autostart { sub } => IpcRequest {
+                op: "autostart".into(),
+                args: json!({
+                    "action": match sub {
+                        CtlAutostartSub::Status => "status",
+                        CtlAutostartSub::On => "on",
+                        CtlAutostartSub::Off => "off",
+                    }
+                }),
+            },
+            CtlAction::Hotkeys { sub } => match sub {
+                HotkeysCtl::Status => IpcRequest {
+                    op: "hotkeys_status".into(),
+                    args: Value::Null,
+                },
+                HotkeysCtl::Set {
+                    enabled,
+                    cycle,
+                    pause,
+                } => {
+                    if enabled.is_none() && cycle.is_none() && pause.is_none() {
+                        return Err(CliError::invalid_arg(
+                            "specify at least one of --enabled, --cycle, or --pause",
+                        ));
+                    }
+                    if let Some(ref c) = cycle {
+                        tray_power::parse_hotkey_binding(c)
+                            .map_err(|e| CliError::invalid_arg(format!("invalid --cycle: {e}")))?;
+                    }
+                    if let Some(ref p) = pause {
+                        tray_power::parse_hotkey_binding(p)
+                            .map_err(|e| CliError::invalid_arg(format!("invalid --pause: {e}")))?;
+                    }
+                    IpcRequest {
+                        op: "hotkeys_set".into(),
+                        args: json!({
+                            "enabled": enabled,
+                            "cycle": cycle,
+                            "pause": pause,
+                        }),
+                    }
+                }
+            },
+            CtlAction::HapticLpf { sub } => IpcRequest {
+                op: "haptic_lpf".into(),
+                args: json!({"enabled": matches!(sub, OnOffCtl::On)}),
+            },
+            CtlAction::Mod { sub } => match sub {
+                ModCtl::Plan { mod_id } => {
+                    let trimmed = mod_id.trim();
+                    if trimmed.is_empty() {
+                        return Err(CliError::invalid_arg("mod_id must not be empty"));
+                    }
+                    IpcRequest {
+                        op: "mod_plan".into(),
+                        args: json!({"mod_id": trimmed}),
+                    }
+                }
+                ModCtl::InstallBundle {
+                    mod_id,
+                    game_id,
+                    game_dir,
+                } => {
+                    let mid = mod_id.trim();
+                    let gid = game_id.trim();
+                    let gdir = game_dir.trim();
+                    if mid.is_empty() || gid.is_empty() || gdir.is_empty() {
+                        return Err(CliError::invalid_arg(
+                            "mod_id, --game-id, and --game-dir must all be non-empty",
+                        ));
+                    }
+                    if gdir.contains('\0') || has_invalid_windows_path_syntax(gdir) {
+                        return Err(CliError::invalid_arg(
+                            "invalid or reserved Windows --game-dir path",
+                        ));
+                    }
+                    IpcRequest {
+                        op: "mod_install_bundle".into(),
+                        args: json!({
+                            "mod_id": mid,
+                            "game_id": gid,
+                            "game_dir": gdir,
+                        }),
+                    }
+                }
             },
             CtlAction::Slot {
                 sub: SlotCtl::Select { index },

@@ -247,6 +247,264 @@ pub fn pick_local_zip_file() -> Option<PathBuf> {
     None
 }
 
+/// Sanitizes a suggested `.json` backup filename for `IFileSaveDialog::SetFileName`.
+pub fn sanitize_suggested_json_filename(default_name: &str) -> String {
+    let candidate: String = default_name
+        .trim()
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let trimmed = candidate.trim().trim_matches('.');
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || ds5_safety::paths::is_windows_reserved_filename(trimmed)
+    {
+        return "ds5senselink_backup.json".to_string();
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".json") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.json")
+    }
+}
+
+/// Validates a destination `.json` path returned by `IFileSaveDialog`: rejects empty paths,
+/// invalid Windows syntax, reserved device names, existing directories, and symlinks/reparse points.
+pub fn validate_picked_json_save_path(candidate: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(s) = candidate.to_str()
+        && (s.trim().is_empty()
+            || s.contains('\0')
+            || ds5_safety::paths::has_invalid_windows_path_syntax(s))
+    {
+        return None;
+    }
+    if let Some(fname) = candidate.file_name().and_then(|n| n.to_str())
+        && ds5_safety::paths::is_windows_reserved_filename(fname)
+    {
+        return None;
+    }
+    if ds5_safety::reparse::refuse_symlink_or_reparse(candidate).is_err() {
+        return None;
+    }
+    if candidate.is_dir() {
+        return None;
+    }
+    Some(candidate.to_path_buf())
+}
+
+/// Validates an opened `.json` path returned by `IFileOpenDialog`: refuses symlinks/reparse
+/// points and requires an existing regular file.
+pub fn validate_picked_json_open_path(candidate: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return None;
+    }
+    if ds5_safety::reparse::refuse_symlink_or_reparse(candidate).is_err() {
+        return None;
+    }
+    if !candidate.is_file() {
+        return None;
+    }
+    Some(candidate.to_path_buf())
+}
+
+/// Returns the `FILEOPENDIALOGOPTIONS` flags used for `IFileSaveDialog` (`.json` export).
+pub fn backup_json_save_dialog_options() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{
+            FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+        };
+        (FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).0
+    }
+    #[cfg(not(windows))]
+    {
+        0x0000_0040 | 0x0000_0002 | 0x0000_0800
+    }
+}
+
+/// Returns the `FILEOPENDIALOGOPTIONS` flags used for `IFileOpenDialog` (`.json` import).
+pub fn backup_json_open_dialog_options() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{
+            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
+        };
+        (FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS).0
+    }
+    #[cfg(not(windows))]
+    {
+        0x0000_0040 | 0x0000_1000 | 0x0010_0000
+    }
+}
+
+#[cfg(windows)]
+struct ComStaApartment {
+    initialized: bool,
+}
+
+#[cfg(windows)]
+impl ComStaApartment {
+    fn init() -> Option<Self> {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+        };
+        // SAFETY: [WAIVER-006] Initializing thread-local COM STA apartment on dedicated dialog worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr.is_ok() {
+            Some(Self { initialized: true })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComStaApartment {
+    fn drop(&mut self) {
+        if self.initialized {
+            use windows::Win32::System::Com::CoUninitialize;
+            // SAFETY: [WAIVER-006] Balancing successful CoInitializeEx on the same thread after COM objects drop.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn extract_shell_item_filesystem_path(
+    item: &windows::Win32::UI::Shell::IShellItem,
+) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
+    use windows::core::PWSTR;
+
+    struct ScopedCoTaskMem(PWSTR);
+    impl Drop for ScopedCoTaskMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: [WAIVER-006] Freeing COM task memory allocated by IShellItem::GetDisplayName once.
+                unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
+            }
+        }
+    }
+
+    // SAFETY: [WAIVER-006] Querying filesystem path string from live COM IShellItem returned by IFileDialog::GetResult.
+    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    let guard = ScopedCoTaskMem(raw);
+    if guard.0.is_null() {
+        return None;
+    }
+    // SAFETY: [WAIVER-006] `guard.0` is a valid NUL-terminated UTF-16 buffer owned until `guard` drops.
+    let wide = unsafe { guard.0.as_wide() };
+    if wide.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(wide)))
+}
+
+#[cfg(windows)]
+fn run_backup_json_save_dialog_sta(default_name: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FILEOPENDIALOGOPTIONS, FileSaveDialog, IFileSaveDialog};
+    use windows::core::{HSTRING, w};
+
+    let _com = ComStaApartment::init()?;
+    let safe_name = HSTRING::from(sanitize_suggested_json_filename(default_name));
+    let filter = [COMDLG_FILTERSPEC {
+        pszName: w!("JSON Backup (*.json)"),
+        pszSpec: w!("*.json"),
+    }];
+    let required_opts = FILEOPENDIALOGOPTIONS(backup_json_save_dialog_options());
+
+    // SAFETY: [WAIVER-006] Instantiating standard Windows Shell IFileSaveDialog in STA apartment.
+    let dialog: IFileSaveDialog =
+        unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: [WAIVER-006] Configuring .json filter, default extension, suggested name, and strict filesystem flags on live IFileSaveDialog.
+    let selected_item = unsafe {
+        let _ = dialog.SetTitle(w!("Save Configuration Backup (.json)"));
+        let _ = dialog.SetFileTypes(&filter);
+        let _ = dialog.SetFileTypeIndex(1);
+        let _ = dialog.SetDefaultExtension(w!("json"));
+        let _ = dialog.SetFileName(&safe_name);
+        let existing = dialog.GetOptions().unwrap_or_default();
+        dialog.SetOptions(existing | required_opts).ok()?;
+        dialog.Show(None).ok()?;
+        dialog.GetResult().ok()?
+    };
+    let path = extract_shell_item_filesystem_path(&selected_item)?;
+    validate_picked_json_save_path(&path)
+}
+
+#[cfg(windows)]
+fn run_backup_json_open_dialog_sta() -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FILEOPENDIALOGOPTIONS, FileOpenDialog, IFileOpenDialog};
+    use windows::core::w;
+
+    let _com = ComStaApartment::init()?;
+    let filter = [COMDLG_FILTERSPEC {
+        pszName: w!("JSON Backup (*.json)"),
+        pszSpec: w!("*.json"),
+    }];
+    let required_opts = FILEOPENDIALOGOPTIONS(backup_json_open_dialog_options());
+
+    // SAFETY: [WAIVER-006] Instantiating standard Windows Shell IFileOpenDialog in STA apartment.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: [WAIVER-006] Configuring .json filter and FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS on live IFileOpenDialog.
+    let selected_item = unsafe {
+        let _ = dialog.SetTitle(w!("Open Configuration Backup (.json)"));
+        let _ = dialog.SetFileTypes(&filter);
+        let _ = dialog.SetFileTypeIndex(1);
+        let existing = dialog.GetOptions().unwrap_or_default();
+        dialog.SetOptions(existing | required_opts).ok()?;
+        dialog.Show(None).ok()?;
+        dialog.GetResult().ok()?
+    };
+    let path = extract_shell_item_filesystem_path(&selected_item)?;
+    validate_picked_json_open_path(&path)
+}
+
+/// Opens the native Win32 `IFileSaveDialog` for `.json` configuration backup export on a dedicated COM STA thread.
+#[cfg(windows)]
+pub fn pick_backup_json_save_file(default_name: &str) -> Option<PathBuf> {
+    let suggested = default_name.to_string();
+    std::thread::Builder::new()
+        .name("ds5-json-save-dialog".to_string())
+        .spawn(move || run_backup_json_save_dialog_sta(&suggested))
+        .ok()
+        .and_then(|jh| jh.join().ok().flatten())
+}
+
+#[cfg(not(windows))]
+pub fn pick_backup_json_save_file(_default_name: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Opens the native Win32 `IFileOpenDialog` for `.json` configuration backup import on a dedicated COM STA thread.
+#[cfg(windows)]
+pub fn pick_backup_json_open_file() -> Option<PathBuf> {
+    std::thread::Builder::new()
+        .name("ds5-json-open-dialog".to_string())
+        .spawn(run_backup_json_open_dialog_sta)
+        .ok()
+        .and_then(|jh| jh.join().ok().flatten())
+}
+
+#[cfg(not(windows))]
+pub fn pick_backup_json_open_file() -> Option<PathBuf> {
+    None
+}
+
 /// Validates that a URL is a strict single-line `http://127.0.0.1:<port>/...` OBS overlay URL (`QW-FEAT-03`).
 pub fn validate_loopback_clipboard_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();

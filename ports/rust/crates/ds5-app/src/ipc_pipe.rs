@@ -2,25 +2,31 @@
 //! remote control and second-instance `ShowWindow` handoff (`ARCH-002`, `CONCURRENCY-013`,
 //! `HW-009`, `PROTO-026`, `SEC-024`, `TEST-001`, `TEST-012`).
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ds5_audio::LiveSinkMode;
+use ds5_audio::{ChannelTestTarget, LiveSinkMode};
 use ds5_core::automation::YieldReason;
 use ds5_core::{BackupImportMode, EasyPresetId, EngineCommand, EngineHandle, PadSlotId};
 use ds5_doctor::{
     DiagnosticOptions, RuntimeDiagnosticContext, Win32ProcessWindowProbe,
     export_json as export_doctor_json, run_diagnostics_with_runtime,
 };
+use ds5_gui::{AutostartController, HotkeyStatus};
 use ds5_overlay::{OverlayServerHandle, build_overlay_url};
 use ds5_protocol::triggers::{TriggerSide, trigger_preset};
 use ds5_safety::net::validate_port;
+use ds5_safety::paths::has_invalid_windows_path_syntax;
 use ds5_safety::pii::scrub_pii;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::autostart::Win32AutostartController;
+use crate::tray_power::parse_hotkey_binding;
 
 /// Raised bounded IPC frame ceiling (`16 MiB`) so valid `<= 512 KiB`..`16 MiB` `ConfigBackup`
 /// JSON exports and imports round-trip cleanly without double-copying or pipe drops (`PROTO-026`).
@@ -75,6 +81,15 @@ pub struct IpcDispatchContext<'a> {
     pub show_request: &'a Arc<AtomicBool>,
     pub wakeup: Option<&'a Arc<(Mutex<()>, Condvar)>>,
     pub headless: bool,
+}
+
+/// Optional OS integration hooks passed into `NamedPipeServer::start_with_hooks` and
+/// `dispatch_ipc_request_with_hooks` (preserves 100% backwards-compatibility on existing configs).
+#[derive(Clone, Default)]
+pub struct IpcRuntimeHooks {
+    pub hotkey_status: Option<Arc<RwLock<HotkeyStatus>>>,
+    pub hotkey_reload: Option<Arc<dyn Fn() -> HotkeyStatus + Send + Sync>>,
+    pub autostart_controller: Option<Arc<dyn AutostartController>>,
 }
 
 fn notify_wakeup(wakeup: Option<&Arc<(Mutex<()>, Condvar)>>) {
@@ -177,6 +192,13 @@ pub struct NamedPipeServer {
 
 impl NamedPipeServer {
     pub fn start(cfg: NamedPipeServerConfig) -> Result<Self, String> {
+        Self::start_with_hooks(cfg, IpcRuntimeHooks::default())
+    }
+
+    pub fn start_with_hooks(
+        cfg: NamedPipeServerConfig,
+        hooks: IpcRuntimeHooks,
+    ) -> Result<Self, String> {
         let NamedPipeServerConfig {
             pipe_path,
             engine,
@@ -219,7 +241,7 @@ impl NamedPipeServer {
                             wakeup: wakeup.as_ref(),
                             headless,
                         };
-                        dispatch_ipc_request(req, &ctx)
+                        dispatch_ipc_request_with_hooks(req, &ctx, &hooks)
                     },
                     || {
                         // CONCURRENCY-013: perform shutdown teardown AFTER the client has received
@@ -245,6 +267,7 @@ impl NamedPipeServer {
                         shutdown_request,
                         wakeup,
                         headless,
+                        hooks,
                     );
                 }
             })
@@ -591,6 +614,19 @@ fn dispatch_profile_and_trigger_op(
                 },
             )
         }
+        "profile_save_current" => {
+            let id = match parse_required_str(args, "id") {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(match engine.save_current_to_profile(id) {
+                Ok(()) => IpcResponse::ok_val(
+                    format!("Saved current state to profile '{id}'"),
+                    json!({"profile": id, "saved": true}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
         "trigger_apply" => {
             let preset = match parse_required_str(args, "preset") {
                 Ok(p) => p,
@@ -851,19 +887,17 @@ fn dispatch_service_and_state_op(
             Ok(()) => IpcResponse::ok_val("DSX UDP stopped", json!({"running": false})),
             Err(e) => IpcResponse::err(e.to_string()),
         }),
-        // HW-009: NEVER return ok=true if DisarmTriggers or SetManualPause fails!
-        "bt_disconnect" => Some(
-            match engine
-                .query(|reply| EngineCommand::DisarmTriggers { reply: Some(reply) })
-                .and_then(|()| engine.send(EngineCommand::SetManualPause { paused: true }))
-            {
-                Ok(()) => IpcResponse::ok_val(
-                    "Disarmed triggers and paused (use PS button hold 10s to power off BT pad without unpairing)",
-                    json!({"disarmed": true, "paused": true}),
-                ),
-                Err(e) => IpcResponse::err(e.to_string()),
-            },
-        ),
+        // Wave 3B: real programmatic Bluetooth ACL disconnect (never unpairs, strictly Zero-PII).
+        "bt_disconnect" => Some(match engine.disconnect_bluetooth() {
+            Ok(status) => {
+                let clean = scrub_pii(&status);
+                IpcResponse::ok_val(
+                    clean.clone(),
+                    json!({"disconnected": true, "status": clean}),
+                )
+            }
+            Err(e) => IpcResponse::err(e.to_string()),
+        }),
         "slot_select" => {
             let Some(raw_idx) = args.get("index").and_then(Value::as_u64) else {
                 return Some(IpcResponse::err(
@@ -929,11 +963,322 @@ fn dispatch_service_and_state_op(
     }
 }
 
+fn parse_channel_test_target_strict(args: &Value) -> Result<(ChannelTestTarget, &'static str), String> {
+    let raw = parse_required_str(args, "target")?;
+    match raw.to_ascii_lowercase().as_str() {
+        "front-left" | "front_left" => Ok((ChannelTestTarget::FrontLeft, "front-left")),
+        "front-right" | "front_right" => Ok((ChannelTestTarget::FrontRight, "front-right")),
+        "haptic-left" | "haptic_left" => Ok((ChannelTestTarget::HapticLeft, "haptic-left")),
+        "haptic-right" | "haptic_right" => Ok((ChannelTestTarget::HapticRight, "haptic-right")),
+        "all" => Ok((ChannelTestTarget::All, "all")),
+        other => Err(format!(
+            "invalid channel-test target '{}' (expected front-left, front-right, haptic-left, haptic-right, or all)",
+            scrub_pii(other)
+        )),
+    }
+}
+
+fn read_live_hotkey_status(hooks: &IpcRuntimeHooks, fallback_enabled: bool) -> HotkeyStatus {
+    if let Some(ref shared) = hooks.hotkey_status {
+        shared.read().unwrap_or_else(|p| p.into_inner()).clone()
+    } else {
+        HotkeyStatus {
+            enabled: fallback_enabled,
+            cycle_preset_registered: false,
+            toggle_pause_registered: false,
+        }
+    }
+}
+
+fn hotkey_status_json(settings: &ds5_core::AppSettings, hk: &HotkeyStatus) -> Value {
+    json!({
+        "enabled": hk.enabled,
+        "settings_enabled": settings.hotkeys_enabled,
+        "cycle_preset": settings.hotkey_cycle_preset,
+        "toggle_pause": settings.hotkey_toggle_pause,
+        "cycle_preset_registered": hk.cycle_preset_registered,
+        "toggle_pause_registered": hk.toggle_pause_registered,
+    })
+}
+
+fn dispatch_wave3_op(
+    op: &str,
+    args: &Value,
+    engine: &EngineHandle,
+    hooks: &IpcRuntimeHooks,
+) -> Option<IpcResponse> {
+    match op {
+        "channel_test" => {
+            let (target, label) = match parse_channel_test_target_strict(args) {
+                Ok(pair) => pair,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(match engine.run_channel_test(target) {
+                Ok(status) => {
+                    let clean = scrub_pii(&status);
+                    IpcResponse::ok_val(
+                        clean.clone(),
+                        json!({"target": label, "status": clean}),
+                    )
+                }
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
+        "autostart" => {
+            // Security invariant: ZERO arbitrary paths accepted over IPC (strictly HKCU Run + current_exe).
+            if let Some(obj) = args.as_object() {
+                for forbidden in ["path", "exe", "exe_path", "command", "cmd", "binary"] {
+                    if obj.contains_key(forbidden) {
+                        return Some(IpcResponse::err(
+                            "autostart IPC refuses custom paths (strictly HKCU Run with current executable)",
+                        ));
+                    }
+                }
+            }
+            let action = match parse_required_str(args, "action") {
+                Ok(s) => s.to_ascii_lowercase(),
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let prod_fallback;
+            let ctrl: &dyn AutostartController = match hooks.autostart_controller.as_deref() {
+                Some(c) => c,
+                None => {
+                    prod_fallback = Win32AutostartController::production();
+                    &prod_fallback
+                }
+            };
+            Some(match action.as_str() {
+                "status" => match ctrl.is_enabled() {
+                    Ok(enabled) => IpcResponse::ok_val(
+                        if enabled {
+                            "Autostart: ENABLED"
+                        } else {
+                            "Autostart: DISABLED"
+                        },
+                        json!({"enabled": enabled}),
+                    ),
+                    Err(e) => IpcResponse::err(e),
+                },
+                "on" => match ctrl.set_enabled(true) {
+                    Ok(enabled) => {
+                        IpcResponse::ok_val("Autostart enabled", json!({"enabled": enabled}))
+                    }
+                    Err(e) => IpcResponse::err(e),
+                },
+                "off" => match ctrl.set_enabled(false) {
+                    Ok(enabled) => {
+                        IpcResponse::ok_val("Autostart disabled", json!({"enabled": enabled}))
+                    }
+                    Err(e) => IpcResponse::err(e),
+                },
+                other => IpcResponse::err(format!(
+                    "invalid autostart action '{}' (expected 'status', 'on', or 'off')",
+                    scrub_pii(other)
+                )),
+            })
+        }
+        "hotkeys_status" => {
+            let snap = engine.snapshot();
+            let hk = read_live_hotkey_status(hooks, snap.settings.hotkeys_enabled);
+            Some(IpcResponse::ok_val(
+                format!(
+                    "Hotkeys enabled={} (cycle='{}' reg={}, pause='{}' reg={})",
+                    hk.enabled,
+                    snap.settings.hotkey_cycle_preset,
+                    hk.cycle_preset_registered,
+                    snap.settings.hotkey_toggle_pause,
+                    hk.toggle_pause_registered
+                ),
+                hotkey_status_json(&snap.settings, &hk),
+            ))
+        }
+        "hotkeys_set" => {
+            static HOTKEYS_RMW_LOCK: Mutex<()> = Mutex::new(());
+            let enabled_opt = match args.get("enabled") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Some(IpcResponse::err("hotkeys_set 'enabled' must be a boolean"));
+                }
+            };
+            let cycle_opt = match args.get("cycle") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if let Err(e) = parse_hotkey_binding(trimmed) {
+                        return Some(IpcResponse::err(format!("invalid 'cycle' hotkey: {e}")));
+                    }
+                    Some(trimmed.to_string())
+                }
+                Some(_) => {
+                    return Some(IpcResponse::err("hotkeys_set 'cycle' must be a string"));
+                }
+            };
+            let pause_opt = match args.get("pause") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if let Err(e) = parse_hotkey_binding(trimmed) {
+                        return Some(IpcResponse::err(format!("invalid 'pause' hotkey: {e}")));
+                    }
+                    Some(trimmed.to_string())
+                }
+                Some(_) => {
+                    return Some(IpcResponse::err("hotkeys_set 'pause' must be a string"));
+                }
+            };
+            if enabled_opt.is_none() && cycle_opt.is_none() && pause_opt.is_none() {
+                return Some(IpcResponse::err(
+                    "hotkeys_set requires at least one of 'enabled', 'cycle', or 'pause'",
+                ));
+            }
+
+            let _guard = HOTKEYS_RMW_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let mut next = engine.snapshot().settings.clone();
+            if let Some(en) = enabled_opt {
+                next.hotkeys_enabled = en;
+            }
+            if let Some(c) = cycle_opt {
+                next.hotkey_cycle_preset = c;
+            }
+            if let Some(p) = pause_opt {
+                next.hotkey_toggle_pause = p;
+            }
+            if let Err(e) = next.validate() {
+                return Some(IpcResponse::err(e.to_string()));
+            }
+            if let Err(e) = engine.request(|reply| EngineCommand::UpdateSettings {
+                settings: Box::new(next.clone()),
+                reply: Some(reply),
+            }) {
+                return Some(IpcResponse::err(e.to_string()));
+            }
+            let hk = if let Some(ref reload) = hooks.hotkey_reload {
+                reload()
+            } else {
+                read_live_hotkey_status(hooks, next.hotkeys_enabled)
+            };
+            Some(IpcResponse::ok_val(
+                format!(
+                    "Hotkeys updated: enabled={} (cycle='{}' reg={}, pause='{}' reg={})",
+                    hk.enabled,
+                    next.hotkey_cycle_preset,
+                    hk.cycle_preset_registered,
+                    next.hotkey_toggle_pause,
+                    hk.toggle_pause_registered
+                ),
+                hotkey_status_json(&next, &hk),
+            ))
+        }
+        "haptic_lpf" => {
+            let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
+                return Some(IpcResponse::err(
+                    "haptic_lpf requires boolean 'enabled' argument",
+                ));
+            };
+            Some(match engine.set_haptic_lpf(enabled) {
+                Ok(()) => IpcResponse::ok_val(
+                    format!("Haptic LPF={enabled}"),
+                    json!({"haptic_lpf": enabled}),
+                ),
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
+        "mod_plan" => {
+            let mod_id = match parse_required_str(args, "mod_id") {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            Some(match engine.preview_mod_bundle(mod_id) {
+                Ok(plan) => {
+                    let msg = format!(
+                        "Mod plan '{}': {} step(s), {} already installed, can_auto_install_all={}",
+                        plan.target_mod_id,
+                        plan.steps.len(),
+                        plan.already_installed_deps.len(),
+                        plan.can_auto_install_all
+                    );
+                    match serde_json::to_value(&plan) {
+                        Ok(val) => IpcResponse::ok_val(msg, val),
+                        Err(e) => IpcResponse::err(e.to_string()),
+                    }
+                }
+                Err(e) => IpcResponse::err(e.to_string()),
+            })
+        }
+        "mod_install_bundle" => {
+            let mod_id = match parse_required_str(args, "mod_id") {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let game_id = match parse_required_str(args, "game_id") {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            let game_dir_raw = match parse_required_str(args, "game_dir") {
+                Ok(s) => s,
+                Err(e) => return Some(IpcResponse::err(e)),
+            };
+            if game_dir_raw.contains('\0') || has_invalid_windows_path_syntax(game_dir_raw) {
+                return Some(IpcResponse::err(
+                    "invalid or malformed Windows 'game_dir' path",
+                ));
+            }
+            Some(
+                match engine.install_mod_bundle(mod_id, game_id, PathBuf::from(game_dir_raw)) {
+                    Ok(report) => {
+                        let installed_summary: Vec<Value> = report
+                            .installed
+                            .iter()
+                            .map(|s| {
+                                json!({
+                                    "mod_id": s.mod_id,
+                                    "tx_id": s.tx_id,
+                                    "version": s.manifest.version,
+                                    "game_id": s.manifest.game_id,
+                                    "game_leaf": s.manifest.game_leaf,
+                                    "installed_files_count": s.manifest.installed_files.len(),
+                                })
+                            })
+                            .collect();
+                        let msg = scrub_pii(&format!(
+                            "Installed mod bundle '{}' ({} installed, {} already installed)",
+                            report.target_mod_id,
+                            report.installed.len(),
+                            report.skipped_already_installed.len()
+                        ));
+                        IpcResponse::ok_val(
+                            msg,
+                            json!({
+                                "target_mod_id": report.target_mod_id,
+                                "installed_count": report.installed.len(),
+                                "installed": installed_summary,
+                                "skipped_already_installed": report.skipped_already_installed,
+                            }),
+                        )
+                    }
+                    Err(e) => IpcResponse::err(e.to_string()),
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
 /// Pure, testable IPC request dispatcher decomposed into focused sub-handlers (`ARCH-002`, `TEST-012`).
 /// Returns `(IpcResponse, IpcPostReplyAction)` so `stop`/`shutdown` never disconnects before replying (`CONCURRENCY-013`).
 pub fn dispatch_ipc_request(
     req: IpcRequest,
     ctx: &IpcDispatchContext<'_>,
+) -> (IpcResponse, IpcPostReplyAction) {
+    dispatch_ipc_request_with_hooks(req, ctx, &IpcRuntimeHooks::default())
+}
+
+/// Extended IPC request dispatcher with injectable runtime OS hooks (live hotkeys & autostart).
+pub fn dispatch_ipc_request_with_hooks(
+    req: IpcRequest,
+    ctx: &IpcDispatchContext<'_>,
+    hooks: &IpcRuntimeHooks,
 ) -> (IpcResponse, IpcPostReplyAction) {
     let op = req.op.as_str();
     if matches!(op, "stop" | "shutdown") {
@@ -949,6 +1294,9 @@ pub fn dispatch_ipc_request(
         return (resp, IpcPostReplyAction::None);
     }
     if let Some(resp) = dispatch_service_and_state_op(op, &req.args, ctx.engine) {
+        return (resp, IpcPostReplyAction::None);
+    }
+    if let Some(resp) = dispatch_wave3_op(op, &req.args, ctx.engine, hooks) {
         return (resp, IpcPostReplyAction::None);
     }
     (

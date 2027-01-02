@@ -2,8 +2,9 @@
 //! (`SEC-025`, `TEST-001`, `TEST-012`: strict path & reparse validation, `RegCreateKeyExW`,
 //! propagated `RegDeleteValueW` errors, dynamic `RegQueryValueExW` sizing, injectable backend).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use ds5_gui::AutostartController;
 use ds5_safety::net::validate_port;
 use ds5_safety::pii::scrub_pii;
 use ds5_safety::reparse::refuse_symlink_or_reparse;
@@ -197,6 +198,60 @@ pub fn read_autostart_status() -> Option<String> {
     read_autostart_status_with_backend(&Win32AutostartRegistry::production())
         .ok()
         .flatten()
+}
+
+/// Adapter implementing `ds5_gui::AutostartController` over any `AutostartRegistryBackend`.
+/// Production mode strictly uses `HKCU\...\Run` and `std::env::current_exe()` (zero arbitrary paths).
+#[derive(Debug, Clone)]
+pub struct RegistryAutostartController<B: AutostartRegistryBackend + Send + Sync> {
+    backend: B,
+    exe_override: Option<PathBuf>,
+}
+
+/// Production HKCU-only `AutostartController` backed by `Win32AutostartRegistry` + `current_exe()`.
+pub type Win32AutostartController = RegistryAutostartController<Win32AutostartRegistry>;
+
+impl Win32AutostartController {
+    pub fn production() -> Self {
+        Self {
+            backend: Win32AutostartRegistry::production(),
+            exe_override: None,
+        }
+    }
+}
+
+impl<B: AutostartRegistryBackend + Send + Sync> RegistryAutostartController<B> {
+    /// Creates an autostart controller over an injectable registry backend (for hermetic tests
+    /// that must never mutate the host Windows registry).
+    pub fn with_backend(backend: B, exe_override: Option<PathBuf>) -> Self {
+        Self {
+            backend,
+            exe_override,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+}
+
+impl<B: AutostartRegistryBackend + Send + Sync> AutostartController
+    for RegistryAutostartController<B>
+{
+    fn is_enabled(&self) -> Result<bool, String> {
+        read_autostart_status_with_backend(&self.backend).map(|v| v.is_some())
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<bool, String> {
+        set_autostart_with_backend(
+            &self.backend,
+            self.exe_override.as_deref(),
+            enabled,
+            false,
+            8765,
+        )?;
+        Ok(enabled)
+    }
 }
 
 #[cfg(windows)]

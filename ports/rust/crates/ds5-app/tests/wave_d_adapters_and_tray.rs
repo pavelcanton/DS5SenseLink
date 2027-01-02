@@ -802,7 +802,6 @@ fn sec_022_concurrency_012_015_win32_shell_and_trigger_test_no_silent_mock() -> 
         &["dsu", "stop"],
         &["dsx", "start", "--port", "0"],
         &["dsx", "stop"],
-        &["bt-disconnect"],
         &["slot", "select", "0"],
         &["show"],
         &["backup", "export"],
@@ -836,6 +835,12 @@ fn sec_022_concurrency_012_015_win32_shell_and_trigger_test_no_silent_mock() -> 
             "expected failure for {bad_ctl:?}"
         );
     }
+
+    assert_eq!(
+        run_from_args(["DS5SenseLink", "ctl", "--pipe-name", &pipe_inproc, "bt-disconnect"]),
+        std::process::ExitCode::from(1),
+        "Wave 3B: ctl bt-disconnect on USB mock transport must return exit 1 (not in Bluetooth mode)"
+    );
 
     assert_eq!(
         run_from_args(["DS5SenseLink", "ctl", "--pipe-name", &pipe_inproc, "shutdown"]),
@@ -875,6 +880,16 @@ fn sec_022_concurrency_012_015_win32_shell_and_trigger_test_no_silent_mock() -> 
             "wait-ready",
             "--timeout-s",
             "5",
+        ]),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_from_args([
+            "DS5SenseLink",
+            "ctl",
+            "--pipe-name",
+            &pipe_min,
+            "bt-disconnect",
         ]),
         std::process::ExitCode::SUCCESS
     );

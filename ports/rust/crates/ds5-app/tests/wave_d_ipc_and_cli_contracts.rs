@@ -277,7 +277,11 @@ fn all_32_ipc_ops_strict_validation_auto_yield_toggle_and_hw_009_dead_engine_err
     assert!(!call("backup_import", json!({"json": "{}", "mode": 123}), false).0.ok);
     assert!(!call("backup_import", json!({"json": "{}", "mode": "bogus"}), false).0.ok);
     assert!(!call("backup_import", json!({"json": "not_json", "mode": "replace"}), false).0.ok);
-    assert!(call("bt_disconnect", Value::Null, false).0.ok);
+    let (bt_usb_resp, _) = call("bt_disconnect", Value::Null, false);
+    assert!(
+        !bt_usb_resp.ok && bt_usb_resp.message.contains("Bluetooth"),
+        "Wave 3B: bt_disconnect on USB mode must report skipped/non-BT cleanly, got {bt_usb_resp:?}"
+    );
     assert!(call("doctor", Value::Null, false).0.ok);
     assert!(!call("unknown_op", Value::Null, false).0.ok);
 
